@@ -10,16 +10,16 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `aa6c1f5564938e11a25c5ca8e38a451722821e92`
-  - **Commit date**: `Sat Nov 14 16:39:35 2026 +0200`
-  - **Commit author**: `Piotr Karbowski <git.throwaway941@simplelogin.com>`
-  - **Commit message**: `fix(ui): drop a picked plan row's outcome when a run starts`
+  - **Commit SHA**: `3d2c5e6100e827cb05cd574f84f72c31dcf67998`
+  - **Commit date**: `Sat Nov 28 18:40:43 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `fix(memory): honour frontmatter a model puts in write content`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been successfully merged through commit `aa6c1f55`.
+> `upstream/main` has been successfully merged through commit `3d2c5e61`.
 
 ---
 
@@ -279,6 +279,14 @@ The current branch includes the following commits since fork point `70348ec0a50b
 | `ae69173a` | `fix(tasks): make subagent messaging and inbox delivery reliable` | Make subagent messaging and inbox delivery reliable |
 | `ad7e5a22` | `fix(agent): scope tool stall nudges to the current run` | Scope tool stall nudges to the current run |
 | `a3a23d8e` | `Merge remote-tracking branch 'upstream/main' into main` | Merge upstream through `aa6c1f55` (v0.7.4), including `mcp` `startup_timeout` fallback to `timeout`, `edit` bare `...` `expect` match fix, restore schema validation, unreadable dir errors in `list_dir`/`glob`/`grep`, `code_execution` missing stdlib hint, `bash` `file_tool_note` tightening, `read` cut-line note and `max_single_line_bytes`, `grep` cut-line note, `ctx:context_usage()`, subagent gauge isolation, and draining-turn plan offering (`on_queue_drained`), while preserving core fork customizations (`list_dir`, `read` elision & `max_output_bytes`, `code_execution` JS/Python hints, `task_name`, `toolcall_reason`, `compact_tools`, `PlanReady => BlockedKind::Permission`, `batch` eager move for `task_message` delivery) |
+| `4ba57d06` | `docs: update upstream tracking record to aa6c1f55` | Update the upstream tracking record to `aa6c1f55` |
+| `0179090b` | `fix(plugins): tighten mcp_library_hint attribution and add QuickJS-NG global hints` | Tighten `mcp_library_hint` attribution and add QuickJS-NG global hints |
+| `76388847` | `feat(plugins): add task after dependency gating and clarify subagent lifecycle prompts` | Add `task` `after` dependency gating and clarify subagent lifecycle prompts |
+| `b9a90402` | `feat(ui): report final turn output in OSC 7501 program status` | Report final turn output in OSC 7501 program status |
+| `9e7f27d8` | `fix(ui): truncate inbox panel lines by display width` | Truncate inbox panel lines by display width |
+| `d19c386a` | `fix(providers): stop SSE parsing on terminal Responses events without waiting for EOF` | Stop SSE parsing on terminal Responses events without waiting for EOF |
+| `3e239a5a` | `docs(plugins): remind parent main loop not to sleep waiting for task` | Remind parent main loop not to sleep waiting for task |
+| `9da63a1f` | `Merge remote-tracking branch 'upstream/main'` | Merge upstream through `3d2c5e61`, including `memory` frontmatter handling (`take_frontmatter` / `read` / `write` tags), while preserving all core fork customizations |
 
 ---
 
