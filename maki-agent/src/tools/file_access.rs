@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{debug, warn};
 
 const STALE_READ_MSG: &str = "file changed since last read";
+const STALE_READ_GUIDANCE: &str = "re-read using read tool before editing (formatters/codegen run in bash like gofmt/vp fmt modify files on disk; index does not refresh read state)";
 
 /// Dead `Weak`s are only ever cleared once the map grows to this many entries,
 /// so the map is bounded by construction instead of by a drop hook.
@@ -171,7 +172,7 @@ impl FileAccess {
         };
         if !recorded.still_holds(key.as_path(), current) {
             return Err(format!(
-                "{STALE_READ_MSG}: {} - re-read using read tool before editing",
+                "{STALE_READ_MSG}: {} - {STALE_READ_GUIDANCE}",
                 key.as_path().display(),
             ));
         }
@@ -242,6 +243,7 @@ mod tests {
             Ok(()) => true,
             Err(message) => {
                 assert!(message.contains(STALE_READ_MSG), "{message}");
+                assert!(message.contains(STALE_READ_GUIDANCE), "{message}");
                 false
             }
         }

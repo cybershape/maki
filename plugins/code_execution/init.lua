@@ -111,6 +111,10 @@ local JS_OBJECT_KEY_HINT =
   '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
+local JS_EXISTS_HINT =
+  "\n\nHint: Use `fs.existsSync(path)` (or `glob`) to check whether a file exists without throwing."
+local READ_CALL_ERR_PREFIX = "Error: read:"
+local PATH_NOT_FOUND_SUBSTR = "path not found:"
 local JS_PROMISE_ALL = "Promise.all("
 local JS_MISSING_GLOBAL_NOTES = {
   URL = "Parse URLs with string operations",
@@ -122,6 +126,14 @@ local JS_MISSING_GLOBAL_NOTES = {
 }
 local MCP_CALL_ERR_HINT =
   "\n\nHint: Parameter or runtime error in external library '%s'. Please inspect its schema using `%s` before retrying."
+local NON_SCHEMA_MCP_ERR_PATTERNS = {
+  "timed out after %d+ms",
+  "TimeoutError:",
+  "execute%.js:%d+",
+  "The page navigated to ",
+  "net::ERR_",
+  "Chrome blocks browse",
+}
 -- `alias` covers hyphens; what is left is a name no substitution can fix, like
 -- a leading digit. Binding it would raise a SyntaxError the model cannot act on.
 local PY_IDENTIFIER = "^[%a_][%w_]*$"
@@ -319,6 +331,13 @@ local function js_syntax_hints(code, err)
   return table.concat(hints)
 end
 
+local function js_runtime_hints(err)
+  if err:find(READ_CALL_ERR_PREFIX, 1, true) and err:find(PATH_NOT_FOUND_SUBSTR, 1, true) then
+    return JS_EXISTS_HINT
+  end
+  return ""
+end
+
 local function js_stack_line_calls(code, err, lib_name, known_fns)
   local candidates = js_error_lines(code, err)
   if not candidates then
@@ -334,6 +353,15 @@ local function js_stack_line_calls(code, err, lib_name, known_fns)
     end
   end
   return nil
+end
+
+local function is_non_schema_mcp_err(err)
+  for _, pat in ipairs(NON_SCHEMA_MCP_ERR_PATTERNS) do
+    if err:find(pat) then
+      return true
+    end
+  end
+  return false
 end
 
 local function mcp_library_hint(libs, code, err, is_js)
@@ -389,10 +417,11 @@ local function mcp_library_hint(libs, code, err, is_js)
     return ""
   end
 
+  local non_schema_err = is_non_schema_mcp_err(err)
   local tool_prefix = is_js and err:match("^runtime error: Error: ([%a_][%w_%-]*):")
     or (err:match("\nRuntimeError: ([%a_][%w_%-]*):") or err:match("^RuntimeError: ([%a_][%w_%-]*):"))
   if tool_prefix then
-    local matched = mcp_wires[tool_prefix]
+    local matched = not non_schema_err and mcp_wires[tool_prefix] or nil
     if not matched then
       return ""
     end
@@ -410,7 +439,7 @@ local function mcp_library_hint(libs, code, err, is_js)
           known_fns[fn_name] = true
           local wire = lib_name .. "__" .. fn_name
           local raw_wire = lib.name .. "__" .. name_str
-          if err:find(wire, 1, true) or err:find(raw_wire, 1, true) then
+          if not non_schema_err and (err:find(wire, 1, true) or err:find(raw_wire, 1, true)) then
             return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, fn_name))
           end
         end
@@ -590,7 +619,7 @@ Execution Model & Globals:
 - All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
 - Tool results are complete. Only what you print/return is capped.
 %s
-- Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
+- Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls does not count.
 %s
@@ -1107,6 +1136,7 @@ local function handler(input, ctx)
       end
       hint = hint .. js_syntax_hints(input.code, err)
       hint = hint .. js_missing_global_hint(tools, err)
+      hint = hint .. js_runtime_hints(err)
     else
       -- The run is already paid for, so point a script that reached for
       -- `asyncio.gather` at the wrapper that would have kept its other results.

@@ -24,7 +24,8 @@ local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed
 - Do not reread the same range (same file and same offset).
 - Prefer grep to locate content instead of scanning full files.
 - Call in parallel when reading multiple files.
-- Avoid tiny repeated slices - read a larger window if you need more context.]]
+- Avoid tiny repeated slices - read a larger window if you need more context.
+- Do not use read to probe whether a path exists - use glob (or fs.existsSync inside code_execution) instead.]]
 
 local opts = maki.api.register_options(output_limits.extend({
   max_line_bytes = { default = 500, min = 80, desc = "Truncate lines the model sees at this many bytes." },

@@ -13,9 +13,20 @@ local CUT_NOTE =
 local MIN_PER_CALL_LIMIT = 1
 local MAX_PER_CALL_LIMIT = 1000
 local DIM_FACTOR = 0.3
+local INVALID_REGEX_SUBSTR = "invalid regex pattern"
+local INVALID_REGEX_HINT =
+  "\n\nHint: Check balanced parentheses and backslash escapes (in JS strings, escape backslashes as `\\\\` or use `String.raw` template literals)."
 
 local function plural(n, word)
   return n == 1 and word or word .. "s"
+end
+
+local function grep_error(err)
+  local msg = "error: " .. tostring(err)
+  if msg:find(INVALID_REGEX_SUBSTR, 1, true) then
+    msg = msg .. INVALID_REGEX_HINT
+  end
+  return { llm_output = msg, is_error = true }
 end
 
 local opts = maki.api.register_options(output_limits.extend({
@@ -286,7 +297,6 @@ maki.api.register_tool({
     if not pattern then
       return { llm_output = "error: pattern is required", is_error = true }
     end
-    pattern = pattern:gsub('"$', "")
 
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
@@ -294,7 +304,7 @@ maki.api.register_tool({
       local counts, count_err =
         maki.fs.grep_count(pattern, { path = input.path, include = input.include, exclude = input.exclude })
       if not counts then
-        return { llm_output = "error: " .. tostring(count_err), is_error = true }
+        return grep_error(count_err)
       end
       if #counts == 0 then
         return { llm_output = NO_MATCHES }
@@ -318,7 +328,7 @@ maki.api.register_tool({
     })
 
     if not entries then
-      return { llm_output = "error: " .. tostring(err), is_error = true }
+      return grep_error(err)
     end
 
     if #entries == 0 then

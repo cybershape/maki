@@ -1920,6 +1920,83 @@ fn js_mcp_errors_still_emit_targeted_mcp_hint(code: &str, expected_help: &str) {
     assert!(err.contains(expected_help), "got: {err}");
 }
 
+const BROWSE_EXECUTE_TOOL: &str = "browse.execute";
+const BROWSE_MCP_HINT_PREFIX: &str =
+    "Hint: Parameter or runtime error in external library 'browse'";
+const BROWSE_ERR_HOOK: &str = r#"maki.api.set_slot("tool.browse__execute.input", function(_prev, input) return nil, input.code end)"#;
+
+#[test_case::test_case(
+    "server browse timed out after 30000ms",
+    false
+    ; "server_timeout"
+)]
+#[test_case::test_case(
+    "server browse returned error -1: tab: 1\n\nTimeoutError: Timed out after 5000 ms\n    at <anonymous> (execute.js:1:857)",
+    false
+    ; "playwright_timeout_error"
+)]
+#[test_case::test_case(
+    "server browse returned error -1: tab: 1\n\nError: The page navigated to http://localhost:5174/ while eval ran",
+    false
+    ; "page_navigated_error"
+)]
+#[test_case::test_case(
+    "server browse returned error -1: tab: 1\n\nError: Navigation aborted (net::ERR_ABORTED)\n    at <anonymous> (execute.js:1:427)",
+    false
+    ; "net_err_aborted"
+)]
+#[test_case::test_case(
+    "server browse returned error -1: tab: 1\n\nError: Another extension's popup is covering the page, and Chrome blocks browse from the tab while it's open.",
+    false
+    ; "extension_popup_blocks_browse"
+)]
+#[test_case::test_case(
+    "server browse returned error -1: tab: 1\n\nError: extra text between tags\n    at check (execute.js:1:589)",
+    false
+    ; "in_page_execute_js_runtime_error"
+)]
+#[test_case::test_case(
+    "server browse returned error -32602: Invalid params: missing field `code`",
+    true
+    ; "schema_invalid_params_still_hints"
+)]
+fn js_mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: bool) {
+    let (reg, host) = setup_js();
+    host.load_source("browse_err_hook", BROWSE_ERR_HOOK)
+        .expect("browse error hook should load");
+    let ctx = shaped_ctx(&reg, with_mcp(BROWSE_EXECUTE_TOOL));
+
+    let code = format!(
+        "await browse.execute({{ code: {} }});",
+        serde_json::to_string(simulated_err).unwrap()
+    );
+    let err = exec_code(&reg, &ctx, &code).expect_err("simulated browse failure must fail");
+    assert_eq!(
+        err.contains(BROWSE_MCP_HINT_PREFIX),
+        expect_mcp_hint,
+        "MCP hint mismatch for `{simulated_err}`: {err}"
+    );
+}
+
+const JS_EXISTS_HINT_SUBSTR: &str = "Use `fs.existsSync(path)`";
+
+#[test]
+fn js_read_path_not_found_emits_exists_sync_hint() {
+    let (reg, host) = setup_js();
+    host.load_source("read", include_str!("../../plugins/read/init.lua"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.txt");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let code = format!(
+        "await read({{ path: {}, limit: 10 }});",
+        serde_json::to_string(&missing.to_string_lossy()).unwrap()
+    );
+    let err = exec_code(&reg, &ctx, &code).expect_err("missing read must fail");
+    assert!(err.contains(JS_EXISTS_HINT_SUBSTR), "got: {err}");
+}
+
 #[test_case::test_case(
     "await interp_fail()\nawait srv.fetch_issue()",
     FAIL_MSG

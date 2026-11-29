@@ -34,6 +34,7 @@ local EDIT_DESCRIPTION = [[Replace an exact string match in a file.
 - When copying text from read output, do NOT include the line number prefix (e.g. `42: `) - only the content after it.
 - Prefer this over write for targeted changes - it uses far fewer tokens.
 - Use replace_all for renaming across a file.
+- Run formatters (e.g. gofmt, vp fmt) after finishing your edits to a file, or re-read before editing again.
 ]]
 
 local MULTIEDIT_DESCRIPTION = [[Make multiple find-and-replace edits to a single file atomically.
@@ -45,6 +46,7 @@ Prefer this over edit when making multiple changes to the same file.
 - Edits are applied in sequence - each operates on the result of the previous.
 - If any edit fails, none are written.
 - Ensure earlier edits don't affect text that later edits need to find.
+- Run formatters (e.g. gofmt, vp fmt) after finishing your edits to a file, or re-read before editing again.
 ]]
 
 local function edit_header(input)

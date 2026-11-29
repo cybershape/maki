@@ -45,6 +45,7 @@ const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end 
 const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
 const GREP_COUNT_FILE: &str = "a.rs: 2";
 const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
+const GREP_REGEX_HINT: &str = "Check balanced parentheses and backslash escapes";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -309,6 +310,45 @@ fn grep_count_returns_counts_without_the_matching_lines() {
     assert_eq!(total, GREP_COUNT_TOTAL);
     assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
     assert!(!model_output.contains("needle"), "{model_output}");
+}
+
+#[test]
+fn grep_preserves_trailing_quote_and_escaped_quote() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "let x = bind\"val\";\nfoo\"\n").unwrap();
+
+    let escaped = run(
+        &ctx,
+        "grep",
+        json!({ "pattern": r#"Binding|bind\""#, "path": dir.path() }),
+    )
+    .expect("escaped trailing quote should not be stripped");
+    assert!(escaped.contains("bind\"val\""), "{escaped}");
+
+    let bare = run(
+        &ctx,
+        "grep",
+        json!({ "pattern": "foo\"", "path": dir.path() }),
+    )
+    .expect("trailing quote in literal search should be preserved");
+    assert!(bare.contains("foo\""), "{bare}");
+}
+
+#[test_case::test_case(false ; "search")]
+#[test_case::test_case(true ; "count")]
+fn grep_invalid_regex_emits_escape_hint(count: bool) {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+
+    let err = run(
+        &ctx,
+        "grep",
+        json!({ "pattern": "os.Getenv(\"|envOrDefault(", "path": dir.path(), "count": count }),
+    )
+    .expect_err("unclosed group must fail");
+    assert!(err.contains(GREP_REGEX_HINT), "got: {err}");
 }
 
 #[test]
