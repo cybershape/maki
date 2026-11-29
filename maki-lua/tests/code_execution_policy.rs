@@ -1491,6 +1491,8 @@ fn library_help_formats_keyword_and_hyphen_signatures() {
 const JS_UNKNOWN_ENGINE_ERR: &str = "plugins.code_execution.engine: unknown value";
 const JS_SANDBOX_HEADER: &str = "Execute JavaScript in an embedded QuickJS sandbox";
 const JS_IMPORT_HINT_SUBSTR: &str = "ES module `import` statements are not supported";
+const JS_OBJECT_KEY_HINT_SUBSTR: &str = "explicit `key: value` pairs for every argument";
+const JS_TRIPLE_QUOTE_HINT_SUBSTR: &str = "Python triple-quoted strings";
 
 fn setup_js_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
@@ -1736,6 +1738,78 @@ fn js_engine_error_hints_for_import_and_promise_all() {
     assert!(
         promise_all_err.contains(GATHER_HINT_SUBSTR),
         "got: {promise_all_err}"
+    );
+
+    let semicolon_import_err = exec_code(&reg, &ctx, "const x = 1; import fs from 'fs';")
+        .expect_err("semicolon-chained ES import should fail");
+    assert!(
+        semicolon_import_err.contains(JS_IMPORT_HINT_SUBSTR),
+        "got: {semicolon_import_err}"
+    );
+}
+
+#[test_case::test_case(
+    "await interp_echo({ msg: 'a', 'b' });",
+    true,
+    false
+    ; "single_line_missing_key"
+)]
+#[test_case::test_case(
+    "await interp_echo({\n  msg: 'a',\n  'b'\n});",
+    true,
+    false
+    ; "multiline_missing_key"
+)]
+#[test_case::test_case(
+    "await interp_echo({ msg: 'a', 1, 2 });",
+    true,
+    false
+    ; "positional_numbers_in_options"
+)]
+#[test_case::test_case(
+    "await interp_echo({ msg: 'a', 'b' });\nawait interp_echo({ msg: `def f():\n    import json\n` });",
+    true,
+    false
+    ; "missing_key_with_import_inside_template_string"
+)]
+#[test_case::test_case(
+    "function bad() { return const x = 1; }",
+    false,
+    false
+    ; "unrelated_block_syntax_error"
+)]
+fn js_engine_object_key_and_import_hint_precision(
+    code: &str,
+    expect_obj_hint: bool,
+    expect_import_hint: bool,
+) {
+    let (reg, _host) = setup_js();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(&reg, &ctx, code).expect_err("invalid JS syntax must fail");
+    assert_eq!(
+        err.contains(JS_OBJECT_KEY_HINT_SUBSTR),
+        expect_obj_hint,
+        "object key hint mismatch for `{code}`: {err}"
+    );
+    assert_eq!(
+        err.contains(JS_IMPORT_HINT_SUBSTR),
+        expect_import_hint,
+        "import hint mismatch for `{code}`: {err}"
+    );
+}
+
+#[test_case::test_case("const items = [['''','''']];" ; "single_triple_quotes")]
+#[test_case::test_case(r#"const s = """hello""";"# ; "double_triple_quotes")]
+fn js_engine_triple_quote_emits_hint(code: &str) {
+    let (reg, _host) = setup_js();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(&reg, &ctx, code).expect_err("triple quotes in JS must fail");
+    assert!(err.contains(JS_TRIPLE_QUOTE_HINT_SUBSTR), "got: {err}");
+    assert!(
+        !err.contains(JS_IMPORT_HINT_SUBSTR),
+        "triple quote error must not emit import hint: {err}"
     );
 }
 

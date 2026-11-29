@@ -107,6 +107,10 @@ local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
   "\n\nHint: ES module `import` statements are not supported in script mode. Built-ins (`fs`, `path`, `process`, `env`, `gather`, `sleep`), tools, and external libraries are already pre-bound globals; use them directly without importing."
+local JS_OBJECT_KEY_HINT =
+  '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
+local JS_TRIPLE_QUOTE_HINT =
+  "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_PROMISE_ALL = "Promise.all("
 local JS_MISSING_GLOBAL_NOTES = {
   URL = "Parse URLs with string operations",
@@ -250,27 +254,83 @@ local function js_missing_global_hint(tools, err)
   )
 end
 
-local function js_stack_line_calls(code, err, lib_name, known_fns)
+local function js_error_lines(code, err)
   local line_str = err:match("agent%.js:(%d+)")
   local line_nr = tonumber(line_str)
   if not line_nr then
     return nil
   end
   local lines = maki.split(code, "\n")
-  local candidates = { lines[line_nr] }
+  local candidates = {}
+  if lines[line_nr] then
+    candidates[#candidates + 1] = lines[line_nr]
+  end
   -- Top-level `return` triggers an async IIFE wrapper `(async () => {\n...\n})()`, shifting stack lines by +1.
-  if line_nr > 1 and code:find("return", 1, true) then
+  if line_nr > 1 and code:find("return", 1, true) and lines[line_nr - 1] then
     candidates[#candidates + 1] = lines[line_nr - 1]
   end
+  return #candidates > 0 and candidates or nil
+end
+
+local function js_syntax_hints(code, err)
+  if not err:find("SyntaxError:", 1, true) then
+    return ""
+  end
+  local candidates = js_error_lines(code, err)
+  if not candidates then
+    return ""
+  end
+
+  local hints = {}
+  local is_obj_or_str_tok = err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ','", 1, true)
+    or err:find("Unexpected string", 1, true)
+    or err:find("unexpected end of string", 1, true)
+
+  if not is_obj_or_str_tok then
+    for _, line in ipairs(candidates) do
+      if line:match("^%s*import%f[^%w_$]") or line:match(";%s*import%f[^%w_$]") then
+        hints[#hints + 1] = JS_IMPORT_HINT
+        break
+      end
+    end
+  end
+
+  if err:find("Unexpected token '}'", 1, true) or err:find("Unexpected token ','", 1, true) then
+    local has_obj_call = code:match("[%a_][%w_%.]*%s*%(%s*%{") ~= nil
+    for _, line in ipairs(candidates) do
+      if
+        line:match("[%a_][%w_%.]*%s*%(%s*%{")
+        or (has_obj_call and (line:match("^%s*}%s*%)") or line:match("^%s*['\"`%d]")))
+      then
+        hints[#hints + 1] = JS_OBJECT_KEY_HINT
+        break
+      end
+    end
+  end
+
   for _, line in ipairs(candidates) do
-    if line then
-      local fn_call = line:match("%f[%w_]" .. lib_name .. "%.([%a_][%w_]*)")
-      if fn_call and not known_fns[fn_call] then
-        return fn_call
-      end
-      if line:match("%f[%w_]" .. lib_name .. "%s*%(") then
-        return "..."
-      end
+    if line:find("'''", 1, true) or line:find('"""', 1, true) then
+      hints[#hints + 1] = JS_TRIPLE_QUOTE_HINT
+      break
+    end
+  end
+
+  return table.concat(hints)
+end
+
+local function js_stack_line_calls(code, err, lib_name, known_fns)
+  local candidates = js_error_lines(code, err)
+  if not candidates then
+    return nil
+  end
+  for _, line in ipairs(candidates) do
+    local fn_call = line:match("%f[%w_]" .. lib_name .. "%.([%a_][%w_]*)")
+    if fn_call and not known_fns[fn_call] then
+      return fn_call
+    end
+    if line:match("%f[%w_]" .. lib_name .. "%s*%(") then
+      return "..."
     end
   end
   return nil
@@ -1045,12 +1105,7 @@ local function handler(input, ctx)
       if input.code:find(JS_PROMISE_ALL, 1, true) then
         hint = hint .. GATHER_HINT
       end
-      if
-        err:find("SyntaxError:", 1, true)
-        and (input.code:match("^%s*import%s") or input.code:match("\n%s*import%s"))
-      then
-        hint = hint .. JS_IMPORT_HINT
-      end
+      hint = hint .. js_syntax_hints(input.code, err)
       hint = hint .. js_missing_global_hint(tools, err)
     else
       -- The run is already paid for, so point a script that reached for
