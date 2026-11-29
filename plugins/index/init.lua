@@ -143,16 +143,6 @@ local function render_index(skeleton, ctx, ext, line_meta)
   return buf
 end
 
-maki.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
-})
-
-maki.api.register_prompt_hint({
-  slot = "efficient_tools",
-  content = "index",
-})
-
 maki.api.register_tool({
   name = "index",
   permission = "fs_read",
@@ -160,7 +150,7 @@ maki.api.register_tool({
   description = [[
 Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
 
-- Use this FIRST to understand file structure before using read with offset/limit.
+- Use when you need a file's structure or symbols before reading specific offset/limit sections.
 - Supports source files in different programming languages and markdown.
 - Falls back with an error on unsupported languages. Use read instead.]],
 

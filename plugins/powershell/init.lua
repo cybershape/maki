@@ -5,7 +5,7 @@ local BASE = [[
 - Use `workdir` param instead of `cd` or `Set-Location`.
 - Interactive commands are not supported.
 - Use `head` or `tail` param to limit output lines instead of piping to `Select-Object -First`.
-- Provide a short `toolcall_reason` (3-5 words).]]
+- Provide a short `toolcall_reason` (one short sentence).]]
 
 local V5_NOTE =
   "Windows PowerShell 5.1 environment. Prefer one statement per call or separate statements with `;` (chained `&&` / `||` are automatically shimmed)."

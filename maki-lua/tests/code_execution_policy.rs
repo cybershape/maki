@@ -1997,6 +1997,64 @@ fn js_read_path_not_found_emits_exists_sync_hint() {
     assert!(err.contains(JS_EXISTS_HINT_SUBSTR), "got: {err}");
 }
 
+#[test]
+fn js_error_emits_at_most_one_hint_by_priority() {
+    let (reg, _host) = setup_js();
+    let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
+
+    // Promise.all + missing object key: object-key syntax hint wins, GATHER_HINT is suppressed.
+    let err_obj_with_promise_all = exec_code(
+        &reg,
+        &ctx,
+        "await Promise.all([interp_echo({ msg: 'a', 'b' })]);",
+    )
+    .expect_err("broken syntax inside Promise.all must fail");
+    assert!(
+        err_obj_with_promise_all.contains(JS_OBJECT_KEY_HINT_SUBSTR),
+        "got: {err_obj_with_promise_all}"
+    );
+    assert!(
+        !err_obj_with_promise_all.contains(GATHER_HINT_SUBSTR),
+        "must not stack GATHER_HINT onto syntax hint: {err_obj_with_promise_all}"
+    );
+
+    // Importing an MCP library inside Promise.all: targeted MCP global hint wins alone.
+    let err_mcp_import = exec_code(
+        &reg,
+        &ctx,
+        "import srv from 'srv';\nawait Promise.all([srv.fetch_issue({})]);",
+    )
+    .expect_err("importing global MCP object must fail");
+    assert!(
+        err_mcp_import.contains("external library already injected as a global object"),
+        "got: {err_mcp_import}"
+    );
+    assert!(
+        !err_mcp_import.contains(JS_IMPORT_HINT_SUBSTR),
+        "must not stack generic JS_IMPORT_HINT onto MCP import hint: {err_mcp_import}"
+    );
+    assert!(
+        !err_mcp_import.contains(GATHER_HINT_SUBSTR),
+        "must not stack GATHER_HINT onto MCP import hint: {err_mcp_import}"
+    );
+
+    // Missing object key when template string mentions `import srv`: JS_OBJECT_KEY_HINT wins, no false MCP import hint.
+    let err_obj_with_mcp_str = exec_code(
+        &reg,
+        &ctx,
+        "await interp_echo({ msg: 'a', 'b' });\nawait interp_echo({ msg: `import srv` });",
+    )
+    .expect_err("missing key must fail");
+    assert!(
+        err_obj_with_mcp_str.contains(JS_OBJECT_KEY_HINT_SUBSTR),
+        "got: {err_obj_with_mcp_str}"
+    );
+    assert!(
+        !err_obj_with_mcp_str.contains("external library already injected"),
+        "must not emit false MCP import hint from string literal: {err_obj_with_mcp_str}"
+    );
+}
+
 #[test_case::test_case(
     "await interp_fail()\nawait srv.fetch_issue()",
     FAIL_MSG

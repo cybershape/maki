@@ -6,6 +6,7 @@
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
+local tool_filter = require("maki.tool_filter")
 
 local ENGINE_PYTHON = "python"
 local ENGINE_JS = "js"
@@ -293,21 +294,6 @@ local function js_syntax_hints(code, err)
     return ""
   end
 
-  local hints = {}
-  local is_obj_or_str_tok = err:find("Unexpected token '}'", 1, true)
-    or err:find("Unexpected token ','", 1, true)
-    or err:find("Unexpected string", 1, true)
-    or err:find("unexpected end of string", 1, true)
-
-  if not is_obj_or_str_tok then
-    for _, line in ipairs(candidates) do
-      if line:match("^%s*import%f[^%w_$]") or line:match(";%s*import%f[^%w_$]") then
-        hints[#hints + 1] = JS_IMPORT_HINT
-        break
-      end
-    end
-  end
-
   if err:find("Unexpected token '}'", 1, true) or err:find("Unexpected token ','", 1, true) then
     local has_obj_call = code:match("[%a_][%w_%.]*%s*%(%s*%{") ~= nil
     for _, line in ipairs(candidates) do
@@ -315,20 +301,30 @@ local function js_syntax_hints(code, err)
         line:match("[%a_][%w_%.]*%s*%(%s*%{")
         or (has_obj_call and (line:match("^%s*}%s*%)") or line:match("^%s*['\"`%d]")))
       then
-        hints[#hints + 1] = JS_OBJECT_KEY_HINT
-        break
+        return JS_OBJECT_KEY_HINT
       end
     end
   end
 
   for _, line in ipairs(candidates) do
     if line:find("'''", 1, true) or line:find('"""', 1, true) then
-      hints[#hints + 1] = JS_TRIPLE_QUOTE_HINT
-      break
+      return JS_TRIPLE_QUOTE_HINT
     end
   end
 
-  return table.concat(hints)
+  local is_obj_or_str_tok = err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ','", 1, true)
+    or err:find("Unexpected string", 1, true)
+    or err:find("unexpected end of string", 1, true)
+  if not is_obj_or_str_tok then
+    for _, line in ipairs(candidates) do
+      if line:match("^%s*import%f[^%w_$]") or line:match(";%s*import%f[^%w_$]") then
+        return JS_IMPORT_HINT
+      end
+    end
+  end
+
+  return ""
 end
 
 local function js_runtime_hints(err)
@@ -375,11 +371,20 @@ local function mcp_library_hint(libs, code, err, is_js)
     return string.format('library_help(library_name="%s", function_name="%s")', lib_name, fn_name)
   end
 
+  local allow_js_import_scan = not (
+    is_js
+    and (
+      err:find("Unexpected token '}'", 1, true)
+      or err:find("Unexpected token ','", 1, true)
+      or err:find("Unexpected string", 1, true)
+      or err:find("unexpected end of string", 1, true)
+    )
+  )
   local mcp_wires = {}
   for _, lib in ipairs(libs) do
     local lib_name = identifier_alias(lib.name)
     if lib_name then
-      local tried_import = code:match("import%s+" .. lib_name)
+      local tried_import = (allow_js_import_scan and code:match("import%s+" .. lib_name))
         or err:find("No module named '" .. lib_name .. "'", 1, true)
         or (
           is_js
@@ -538,23 +543,36 @@ local function build_body(ctx, code)
   return buf, view, highlight
 end
 
-local function build_description(batch_disabled, mcp_lib_names)
+local function common_description_parts(batch_disabled, mcp_lib_names, is_js)
   local use_prefix = batch_disabled and "Use for parallel/batch calls (the batch tool is disabled; use gather), "
     or "Use for "
-  local concurrency = batch_disabled
-      and "- Concurrency / Batch execution: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-    or "- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot."
+  local concurrency
+  if is_js then
+    concurrency = batch_disabled
+        and "- Concurrency / Batch execution: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
+      or "- Concurrency: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot."
+  else
+    concurrency = batch_disabled
+        and "- Concurrency / Batch execution: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
+      or "- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot."
+  end
   local single_call = batch_disabled
       and "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly (batching 2+ independent calls via gather is allowed when batch is disabled)."
     or "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly."
 
   local mcp_line = ""
   if mcp_lib_names and #mcp_lib_names > 0 then
-    mcp_line = string.format(
-      "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT write `import <lib>`, call directly via `await <lib>.<fn>(...)`). Functions that declare an output schema return a dict/list directly (no `json.loads` needed); others return strings.",
-      table.concat(mcp_lib_names, ", ")
-    )
+    local fmt = is_js
+        and "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT import or require, call directly via `await <lib>.<fn>({ ... })`). Functions that declare an output schema return an object/array directly (no `JSON.parse` needed); others return strings."
+      or "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT write `import <lib>`, call directly via `await <lib>.<fn>(...)`). Functions that declare an output schema return a dict/list directly (no `json.loads` needed); others return strings."
+    mcp_line = string.format(fmt, table.concat(mcp_lib_names, ", "))
   end
+
+  return use_prefix, concurrency, mcp_line, single_call
+end
+
+local function build_description(batch_disabled, mcp_lib_names)
+  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names, false)
 
   return ([[Execute a minimal embedded Python subset (Monty sandbox) — NOT a full standard Python runtime.
 
@@ -590,22 +608,7 @@ Syntax & Execution Limitations (Frequent Failure Points):
 end
 
 local function build_js_description(batch_disabled, mcp_lib_names)
-  local use_prefix = batch_disabled and "Use for parallel/batch calls (the batch tool is disabled; use gather), "
-    or "Use for "
-  local concurrency = batch_disabled
-      and "- Concurrency / Batch execution: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-    or "- Concurrency: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot."
-  local single_call = batch_disabled
-      and "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly (batching 2+ independent calls via gather is allowed when batch is disabled)."
-    or "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly."
-
-  local mcp_line = ""
-  if mcp_lib_names and #mcp_lib_names > 0 then
-    mcp_line = string.format(
-      "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT import or require, call directly via `await <lib>.<fn>({ ... })`). Functions that declare an output schema return an object/array directly (no `JSON.parse` needed); others return strings.",
-      table.concat(mcp_lib_names, ", ")
-    )
-  end
+  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names, true)
 
   return ([[Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime.
 
@@ -709,25 +712,6 @@ local function interpreter_tools(tools, audience, workflow)
   return out
 end
 
-local function matches_filter(name, dctx, alias)
-  if dctx.only then
-    for _, n in ipairs(dctx.only) do
-      if n == name or (alias and n == alias) then
-        return true
-      end
-    end
-    return false
-  end
-  if dctx.except then
-    for _, n in ipairs(dctx.except) do
-      if n == name or (alias and n == alias) then
-        return false
-      end
-    end
-  end
-  return true
-end
-
 local function signature(t)
   local schema_props = (t.schema and t.schema.properties) or {}
   local required = {}
@@ -772,14 +756,14 @@ local function describe(dctx)
       table.insert(mcp_lib_names, lib_name)
     end
   end
-  local batch_disabled = not matches_filter("batch", dctx)
+  local batch_disabled = not tool_filter.matches("batch", dctx)
   local base_desc = build_active_description(batch_disabled, mcp_lib_names)
   local parts = { base_desc, IS_JS and JS_TOOLS_HEADER or TOOLS_HEADER }
   local has_workflow_only, gated = false, {}
   -- Ask as if workflow were on, then hold back what it would unlock: those
   -- names are listed as not callable, so the model stops trying them.
   for _, t in ipairs(interpreter_tools(maki.api.get_tools(), dctx.audience, true)) do
-    if matches_filter(t.name, dctx, t.alias) then
+    if tool_filter.matches(t.name, dctx, t.alias) then
       if t.workflow_only and not dctx.workflow then
         gated[#gated + 1] = t.name
       else
@@ -914,6 +898,42 @@ local function file_access(tools, schemas, ctx)
     return true
   end
   return files
+end
+
+local function pick_error_hint(libs, tools, code, err, is_js)
+  local mcp_hint = mcp_library_hint(libs, code, err, is_js)
+  if mcp_hint ~= "" then
+    return mcp_hint
+  end
+  if is_js then
+    local syntax = js_syntax_hints(code, err)
+    if syntax ~= "" then
+      return syntax
+    end
+    local missing_global = js_missing_global_hint(tools, err)
+    if missing_global ~= "" then
+      return missing_global
+    end
+    local runtime = js_runtime_hints(err)
+    if runtime ~= "" then
+      return runtime
+    end
+    return code:find(JS_PROMISE_ALL, 1, true) and GATHER_HINT or ""
+  end
+
+  local py_hint = ""
+  local exception = err:match(EXCEPTION_LINE) or ""
+  for _, entry in ipairs(ERROR_HINTS) do
+    if exception:find(entry[1]) then
+      py_hint = entry[2]
+      break
+    end
+  end
+  py_hint = py_hint .. unsupported_module_hint(tools, err)
+  if py_hint ~= "" then
+    return py_hint
+  end
+  return code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
 end
 
 local function handler(input, ctx)
@@ -1129,30 +1149,9 @@ local function handler(input, ctx)
     err = shell_hint(tools, err, (err:gsub(REMOVAL_BASH, REMOVAL_POWERSHELL, 1)))
     view:append_text(err)
     view:finish()
-    local hint = ""
-    if IS_JS then
-      if input.code:find(JS_PROMISE_ALL, 1, true) then
-        hint = hint .. GATHER_HINT
-      end
-      hint = hint .. js_syntax_hints(input.code, err)
-      hint = hint .. js_missing_global_hint(tools, err)
-      hint = hint .. js_runtime_hints(err)
-    else
-      -- The run is already paid for, so point a script that reached for
-      -- `asyncio.gather` at the wrapper that would have kept its other results.
-      hint = input.code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
-      local exception = err:match(EXCEPTION_LINE) or ""
-      for _, entry in ipairs(ERROR_HINTS) do
-        if exception:find(entry[1]) then
-          hint = hint .. entry[2]
-          break
-        end
-      end
-    end
-    local mcp_hint = mcp_library_hint(libs, input.code, err, IS_JS)
-    local mod_hint = (not IS_JS and mcp_hint == "") and unsupported_module_hint(tools, err) or ""
+    local hint = pick_error_hint(libs, tools, input.code, err, IS_JS)
     return {
-      llm_output = output_limits.cut_middle(err .. hint .. mcp_hint .. mod_hint, max_lines, max_bytes),
+      llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes),
       is_error = true,
       body = buf,
       state = state,

@@ -13,7 +13,7 @@ use common::{
     wait_movable,
 };
 use maki_agent::tools::test_support::stub_ctx;
-use maki_agent::tools::{ToolContext, ToolRegistry};
+use maki_agent::tools::{DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent,
     ToolOutput,
@@ -1017,4 +1017,34 @@ fn a_bad_codename_is_refused() {
         assert!(result.is_error, "codename {bad:?} must be refused");
     }
     assert_eq!(probe(&reg)["sessions"], json!(0));
+}
+
+#[test]
+fn task_description_omits_batch_when_batch_is_filtered() {
+    let (reg, _host) = load_task_host();
+    let desc_for = |filter: ToolFilter| {
+        let asked = reg
+            .get(TASK_TOOL)
+            .expect("task tool must be registered")
+            .tool
+            .describe(&DescriptionContext {
+                filter: &filter,
+                audience: ToolAudience::MAIN,
+                workflow: false,
+                mcp: false,
+                mcp_libraries: None,
+            })
+            .expect("task must provide describe");
+        runtime().block_on(asked).expect("task describe succeeds")
+    };
+
+    let enabled = desc_for(ToolFilter::All);
+    assert!(enabled.contains("Best combined with batch."), "{enabled}");
+
+    let disabled = desc_for(ToolFilter::AllExcept(vec!["batch".into()]));
+    assert!(!disabled.contains("batch"), "{disabled}");
+    assert!(
+        disabled.contains("1. Launch independent tasks concurrently."),
+        "{disabled}"
+    );
 }

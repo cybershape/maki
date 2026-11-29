@@ -161,7 +161,7 @@ end
 
 local function format_warning_header(path, total_lines, limit, start, shown)
   return string.format(
-    "Note: '%s' is large (%d lines) and no slice range was specified (limit=%d). Showing only lines %d-%d to prevent context bloat.\nHint: Call `read` with `offset` and `limit` to inspect subsequent sections, or use `grep` to search for patterns.\n\n",
+    "Note: '%s' is large (%d lines) and no slice range was specified (limit=%d). Showing only lines %d-%d to prevent context bloat.\n\n",
     shorten_path(path),
     total_lines,
     limit,
@@ -385,7 +385,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- When using the **read** tool, only read the sections you actually need. For files > 400 lines, use the **index** tool first or specify targeted offset/limit slices.",
+  content = "- When using **read**, only read the sections you need; use **grep** to locate targets or **index** for structure on files > 400 lines.",
 })
 
 maki.api.register_tool({

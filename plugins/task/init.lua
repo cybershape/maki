@@ -4,6 +4,7 @@
 
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
+local tool_filter = require("maki.tool_filter")
 require("jobs")
 require("picker")
 require("stop")
@@ -190,7 +191,12 @@ local function release_codename(sid, name)
   end
 end
 
-local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
+local function build_description(batch_enabled)
+  local header_suffix = batch_enabled and " Best combined with batch." or ""
+  local launch_note = batch_enabled and "1. Launch independent tasks concurrently in a batch."
+    or "1. Launch independent tasks concurrently."
+  return string.format(
+    [[Launch an autonomous subagent to perform tasks independently.%s
 
 Subagent types (set via `subagent_type`):
 - `research` (default): Read-only tools. For codebase exploration or gathering context.
@@ -203,11 +209,17 @@ Lifecycle & coordination:
 - A synchronous task (`background = false`) blocks your turn until it finishes: no subagent can message you while you wait. Prefer background tasks so reports and steering keep flowing.
 
 Notes:
-1. Launch independent tasks concurrently in a batch.
+%s
 2. The subagent's output is not visible to the user. Summarize it in your response.
 3. Each invocation starts fresh - inline any needed context into the prompt (plus `after` for upstream task outputs).
 4. Tell it to return concise summaries with file:line refs, not full file contents.
-]]
+]],
+    header_suffix,
+    launch_note
+  )
+end
+
+local description = build_description(true)
 
 local examples = {
   {
@@ -432,6 +444,9 @@ end
 maki.api.register_tool({
   name = "task",
   description = description,
+  describe = function(dctx)
+    return build_description(tool_filter.matches("batch", dctx))
+  end,
   kind = "execute",
   audiences = { "main", "workflow" },
   examples = examples,

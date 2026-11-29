@@ -610,3 +610,40 @@ fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
     let view = run.live.as_ref().expect("the live buf").take().text();
     assert_eq!(view.lines().last(), Some(log_line.as_str()), "{view}");
 }
+
+#[test]
+fn bash_description_adapts_when_batch_is_disabled() {
+    let (reg, _host) = builtins_host(&json!({}));
+    let desc_for = |filter: ToolFilter| {
+        let asked = reg
+            .get(BASH_TOOL)
+            .expect("bash tool must be registered")
+            .tool
+            .describe(&DescriptionContext {
+                filter: &filter,
+                audience: ToolAudience::MAIN,
+                workflow: false,
+                mcp: false,
+                mcp_libraries: None,
+            })
+            .expect("bash must provide describe");
+        runtime().block_on(asked).expect("bash describe succeeds")
+    };
+
+    let all = desc_for(ToolFilter::All);
+    assert!(all.contains("Use batch for independent ones."), "{all}");
+
+    let no_batch = desc_for(ToolFilter::AllExcept(vec![BATCH_TOOL.into()]));
+    assert!(!no_batch.contains("Use batch"), "{no_batch}");
+    assert!(
+        no_batch.contains("Use code_execution with gather for independent ones."),
+        "{no_batch}"
+    );
+
+    let neither = desc_for(ToolFilter::AllExcept(vec![
+        BATCH_TOOL.into(),
+        "code_execution".into(),
+    ]));
+    assert!(!neither.contains("Use batch"), "{neither}");
+    assert!(!neither.contains("Use code_execution"), "{neither}");
+}

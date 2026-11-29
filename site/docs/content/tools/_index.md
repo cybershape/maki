@@ -34,7 +34,7 @@ Execute a command through Windows PowerShell. Windows PowerShell 5.1 environment
 - Use `workdir` param instead of `cd` or `Set-Location`.
 - Interactive commands are not supported.
 - Use `head` or `tail` param to limit output lines instead of piping to `Select-Object -First`.
-- Provide a short `toolcall_reason` (3-5 words).
+- Provide a short `toolcall_reason` (one short sentence).
 
 **Permission:** `run`
 
