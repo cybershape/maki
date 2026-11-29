@@ -56,6 +56,13 @@ const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty r
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
+/// A reply that never arrived leaves no trace the model can see, so it is told
+/// once and asked to send it again. A second miss is the provider, not the
+/// model, and asking again only repeats the wait.
+const MAX_UNDELIVERED: u32 = 1;
+const UNDELIVERED_NOTE: &str =
+    "The previous reply never arrived. Asking the model to send it again.";
+const UNDELIVERED_PROMPT: &str = "Your previous reply was not delivered. The stream stalled before any text or tool arguments arrived, so nothing was executed. Continue from the last completed step. If you were about to call a tool, call it again; that call never ran. If its arguments were large, split them into a smaller call instead of sending the same one again.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
@@ -194,6 +201,8 @@ pub struct Agent<'h> {
     reauth: bool,
     reauth_attempts: u32,
     overflow_recoveries: u32,
+    /// Replies that stalled before delivering anything, this run.
+    undelivered: u32,
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
@@ -252,6 +261,7 @@ impl<'h> Agent<'h> {
             reauth: false,
             reauth_attempts: 0,
             overflow_recoveries: 0,
+            undelivered: 0,
             opts: RequestOptions::default(),
             session_id: params.session_id,
             background_for: params.background_for,
@@ -823,6 +833,7 @@ impl<'h> Agent<'h> {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
+                self.undelivered = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
                 r
             }
@@ -851,6 +862,9 @@ impl<'h> Agent<'h> {
             }
             Err(StreamError::Refused(e)) => {
                 return self.recover_refused_body(e);
+            }
+            Err(StreamError::Other(e)) if self.recover_undelivered(&e)? => {
+                return Ok(TurnOutcome::Continue);
             }
             Err(StreamError::Other(e)) => {
                 error!(error = %e, model = %self.model.id, self.num_turns, "stream_message failed");
@@ -1196,6 +1210,28 @@ impl<'h> Agent<'h> {
             num_turns: self.num_turns,
             reason,
         })
+    }
+
+    /// A reply that stalled before any of it arrived. The model has no way to
+    /// know: the failed request left nothing in the transcript, so the next one
+    /// would read as two user messages in a row and repeat the same call. Told
+    /// once what happened, it can resend. `true` when this miss was recovered.
+    fn recover_undelivered(&mut self, err: &AgentError) -> Result<bool, AgentError> {
+        if !matches!(err, AgentError::NoData { .. }) || self.undelivered >= MAX_UNDELIVERED {
+            return Ok(false);
+        }
+        self.undelivered += 1;
+        warn!(error = %err, attempt = self.undelivered, "reply was not delivered, asking the model to resend");
+        // The same cue a retry uses to drop the row that was still receiving
+        // arguments. Nothing arrived, so there is no text to lose with it.
+        self.event_tx.send(AgentEvent::Retry {
+            attempt: self.undelivered,
+            message: UNDELIVERED_NOTE.into(),
+            delay_ms: 0,
+        })?;
+        self.history
+            .push(Message::synthetic(UNDELIVERED_PROMPT.into()));
+        Ok(true)
     }
 
     /// The turn came back without text, so [`Message::empty_marker`] takes its
@@ -1810,6 +1846,107 @@ mod tests {
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
             Box::pin(async { unimplemented!() })
+        }
+    }
+
+    /// Fails with `no data` for `stalls` requests, then answers. `repeat` runs
+    /// that whole sequence again, so a miss after a delivered reply is a new
+    /// streak. Each request's messages are kept.
+    struct StallingProvider {
+        plan: Mutex<Vec<u32>>,
+        seen: Arc<Mutex<Vec<Vec<Value>>>>,
+    }
+
+    impl Provider for StallingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(
+                    messages
+                        .iter()
+                        .map(|m| serde_json::to_value(m).unwrap())
+                        .collect(),
+                );
+                let mut plan = self.plan.lock().unwrap();
+                let stalls = plan.first_mut().expect("the plan ran out");
+                if *stalls > 0 {
+                    *stalls -= 1;
+                    return Err(AgentError::NoData { secs: STALL_SECS });
+                }
+                plan.remove(0);
+                Ok(text_response(StopReason::EndTurn))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    const STALL_SECS: u64 = 300;
+
+    /// Nothing arrived, so the model never sees its own attempt. One note tells
+    /// it to resend, and that note is what the next request carries. A second
+    /// miss is the provider's and ends the run instead of asking forever.
+    #[test_case(vec![1], true, 1, 1    ; "one_miss_is_resent")]
+    #[test_case(vec![2], false, 1, 1   ; "a_second_miss_ends_the_run")]
+    #[test_case(vec![1, 1], true, 2, 2 ; "a_delivered_reply_resets_the_count")]
+    #[tokio::test]
+    async fn an_undelivered_reply_is_asked_for_once(
+        plan: Vec<u32>,
+        resumes: bool,
+        expected_notes: usize,
+        runs: usize,
+    ) {
+        let seen = Arc::default();
+        let provider = StallingProvider {
+            plan: Mutex::new(plan),
+            seen: Arc::clone(&seen),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+
+        let mut result = agent.run(default_input()).await;
+        if runs > 1 {
+            // A delivered reply ends its run, so a later miss is a new one.
+            result = agent.run(default_input()).await;
+        }
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        let notices = events
+            .iter()
+            .filter(|e| {
+                matches!(&e.event, AgentEvent::Retry { message, .. } if message == UNDELIVERED_NOTE)
+            })
+            .count();
+        assert_eq!(notices, expected_notes, "asked the wrong number of times");
+
+        let requests = seen.lock().unwrap();
+        assert!(requests.len() > 1, "never resent");
+        let resent = &requests[1];
+        assert!(
+            resent
+                .iter()
+                .any(|m| m.to_string().contains(UNDELIVERED_PROMPT)),
+            "the resend was not told the reply never arrived: {resent:?}"
+        );
+
+        if resumes {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(AgentError::NoData { .. })),
+                "{result:?}"
+            );
         }
     }
 

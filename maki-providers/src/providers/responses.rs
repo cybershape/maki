@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -8,9 +8,8 @@ use reqwest::Client;
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, warn};
-
-use std::sync::Arc;
 
 use crate::model::{Model, ModelInfo};
 use crate::provider::{BoxFuture, Provider};
@@ -21,6 +20,7 @@ use crate::{
     StreamResponse, ThinkingConfig, TokenUsage, dialect,
 };
 
+use maki_config::DEFAULT_STREAM_TIMEOUT_SECS;
 use maki_config::providers::ProvidersConfig;
 use maki_storage::frame::ReasoningFrame;
 use maki_storage::id::{MakiId, SessionRef};
@@ -33,6 +33,9 @@ const SERVICE_TIER_FAST: &str = "fast";
 const GPT_6_2_FRAGMENT: &[u8] = b"gpt-6.2";
 const CONFIGURATION_UPDATE: &str = "configuration_update";
 const SSE_DONE_SENTINEL: &str = "[DONE]";
+const UNKNOWN_SSE_ERROR: &str = "unknown error";
+const RESPONSE_FAILED_MESSAGE: &str = "response generation failed";
+const RESPONSE_CANCELLED_MESSAGE: &str = "response cancelled";
 
 fn is_gpt_6_2(model_id: &str) -> bool {
     model_id
@@ -380,7 +383,7 @@ pub(crate) async fn do_stream(
     body: &Value,
     event_tx: &UnboundedSender<ProviderEvent>,
     auth: &ResolvedAuth,
-    stream_timeout: Duration,
+    timeouts: super::Timeouts,
 ) -> Result<StreamResponse, AgentError> {
     let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
         message: "Responses API requires a base_url in auth".into(),
@@ -390,14 +393,7 @@ pub(crate) async fn do_stream(
         strip_summary(body.to_mut());
     }
     let result = post_responses(
-        client,
-        model,
-        headers,
-        &body,
-        event_tx,
-        auth,
-        base,
-        stream_timeout,
+        client, model, headers, &body, event_tx, auth, base, timeouts,
     )
     .await;
     match result {
@@ -405,14 +401,7 @@ pub(crate) async fn do_stream(
             reject_summary(base);
             strip_summary(body.to_mut());
             post_responses(
-                client,
-                model,
-                headers,
-                &body,
-                event_tx,
-                auth,
-                base,
-                stream_timeout,
+                client, model, headers, &body, event_tx, auth, base, timeouts,
             )
             .await
         }
@@ -429,7 +418,7 @@ async fn post_responses(
     event_tx: &UnboundedSender<ProviderEvent>,
     auth: &ResolvedAuth,
     base: &str,
-    stream_timeout: Duration,
+    timeouts: super::Timeouts,
 ) -> Result<StreamResponse, AgentError> {
     let json_body = serde_json::to_vec(body)?;
 
@@ -447,9 +436,13 @@ async fn post_responses(
         "sending Responses API request"
     );
 
-    ok_sse(client, request, stream_timeout, |body| {
-        parse_sse(body, event_tx)
-    })
+    ok_sse(
+        client,
+        request,
+        timeouts.stream,
+        timeouts.low_speed,
+        |body| parse_sse_with_timeout(body, event_tx, timeouts.stream),
+    )
     .await
 }
 
@@ -861,7 +854,7 @@ impl Provider for ResponsesProvider {
                 &body,
                 event_tx,
                 &auth,
-                self.timeouts.stream,
+                self.timeouts,
             )
             .await
         })
@@ -880,9 +873,66 @@ struct ToolAccumulator {
     arguments: String,
 }
 
+fn parse_sse_error(data: &str) -> AgentError {
+    if let Ok(ev) = serde_json::from_str::<crate::providers::SseErrorPayload>(data) {
+        warn!(error_type = %ev.error.r#type, message = %ev.error.message, "SSE error in stream");
+        return ev.into_agent_error();
+    }
+    let parsed: Value = serde_json::from_str(data).unwrap_or_default();
+    let message = parsed["message"]
+        .as_str()
+        .or_else(|| parsed["error"]["message"].as_str())
+        .unwrap_or(UNKNOWN_SSE_ERROR)
+        .to_string();
+    AgentError::api(FAILED_RESPONSE_STATUS, message)
+}
+
+fn failed_response_error(parsed: &Value, default_message: &str) -> AgentError {
+    let error = &parsed["response"]["error"];
+    let message = error["message"]
+        .as_str()
+        .unwrap_or(default_message)
+        .to_string();
+    let status = error["code"]
+        .as_str()
+        .and_then(sse_error_status)
+        .unwrap_or(FAILED_RESPONSE_STATUS);
+    AgentError::api(status, message)
+}
+
+fn next_progress_deadline(timeout: Duration) -> Option<TokioInstant> {
+    TokioInstant::now().checked_add(timeout)
+}
+
+/// A stream that already delivered something and then went quiet is worth
+/// another try. One that only ever sent keep-alives, or the tool's name with
+/// no arguments, is not: retrying it repeats the same wait.
+fn stall(timeout: Duration, delivered: bool) -> AgentError {
+    let secs = timeout.as_secs();
+    if delivered {
+        AgentError::Timeout { secs }
+    } else {
+        AgentError::NoData { secs }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn parse_sse(
+    events: SseBody,
+    event_tx: &UnboundedSender<ProviderEvent>,
+) -> Result<StreamResponse, AgentError> {
+    parse_sse_with_timeout(
+        events,
+        event_tx,
+        Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
+    )
+    .await
+}
+
+pub(crate) async fn parse_sse_with_timeout(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
+    stream_timeout: Duration,
 ) -> Result<StreamResponse, AgentError> {
     let mut text = String::new();
     let mut reasoning_text = String::new();
@@ -891,24 +941,30 @@ pub(crate) async fn parse_sse(
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
     let mut is_first_content = true;
+    let mut last_prompt_progress: Option<(u32, u32, u32)> = None;
+    let mut progress_deadline = next_progress_deadline(stream_timeout);
+    let mut delivered = false;
 
-    while let Some(event) = events.try_next().await? {
+    loop {
+        let next = match progress_deadline {
+            Some(deadline) => match timeout_at(deadline, events.try_next()).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(AgentError::NoData { .. })) => return Err(stall(stream_timeout, delivered)),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(stall(stream_timeout, delivered)),
+            },
+            None => events.try_next().await?,
+        };
+        let Some(event) = next else {
+            break;
+        };
         let Some(data) = event.data.as_deref().map(str::trim) else {
             continue;
         };
         let current_event = event.event.as_deref().map_or("", str::trim);
 
         if current_event == "error" {
-            if let Ok(ev) = serde_json::from_str::<crate::providers::SseErrorPayload>(data) {
-                warn!(error_type = %ev.error.r#type, message = %ev.error.message, "SSE error in stream");
-                return Err(ev.into_agent_error());
-            }
-            let parsed: Value = serde_json::from_str(data).unwrap_or_default();
-            let message = parsed["message"]
-                .as_str()
-                .unwrap_or("unknown error")
-                .to_string();
-            return Err(AgentError::api(500, message));
+            return Err(parse_sse_error(data));
         }
 
         if data == SSE_DONE_SENTINEL {
@@ -922,12 +978,16 @@ pub(crate) async fn parse_sse(
         } else {
             current_event
         };
+        let mut made_progress = false;
 
         match event {
+            "error" => return Err(parse_sse_error(data)),
+
             "response.output_text.delta" => {
                 if let Some(delta) = parsed["delta"].as_str()
                     && !delta.is_empty()
                 {
+                    made_progress = true;
                     let delta = if is_first_content {
                         is_first_content = false;
                         delta.trim_start().to_string()
@@ -971,7 +1031,7 @@ pub(crate) async fn parse_sse(
                     Some("reasoning") => {
                         reasoning_id = item["id"].as_str().map(str::to_owned);
                     }
-                    _ => {}
+                    _ => made_progress = true,
                 }
             }
 
@@ -997,6 +1057,7 @@ pub(crate) async fn parse_sse(
                             .unwrap_or_default();
                         if !name.is_empty() {
                             acc.name = name.to_string();
+                            made_progress = true;
                             event_tx.send(ProviderEvent::ToolUseStart {
                                 id: acc.call_id.clone(),
                                 name: acc.name.clone(),
@@ -1004,6 +1065,7 @@ pub(crate) async fn parse_sse(
                         }
                     }
                     if !delta.is_empty() {
+                        made_progress = true;
                         acc.arguments.push_str(&delta);
                     }
                 }
@@ -1014,6 +1076,11 @@ pub(crate) async fn parse_sse(
                     let processed = pp["processed"].as_u64().unwrap_or(0) as u32;
                     let total = pp["total"].as_u64().unwrap_or(0) as u32;
                     let cache = pp["cache"].as_u64().unwrap_or(0) as u32;
+                    let progress = (processed, total, cache);
+                    if last_prompt_progress.is_some() && last_prompt_progress != Some(progress) {
+                        made_progress = true;
+                    }
+                    last_prompt_progress = Some(progress);
                     event_tx.send(ProviderEvent::PromptProgress {
                         processed,
                         total,
@@ -1056,6 +1123,7 @@ pub(crate) async fn parse_sse(
                         }
                         if !arguments.is_empty() {
                             acc.arguments = arguments;
+                            made_progress = true;
                         }
                         if should_emit_start {
                             event_tx.send(ProviderEvent::ToolUseStart {
@@ -1076,7 +1144,10 @@ pub(crate) async fn parse_sse(
                             name,
                             arguments,
                         });
+                        made_progress = true;
                     }
+                } else {
+                    made_progress = true;
                 }
             }
 
@@ -1084,6 +1155,7 @@ pub(crate) async fn parse_sse(
                 if let Some(delta) = parsed["delta"].as_str()
                     && !delta.is_empty()
                 {
+                    made_progress = true;
                     reasoning_text.push_str(delta);
                     event_tx.send(ProviderEvent::ThinkingDelta {
                         text: delta.to_string(),
@@ -1091,18 +1163,30 @@ pub(crate) async fn parse_sse(
                 }
             }
 
-            "response.reasoning_summary_part.added" if !reasoning_text.is_empty() => {
-                reasoning_text.push_str("\n\n");
-                event_tx.send(ProviderEvent::ThinkingDelta {
-                    text: "\n\n".to_string(),
-                })?;
+            "response.reasoning_summary_part.added" => {
+                made_progress = true;
+                if !reasoning_text.is_empty() {
+                    reasoning_text.push_str("\n\n");
+                    event_tx.send(ProviderEvent::ThinkingDelta {
+                        text: "\n\n".to_string(),
+                    })?;
+                }
             }
 
-            "response.completed" => {
+            "response.completed" | "response.done" => {
+                let status = parsed["response"]["status"].as_str().unwrap_or("completed");
+                if status == "failed" {
+                    return Err(failed_response_error(&parsed, RESPONSE_FAILED_MESSAGE));
+                }
+                if status == "cancelled" {
+                    return Err(failed_response_error(&parsed, RESPONSE_CANCELLED_MESSAGE));
+                }
+                if status == "completed" && !parsed["response"]["error"].is_null() {
+                    return Err(failed_response_error(&parsed, RESPONSE_FAILED_MESSAGE));
+                }
                 if let Some(parsed_usage) = parse_usage(&parsed) {
                     usage = parsed_usage;
                 }
-                let status = parsed["response"]["status"].as_str().unwrap_or("completed");
                 stop_reason = Some(match status {
                     "completed" => {
                         if tool_accumulators.is_empty() {
@@ -1126,19 +1210,19 @@ pub(crate) async fn parse_sse(
             }
 
             "response.failed" => {
-                let error = &parsed["response"]["error"];
-                let message = error["message"]
-                    .as_str()
-                    .unwrap_or("response generation failed")
-                    .to_string();
-                let status = error["code"]
-                    .as_str()
-                    .and_then(sse_error_status)
-                    .unwrap_or(FAILED_RESPONSE_STATUS);
-                return Err(AgentError::api(status, message));
+                return Err(failed_response_error(&parsed, RESPONSE_FAILED_MESSAGE));
+            }
+
+            "response.cancelled" => {
+                return Err(failed_response_error(&parsed, RESPONSE_CANCELLED_MESSAGE));
             }
 
             _ => {}
+        }
+
+        if made_progress {
+            delivered = true;
+            progress_deadline = next_progress_deadline(stream_timeout);
         }
     }
 
@@ -1456,6 +1540,94 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             .unwrap();
         assert_eq!(resp.stop_reason, expected_stop_reason);
         assert!(matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "done"));
+    }
+
+    #[test_case(
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n",
+        500,
+        "boom"
+        ; "data_only_error_without_sse_event_line"
+    )]
+    #[test_case(
+        "event: response.cancelled\ndata: {\"response\":{\"status\":\"cancelled\"}}\n\n",
+        500,
+        RESPONSE_CANCELLED_MESSAGE
+        ; "response_cancelled_without_eof"
+    )]
+    #[test_case(
+        "event: response.completed\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"limited\"}}}\n\n",
+        429,
+        "limited"
+        ; "response_completed_failed_status_without_eof"
+    )]
+    #[tokio::test]
+    async fn parse_sse_returns_terminal_errors_without_waiting_for_eof(
+        sse: &str,
+        expected_status: u16,
+        expected_message: &str,
+    ) {
+        let (tx, _rx) = unbounded_channel();
+        let chunks =
+            stream::iter([Ok(Cursor::new(sse.as_bytes().to_vec()))]).chain(stream::pending());
+        let events = sse_events(chunks, Duration::from_secs(60));
+
+        let err = parse_sse(events, &tx)
+            .now_or_never()
+            .expect("terminal SSE error must not wait for stream EOF")
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Api { status, ref message, .. } if status == expected_status && message == expected_message),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test_case(b": keep-alive\n\n" ; "keep_alive_comment")]
+    #[test_case(b"data: {\"type\":\"response.in_progress\"}\n\n" ; "noop_in_progress")]
+    #[test_case(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n" ; "empty_delta")]
+    #[test_case(b"data: {\"type\":\"response.in_progress\",\"prompt_progress\":{\"processed\":10,\"total\":100,\"cache\":0}}\n\n" ; "stalled_prompt_progress")]
+    #[tokio::test(start_paused = true)]
+    async fn parse_sse_times_out_when_only_non_progress_frames_arrive(stall_frame: &'static [u8]) {
+        const PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
+        const TICK: Duration = Duration::from_secs(4);
+
+        let (tx, _rx) = unbounded_channel();
+        let chunks = stream::unfold((), move |()| async move {
+            tokio::time::sleep(TICK).await;
+            Some((Ok(Cursor::new(stall_frame.to_vec())), ()))
+        });
+        let events = sse_events(chunks, PROGRESS_TIMEOUT);
+
+        let err = parse_sse_with_timeout(events, &tx, PROGRESS_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::NoData { secs } if secs == PROGRESS_TIMEOUT.as_secs()),
+            "expected NoData, got {err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parse_sse_re_arms_progress_timeout_on_real_deltas() {
+        const PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
+        const HALF: Duration = Duration::from_secs(6);
+
+        let (tx, _rx) = unbounded_channel();
+        let frames: Vec<&'static [u8]> = vec![
+            b"event: response.output_text.delta\ndata: {\"delta\":\"a\"}\n\n",
+            b"event: response.output_text.delta\ndata: {\"delta\":\"b\"}\n\n",
+            b"event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
+        ];
+        let chunks = stream::iter(frames).then(|frame| async move {
+            tokio::time::sleep(HALF).await;
+            Ok(Cursor::new(frame.to_vec()))
+        });
+        let events = sse_events(chunks, PROGRESS_TIMEOUT);
+
+        let resp = parse_sse_with_timeout(events, &tx, PROGRESS_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        assert!(matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "ab"));
     }
 
     #[test_case("gpt-6.2", true ; "exact")]

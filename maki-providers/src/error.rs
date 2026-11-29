@@ -140,6 +140,12 @@ pub enum AgentError {
     Cancelled,
     #[error("stream timed out after {secs}s of inactivity")]
     Timeout { secs: u64 },
+    /// The response headers came back and then nothing at all did. Distinct
+    /// from [`Self::Timeout`], which is a stream that went quiet after it had
+    /// started: that one is worth another try, this one means the data is not
+    /// coming and trying again only burns the same wait.
+    #[error("no data for {secs}s")]
+    NoData { secs: u64 },
     #[error("system resumed from sleep ({0:?})")]
     SystemSleep(Duration),
     #[error("compaction returned no summary")]
@@ -175,6 +181,8 @@ pub enum ErrorProjection {
     Channel,
     Cancelled,
     Timeout,
+    /// Nothing arrived at all, so there is nothing to retry.
+    NoData,
     SystemSleep,
     EmptySummary,
 }
@@ -204,6 +212,7 @@ impl AgentError {
             Self::Channel => ErrorProjection::Channel,
             Self::Cancelled => ErrorProjection::Cancelled,
             Self::Timeout { .. } => ErrorProjection::Timeout,
+            Self::NoData { .. } => ErrorProjection::NoData,
             Self::SystemSleep(_) => ErrorProjection::SystemSleep,
             Self::EmptySummary => ErrorProjection::EmptySummary,
         }
@@ -234,6 +243,9 @@ impl AgentError {
             Self::Io(_) | Self::Http(_) => Some(RetryKind::Transient),
             Self::SystemSleep(_) => Some(RetryKind::Transient),
             Self::Timeout { .. } => Some(RetryKind::Timeout),
+            // A stream that never delivered a byte is not a dropped connection.
+            // Retrying it spends the same wait again and the turn never ends.
+            Self::NoData { .. } => None,
             Self::Api { .. }
             | Self::Config { .. }
             | Self::Tool { .. }
@@ -411,6 +423,7 @@ impl AgentError {
             Self::Http(e) if is_connect_failure(e) => CONNECT_FAILED_MESSAGE.into(),
             Self::Http(_) => NETWORK_ERROR_MESSAGE.into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
+            Self::NoData { secs } => format!("no data received for {secs}s"),
             Self::SystemSleep(_) => "system resumed from sleep, reconnecting".into(),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),
@@ -989,6 +1002,7 @@ mod tests {
             AgentError::Channel,
             AgentError::Cancelled,
             AgentError::Timeout { secs: TIMEOUT_SECS },
+            AgentError::NoData { secs: TIMEOUT_SECS },
             AgentError::SystemSleep(Duration::from_secs(TIMEOUT_SECS)),
             AgentError::EmptySummary,
         ]);

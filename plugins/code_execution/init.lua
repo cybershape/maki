@@ -476,6 +476,11 @@ local opts = maki.api.register_options(output_limits.extend({
     min = 5,
     desc = "Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it.",
   },
+  tool_timeout_secs = {
+    default = 300,
+    min = 5,
+    desc = "Default timeout in seconds for a child tool call inside code_execution when neither the tool call nor an outer script `timeout` sets one.",
+  },
   max_memory_mb = { default = 50, min = 10, desc = "Memory limit for the Python sandbox (MB)." },
 }))
 
@@ -1028,14 +1033,14 @@ local function handler(input, ctx)
         else
           -- The script clock stops while a tool call is awaited. Child tools keep
           -- their own default timeout unless overridden explicitly or relaxed by
-          -- an outer script timeout.
+          -- an outer script timeout, with `opts.tool_timeout_secs` as backstop.
           local explicit = type(tool_input) == "table" and tonumber(tool_input.timeout) or nil
           if explicit then
             call_opts = { timeout = explicit }
           elseif input.timeout and input.timeout > opts.timeout_secs then
             call_opts = { timeout = input.timeout }
           else
-            call_opts = {}
+            call_opts = { timeout = opts.tool_timeout_secs }
           end
         end
         call_opts.annotation_marks_caller = true

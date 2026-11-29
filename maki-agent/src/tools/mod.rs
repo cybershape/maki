@@ -5,7 +5,7 @@
 //! quotes, camelCase keys, extra wrappers). Plan mode rejects writes to
 //! anything but the plan file before they reach the tool.
 
-mod deadline;
+pub(crate) mod deadline;
 mod file_access;
 pub mod grep;
 pub mod hook;

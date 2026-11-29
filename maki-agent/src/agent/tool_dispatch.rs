@@ -1196,10 +1196,14 @@ async fn run_local_tool(
         tool_use_id: Some(id.clone()),
         ..ctx.clone()
     };
-    let (output, is_error) = match local(input.clone(), tool_ctx).await {
-        Ok(output) => (output, false),
-        Err(e) => {
+    let (output, is_error) = match ctx.deadline.race(local(input.clone(), tool_ctx)).await {
+        Ok(Ok(output)) => (output, false),
+        Ok(Err(e)) => {
             warn!(tool = %name, error = %e, "local tool failed");
+            (e, true)
+        }
+        Err(e) => {
+            warn!(tool = %name, error = %e, "local tool timed out");
             (e, true)
         }
     };
@@ -1366,9 +1370,10 @@ async fn execute_mcp_tool(
         return done(e.into(), true);
     }
 
-    let (text, is_error) = match mcp.call_tool(&tool, &input).await {
-        Ok(text) => (text, false),
-        Err(e) => (e.to_string(), true),
+    let (text, is_error) = match ctx.deadline.race(mcp.call_tool(&tool, &input)).await {
+        Ok(Ok(text)) => (text, false),
+        Ok(Err(e)) => (e.to_string(), true),
+        Err(e) => (e, true),
     };
     done(text.into(), is_error)
 }
@@ -3131,6 +3136,27 @@ mod tests {
             done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
             "got: {}",
             done.output.as_text()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_fails_mcp_and_local_calls() {
+        let mut mcp_context = mcp_ctx(&stub_mcp(&[PROBE_QUALIFIED]));
+        mcp_context.deadline = Deadline::after(Duration::ZERO);
+        let mcp_done = dispatch(&mcp_context, PROBE_WIRE, &serde_json::json!({})).await;
+        assert!(mcp_done.is_error);
+        assert_eq!(
+            mcp_done.output.as_text(),
+            crate::tools::deadline::DEADLINE_EXCEEDED
+        );
+
+        let mut local_context = local_ctx(PROBE_WIRE, |_| Ok(String::new()));
+        local_context.deadline = Deadline::after(Duration::ZERO);
+        let local_done = dispatch(&local_context, PROBE_WIRE, &serde_json::json!({})).await;
+        assert!(local_done.is_error);
+        assert_eq!(
+            local_done.output.as_text(),
+            crate::tools::deadline::DEADLINE_EXCEEDED
         );
     }
 

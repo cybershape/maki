@@ -9,6 +9,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::time::timeout;
+
 use crate::sleep::SleepDetector;
 
 pub(crate) const DEADLINE_EXCEEDED: &str = "timeout exceeded";
@@ -83,6 +85,18 @@ impl Deadline {
             Some(left) if left.is_zero() => Err(DEADLINE_EXCEEDED.into()),
             Some(left) => Ok(timeout_secs.min(left.as_secs().max(1))),
         }
+    }
+
+    pub async fn race<F: Future>(&self, fut: F) -> Result<F::Output, String> {
+        let Some(left) = self.remaining() else {
+            return Ok(fut.await);
+        };
+        if left.is_zero() {
+            return Err(DEADLINE_EXCEEDED.into());
+        }
+        timeout(left, fut)
+            .await
+            .map_err(|_| DEADLINE_EXCEEDED.into())
     }
 }
 

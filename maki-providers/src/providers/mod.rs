@@ -551,6 +551,7 @@ pub(crate) async fn ok_sse<T, F, Fut>(
     client: &Client,
     request: Request,
     stream_timeout: Duration,
+    idle: Duration,
     parse: F,
 ) -> Result<T, AgentError>
 where
@@ -561,25 +562,38 @@ where
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
         }
-        parse(sse_events(body_chunks(response), stream_timeout)).await
+        parse(sse_events(body_chunks(response, idle), stream_timeout)).await
     })
     .await
 }
 
-/// The body in the chunks it arrives in. A stall is an io timeout, so it
-/// retries as transient and never as the stream deadline, and the URL is left
-/// out before the error is worded.
+/// The body in the chunks it arrives in. A read that times out is
+/// [`AgentError::NoData`]: the bytes are not coming. The SSE parser turns that
+/// back into a retryable timeout once the stream has delivered real content, so
+/// a drop after the answer started is still retried and one before it is not.
+/// Any other error is an io error, and the URL is left out before it is worded.
 fn body_chunks(
     response: Response,
+    idle: Duration,
 ) -> impl Stream<Item = Result<impl Buf + Send, AgentError>> + Send {
-    response.bytes_stream().map_err(|e| {
-        let kind = if e.is_timeout() {
-            io::ErrorKind::TimedOut
-        } else {
-            io::ErrorKind::Other
+    try_unfold(
+        Box::pin(response.bytes_stream()),
+        move |mut chunks| async move {
+            match chunks.try_next().await.map_err(|e| body_error(e, idle))? {
+                Some(chunk) => Ok(Some((chunk, chunks))),
+                None => Ok(None),
+            }
+        },
+    )
+}
+
+fn body_error(error: reqwest::Error, idle: Duration) -> AgentError {
+    if error.is_timeout() {
+        return AgentError::NoData {
+            secs: idle.as_secs(),
         };
-        io::Error::new(kind, error_chain(&e.without_url())).into()
-    })
+    }
+    io::Error::other(error_chain(&error.without_url())).into()
 }
 
 /// The events the SSE parsers take. Every chunk re-arms `stream_timeout`, also
@@ -603,6 +617,9 @@ where
 
 fn sse_error(error: SseError) -> AgentError {
     match error {
+        // The body stalled. Whether that is worth another try depends on
+        // the stream having delivered something, which only the parser has
+        // seen, so it is handed up unchanged.
         SseError::Body(source) => source
             .downcast()
             .map_or_else(|other| io::Error::other(other).into(), |error| *error),
@@ -1062,27 +1079,29 @@ mod tests {
     ) -> Result<Option<Sse>, AgentError> {
         let request = client.get(url).build()?;
         send_request(client, request, |response| async move {
-            sse_events(body_chunks(response), stream).try_next().await
+            sse_events(body_chunks(response, LONG), stream)
+                .try_next()
+                .await
         })
         .await
-    }
-
-    fn is_io_timeout(error: &AgentError) -> bool {
-        matches!(error, AgentError::Io(e) if e.kind() == io::ErrorKind::TimedOut)
     }
 
     fn is_stream_timeout(error: &AgentError) -> bool {
         matches!(error, AgentError::Timeout { .. })
     }
 
-    #[test_case(SHORT, LONG, is_io_timeout, RetryKind::Transient  ; "a_stalled_body_is_an_io_timeout")]
-    #[test_case(LONG, SHORT, is_stream_timeout, RetryKind::Timeout ; "the_stream_deadline_is_its_own_kind")]
+    fn is_no_data(error: &AgentError) -> bool {
+        matches!(error, AgentError::NoData { .. })
+    }
+
+    #[test_case(SHORT, LONG, is_no_data, None                    ; "nothing_arrived_is_not_retried")]
+    #[test_case(LONG, SHORT, is_stream_timeout, Some(RetryKind::Timeout) ; "the_stream_deadline_is_its_own_kind")]
     #[tokio::test]
     async fn the_shorter_bound_fires_first(
         low_speed: Duration,
         stream: Duration,
         expected: fn(&AgentError) -> bool,
-        kind: RetryKind,
+        kind: Option<RetryKind>,
     ) {
         let (url, _hold) = stalled_sse_server(SSE_HEAD);
         let client = direct_client(Timeouts {
@@ -1092,7 +1111,7 @@ mod tests {
         });
         let error = first_sse_event(&client, &url, stream).await.unwrap_err();
         assert!(expected(&error), "{error}");
-        assert_eq!(error.retry_kind(), Some(kind));
+        assert_eq!(error.retry_kind(), kind);
     }
 
     #[tokio::test]
