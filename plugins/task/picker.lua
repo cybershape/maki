@@ -2,11 +2,14 @@
 -- command jobs a plugin left in it, running ones first.
 --
 -- Two modes share one list layout:
--- - Passive mode (`focus = false`): sits above the input whenever tasks or
---   jobs exist, leaving typing and input history untouched.
--- - Focused mode (`focus = true`): entered via Ctrl+X (or /tasks), taking
---   keyboard focus for ↑/↓/j/k selection, previewing, stopping, and deleting.
---   Ctrl+X, Esc, or Enter returns to passive mode without hiding the panel.
+-- - Passive mode (`focus = false`): sits above the input while any task or job
+--   is running (or idle), leaving typing and input history untouched, and
+--   auto-hides once all tasks and jobs finish.
+-- - Focused mode (`focus = true`): entered via Ctrl+X (or /tasks) even when the
+--   passive panel is hidden, taking keyboard focus for ↑/↓/j/k selection,
+--   previewing, stopping, and deleting. Ctrl+X, Esc, or Enter exits focus,
+--   returning to passive mode if any task or job is still running, or hiding
+--   the panel otherwise.
 
 local ListPicker = require("maki.list_picker")
 local ListNav = require("maki.list_nav")
@@ -63,11 +66,13 @@ local function dispw(s)
 end
 
 local function has_activity(tasks, jobs)
-  if #(jobs or {}) > 0 then
-    return true
+  for _, job in ipairs(jobs or {}) do
+    if job.status == "running" then
+      return true
+    end
   end
   for _, task in ipairs(tasks or {}) do
-    if task.status ~= nil then
+    if not task.wrapper and Rows.alive(task.status) then
       return true
     end
   end
@@ -148,7 +153,7 @@ local function render_state(state, is_focused)
   local columns = Rows.columns(state.tasks, state.drawn_at, maki.ui.humantime, dispw)
   for _, row in ipairs(state.rows) do
     if row.section then
-      lines[#lines + 1] = { { "  " .. row.section, "keybind_section" } }
+      lines[#lines + 1] = { { row.section, "keybind_section" } }
     end
     local selected = is_focused and Rows.row_id(row) == state.sel_id
     local base = selected and "selected" or "item"
@@ -160,11 +165,11 @@ local function render_state(state, is_focused)
       icon_style = "spinner:" .. icon_style
     end
     local indent = row.depth and NESTED_INDENT or ""
-    local line = { { "  " .. indent, base }, { icon, icon_style } }
+    local line = indent ~= "" and { { indent, base }, { icon, icon_style } } or { { icon, icon_style } }
     local task = row.task
     local hint = selected and task and state.confirm and state.confirm.id == task.id and state.confirm.hint or ""
     local name = Rows.row_name(row)
-    local fixed = 2 + dispw(indent) + dispw(icon) + dispw(hint)
+    local fixed = dispw(indent) + dispw(icon) + dispw(hint)
     local owner = task and Rows.trailer(task, state.drawn_at, 0, maki.ui.humantime, columns, dispw) or ""
     local spans = label_spans(task, name, base)
     local name_width = 0

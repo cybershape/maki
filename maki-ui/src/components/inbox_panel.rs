@@ -10,6 +10,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
+use super::tool_display::REPORT_INDICATOR;
 use super::truncate_to_width;
 use crate::theme;
 
@@ -50,7 +51,8 @@ pub fn view(frame: &mut Frame, area: Rect, previews: &[MailboxPreview]) {
         .take(MAX_ROWS)
         .map(|preview| {
             let flat = preview_text(preview).replace(['\n', '\r', '\t'], " ");
-            Line::from(Span::styled(truncate_to_width(&flat, content_width), style))
+            let text = format!("{REPORT_INDICATOR}{flat}");
+            Line::from(Span::styled(truncate_to_width(&text, content_width), style))
         })
         .collect();
     if previews.len() > MAX_ROWS {
@@ -130,9 +132,14 @@ mod tests {
         let content: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(content.contains("Inbox"));
         let content_width = WIDTH as usize - BORDERS;
-        let fits = &LABEL[..LABEL.floor_char_boundary(content_width - ELLIPSIS.len())];
-        assert!(content.contains(fits), "{content}");
-        assert!(content.contains("+2 more"));
+        let first_row = row_text(&buffer, 1, WIDTH);
+        assert!(first_row.starts_with(REPORT_INDICATOR), "{first_row:?}");
+        let expected_prefix = format!("{REPORT_INDICATOR}{LABEL}");
+        let fits = &expected_prefix
+            [..expected_prefix.floor_char_boundary(content_width - ELLIPSIS.len())];
+        assert!(first_row.contains(fits), "{first_row:?}");
+        let overflow_row = row_text(&buffer, MAX_ROWS as u16 + 1, WIDTH);
+        assert_eq!(overflow_row, "+2 more");
     }
 
     fn row_text(buffer: &Buffer, y: u16, width: u16) -> String {
@@ -146,8 +153,8 @@ mod tests {
         out.trim_end().to_owned()
     }
 
-    #[test_case("abcdefghijklmnopqrstuvwxyz", "abcdefg...", "h" ; "ascii_uses_full_width")]
-    #[test_case("一二三四五六七八九十", "一二三...", "四" ; "cjk_uses_display_width_not_bytes")]
+    #[test_case("abcdefghijklmnopqrstuvwxyz", "✉ abcde...", "f" ; "ascii_uses_full_width")]
+    #[test_case("一二三四五六七八九十", "✉ 一二...", "三" ; "cjk_uses_display_width_not_bytes")]
     fn view_truncates_to_display_width(input: &str, expected_row: &str, excluded: &str) {
         const WIDTH: u16 = 12;
         const HEIGHT: u16 = 3;
@@ -184,6 +191,8 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let cjk_row = row_text(buffer, 1, WIDTH);
         let ascii_row = row_text(buffer, 2, WIDTH);
+        assert!(cjk_row.starts_with(REPORT_INDICATOR), "{cjk_row:?}");
+        assert!(ascii_row.starts_with(REPORT_INDICATOR), "{ascii_row:?}");
         assert!(cjk_row.ends_with(ELLIPSIS), "{cjk_row:?}");
         assert!(ascii_row.ends_with(ELLIPSIS), "{ascii_row:?}");
         let content_width = usize::from(WIDTH - 2);

@@ -77,7 +77,7 @@ pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option
             theme::current().panel_border
         })
         .title_top(Line::from(title).left_aligned())
-        .title_top(right_hint)
+        .title_bottom(right_hint)
         .title_style(theme::current().panel_title);
 
     let paragraph = Paragraph::new(lines)
@@ -179,8 +179,11 @@ mod tests {
             .draw(|f| view(f, Rect::new(0, 0, 40, 3), &queue_entry, None))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
-        let content: String = buffer.content().iter().map(|c| c.symbol()).collect();
-        assert!(content.contains("Queue"));
+        let top_row: String = (0..40).map(|x| buffer[(x, 0)].symbol()).collect();
+        let bottom_row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert!(top_row.contains("Queue"));
+        assert!(!top_row.contains("edit"));
+        assert!(bottom_row.contains("edit") && bottom_row.contains("steer"));
 
         let steer_entry = [QueueEntry {
             text: Cow::Borrowed("steer msg"),
@@ -191,7 +194,10 @@ mod tests {
             .draw(|f| view(f, Rect::new(0, 0, 40, 3), &steer_entry, None))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
-        let content: String = buffer.content().iter().map(|c| c.symbol()).collect();
-        assert!(content.contains("Steer"));
+        let top_row: String = (0..40).map(|x| buffer[(x, 0)].symbol()).collect();
+        let bottom_row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert!(top_row.contains("Steer"));
+        assert!(!top_row.contains("edit"));
+        assert!(bottom_row.contains("edit") && bottom_row.contains("queue"));
     }
 }

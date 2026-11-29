@@ -161,6 +161,7 @@ function M.row_name(row)
   return row.task and task_label(row.task) or job_label(row.job)
 end
 
+M.alive = alive
 M.task_label = task_label
 
 -- Counts what runs the way the quit flash does. A child under a listed parent

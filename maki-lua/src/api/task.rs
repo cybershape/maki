@@ -548,8 +548,7 @@ mod tests {
     const ROW_WIDTH_SCRIPT: &str = "
         local widths = {}
         for _, line in ipairs(drawn) do
-            local first = line[1] and line[1][1] or ''
-            if first == '  ' and #line > 1 then
+            if #line > 1 then
                 local w = 0
                 for _, span in ipairs(line) do
                     w = w + maki.ui.display_width(span[1])
@@ -672,13 +671,13 @@ mod tests {
         let lua = Lua::new();
         load_picker(
             &lua,
-            &[DOWN, CTRL_X],
+            &[DOWN, CTRL_X, DOWN, CTRL_X],
             r#"
             tasks = {
                 {id = 'main', session = 's1', name = 'chat', focused = true},
                 {id = 't1', session = 's1', name = 'hawk', status = 'working', focused = false},
             }
-            local jobs = {}
+            jobs = {}
             autocmds = {}
             windows = {}
             maki = {
@@ -743,6 +742,8 @@ mod tests {
             assert(passive.shown == true)
             assert(passive.cfg_height == 5)
             for _, line in ipairs(drawn) do
+                local first = line[1] and line[1][1] or ''
+                assert(first:sub(1, 1) ~= ' ', 'task panel lines must align flush left: ' .. first)
                 for _, span in ipairs(line) do
                     assert(span[2] ~= 'selected', 'passive mode must not highlight selection')
                 end
@@ -753,7 +754,30 @@ mod tests {
             assert(windows[2].open == false, 'focused window closed after Ctrl+X')
             assert(passive.shown == true, 'passive panel stays visible after unfocus')
 
+            tasks = {
+                {id = 'main', session = 's1', name = 'chat', focused = true},
+                {id = 't1', session = 's1', name = 'hawk', status = 'done', focused = false},
+            }
+            jobs = { {id = 1, command = 'echo ok', status = 'exited', exit_code = 0} }
+            autocmds.TaskStatusChanged()
+            assert(passive.shown == false, 'passive panel auto-hides once all tasks and jobs finish')
+
+            open_tasks()
+            assert(#windows == 3)
+            assert(windows[3].opts.focus == true, 'Ctrl+X opens and focuses panel even after auto-hide')
+            assert(windows[3].open == false, 'focused window closes again on Ctrl+X')
+            assert(passive.shown == false, 'panel stays hidden after closing focused view with no running work')
+            local saw_done_task, saw_exited_job = false, false
+            for _, line in ipairs(drawn) do
+                for _, span in ipairs(line) do
+                    if span[1]:find('hawk', 1, true) then saw_done_task = true end
+                    if span[1]:find('echo ok', 1, true) then saw_exited_job = true end
+                end
+            end
+            assert(saw_done_task and saw_exited_job, 'Ctrl+X still shows finished tasks and exited jobs')
+
             tasks = { {id = 'main', session = 's1', name = 'chat', focused = true} }
+            jobs = {}
             autocmds.TaskStatusChanged()
             assert(passive.shown == false, 'passive panel hides when no tasks remain')
             "#,
