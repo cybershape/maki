@@ -11,7 +11,7 @@ use std::thread;
 
 use common::{
     Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, next_task_event,
-    poll_until, request_move,
+    poll_until,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::{PromptId, assemble};
@@ -24,9 +24,7 @@ use maki_agent::{
 };
 use maki_config::{ProjectConfig, ToolOutputLines};
 use maki_lua::test_support::runtime;
-use maki_lua::{
-    MoveOutcome, Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction,
-};
+use maki_lua::{Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction};
 use maki_providers::{ContentBlock, Effort, Model, ThinkingConfig};
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
@@ -151,18 +149,11 @@ impl Host {
     }
 
     fn task_with_slots(reg: Arc<ToolRegistry>, slots: u64) -> Self {
-        Self::task_with_opts(reg, true, slots)
-    }
-
-    fn task_with_opts(reg: Arc<ToolRegistry>, allow_background: bool, slots: u64) -> Self {
         let host = PluginHost::new(Arc::clone(&reg)).unwrap();
         host.load_source_with_opts(
             PLUGIN,
             &task_source(),
-            serde_json::Map::from_iter([
-                ("allow_background".into(), json!(allow_background)),
-                ("max_concurrent".into(), json!(slots)),
-            ]),
+            serde_json::Map::from_iter([("max_concurrent".into(), json!(slots))]),
         )
         .unwrap();
         Self::attached(reg, host)
@@ -239,7 +230,7 @@ fn task_input() -> Value {
 }
 
 fn task_input_named(codename: &str) -> Value {
-    json!({ "name": codename, "description": NAME, "prompt": PROMPT, "background": true })
+    json!({ "name": codename, "description": NAME, "prompt": PROMPT })
 }
 
 /// Sends {MESSAGE} to task {id} as a model call of chat {chat}.
@@ -684,12 +675,11 @@ fn a_message_is_refused_by_tasks_the_caller_cannot_reach() {
     assert_ended(&host, chat.id, CALL_ID, CANCELLED_TASK);
 }
 
-/// Ctrl+B still moves a blocking task with `allow_background` off. The
-/// parent's steering inputs stay hidden, while a subagent's report needs
-/// no background delegation, so the name stays registered.
+/// When a subagent sees `task_message`, the parent's steering inputs stay
+/// hidden while the subagent's report path stays available.
 #[test]
-fn a_task_moved_without_allow_background_has_no_steering_inputs_and_still_reports() {
-    let mut host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
+fn task_message_hides_steering_inputs_when_background_is_false() {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
     let entry = host
         .reg
         .get(MESSAGE_TOOL)
@@ -705,32 +695,6 @@ fn a_task_moved_without_allow_background_has_no_steering_inputs_and_still_report
         );
     }
     assert!(gated["properties"].get("message").is_some());
-    let chat = Chat::live();
-    let parked = Parked::new(RESULT);
-    let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
-
-    let reg = Arc::clone(&host.reg);
-    let call = thread::spawn(move || {
-        exec(
-            &reg,
-            TASK_TOOL,
-            json!({ "name": CODENAME, "description": NAME, "prompt": PROMPT }),
-            &ctx,
-        )
-    });
-    parked.wait_started();
-    assert_eq!(
-        request_move(&host.host.event_handle(), CALL_ID),
-        MoveOutcome::Moved
-    );
-    let result = call.join().expect("task call");
-    assert!(result.backgrounded);
-    assert!(done_text(&result).0.starts_with(MOVED_RECEIPT));
-
-    parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
 }
 
 /// The model sent its background tasks out in one batch, and the batch moved
@@ -752,7 +716,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     let tasks = [(NAME, CODENAME), (SECOND_NAME, SECOND_CODENAME)].map(|(desc, codename)| {
         json!({
             "tool": TASK_TOOL,
-            "parameters": { "name": codename, "description": desc, "prompt": PROMPT, "background": true },
+            "parameters": { "name": codename, "description": desc, "prompt": PROMPT },
         })
     });
 
@@ -817,15 +781,12 @@ const SYNC_PROMPT_NOTE: &str = "You run synchronously";
 const REPORT_REQUIRES_BACKGROUND: &str =
     "The parent is waiting for your final result. Put the report in your final answer.";
 
-#[test_case(false, false, true, None ; "synchronous")]
-#[test_case(true, true, true, None ; "moved_batch")]
-#[test_case(true, false, true, None ; "foreground_batch")]
-#[test_case(false, true, false, Some(BACKGROUND_OFF) ; "background_disabled")]
-#[test_case(false, true, false, Some(NO_LIVE_CHAT) ; "no_live_chat")]
-#[test_case(false, true, true, None ; "moved_task")]
+#[test_case(true, true, None ; "moved_batch")]
+#[test_case(false, false, Some(BACKGROUND_OFF) ; "background_disabled")]
+#[test_case(false, false, Some(NO_LIVE_CHAT) ; "no_live_chat")]
+#[test_case(false, true, None ; "moved_task")]
 fn the_first_subagent_request_uses_its_actual_execution_mode(
     batch: bool,
-    requested: bool,
     live: bool,
     fallback: Option<&str>,
 ) {
@@ -837,7 +798,7 @@ fn the_first_subagent_request_uses_its_actual_execution_mode(
     let id = if live { chat.id } else { MakiId::generate() };
     let _blocking_mailbox =
         (fallback == Some(BACKGROUND_OFF)).then(|| SessionMailbox::register(id));
-    let moved = requested && live;
+    let moved = live;
     let report = batch && moved;
     let parked = Parked::with_first_turn(
         RESULT,
@@ -848,8 +809,7 @@ fn the_first_subagent_request_uses_its_actual_execution_mode(
     let (_run, run) = CancelToken::new();
     let (mut ctx, _events) = call_ctx(&host.reg, id, &run, CALL_ID);
     ctx.provider = Arc::clone(&parked.provider);
-    let mut input = task_input();
-    input["background"] = json!(requested);
+    let input = task_input();
     let (tool, input) = if batch {
         (
             BATCH_TOOL,
@@ -1232,7 +1192,6 @@ fn after_in_batch_works_even_when_downstream_is_listed_first() {
                     "description": SECOND_NAME,
                     "prompt": DOWNSTREAM_PROMPT,
                     "after": [CODENAME],
-                    "background": true,
                 }
             },
             {
@@ -1241,7 +1200,6 @@ fn after_in_batch_works_even_when_downstream_is_listed_first() {
                     "name": CODENAME,
                     "description": NAME,
                     "prompt": PROMPT,
-                    "background": true,
                 }
             }
         ]

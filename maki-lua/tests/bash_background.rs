@@ -77,13 +77,7 @@ fn builtins_host(opts: &Value) -> (Arc<ToolRegistry>, PluginHost) {
     let mut bash = PluginFileConfig::default();
     bash.opts
         .extend(opts.as_object().expect("opts are an object").clone());
-    let mut task = PluginFileConfig::default();
-    task.opts
-        .insert("allow_background".into(), Value::Bool(true));
-    let config = PluginsConfig::from_plugins(HashMap::from([
-        ("bash".to_owned(), bash),
-        (TASK_TOOL.to_owned(), task),
-    ]));
+    let config = PluginsConfig::from_plugins(HashMap::from([("bash".to_owned(), bash)]));
     host.load_builtins(&config).unwrap();
     (reg, host)
 }
@@ -492,13 +486,19 @@ fn the_background_param_and_task_stop_are_offered_by_audience_and_mode(
     assert!(bash["input_schema"]["properties"]["command"].is_object());
     let task = tool_def(&defs, TASK_TOOL);
     assert_eq!(task.is_some(), offers_task, "{defs}");
-    for tool in [Some(bash), task].into_iter().flatten() {
-        assert_eq!(
-            tool["input_schema"]["properties"]
+    assert_eq!(
+        bash["input_schema"]["properties"]
+            .get(BACKGROUND_PARAM)
+            .is_some(),
+        offers_param,
+        "{bash}"
+    );
+    if let Some(task) = task {
+        assert!(
+            task["input_schema"]["properties"]
                 .get(BACKGROUND_PARAM)
-                .is_some(),
-            offers_param,
-            "{tool}"
+                .is_none(),
+            "{task}"
         );
     }
     assert_eq!(

@@ -205,8 +205,7 @@ Subagent types (set via `subagent_type`):
 Lifecycle & coordination:
 - Subagents are run-to-completion: each runs until it finishes a turn with no tool calls, then closes and delivers its final output to you. A subagent cannot pause or idle-wait for you or a sibling.
 - Use `after` when a task depends on another task's work or output: the dependent task stays queued (zero turns/tokens) until all `after` tasks succeed, receives their outputs in its prompt, and fails without running if any dependency fails. Never launch a dependent subagent early and tell it to wait or sleep.
-- A background task (`background = true`, default) lets you keep working or end your turn. If you launch a task, do not use `sleep` to wait for it to finish: you are the main loop, and the task will naturally return to you when it finishes (mid-task `[Report from <codename>]` messages and final results wake you automatically). Steer a running task with `task_message` or stop it with `task_stop`.
-- A synchronous task (`background = false`) blocks your turn until it finishes: no subagent can message you while you wait. Prefer background tasks so reports and steering keep flowing.
+- Every task runs in the background and lets you keep working or end your turn. If you launch a task, do not use `sleep` to wait for it to finish: you are the main loop, and the task will naturally return to you when it finishes (mid-task `[Report from <codename>]` messages and final results wake you automatically). Steer a running task with `task_message` or stop it with `task_stop`.
 
 Notes:
 %s
@@ -279,11 +278,6 @@ local function handler(input, ctx)
     return { llm_output = msg, is_error = true }
   end
 
-  -- Background by default: a foreground task holds the model's turn until it
-  -- finishes, so only an explicit `background = false` blocks. Where moving is
-  -- impossible (nested call, no live chat, background off) the task runs
-  -- blocking with a note, the same as an explicit ask that failed.
-  local run_in_background = Runner.allow_background and input.background ~= false
   local prepared, prepare_err = Runner.prepare(input, ctx)
   if prepare_err then
     return fail_early(prepare_err)
@@ -329,17 +323,14 @@ local function handler(input, ctx)
   -- idle VM.
   local foreground_note, waiting, permit
   local ok, out = pcall(function()
-    -- A background task moves before it waits for a slot, so a full house
-    -- never holds the model's turn. Once moved it still queues for a slot
-    -- like any other task. A blocking task only gets its hook once it holds a
-    -- slot. Moving fails where background work is off (a zero
-    -- --background-timeout), and then the task simply runs blocking.
-    if run_in_background then
-      ctx:on_background(receipt)
-      local moved, move_err = ctx:background()
-      if not moved then
-        foreground_note = string.format(FOREGROUND_NOTE, tostring(move_err))
-      end
+    -- Move before waiting for a slot, so a full house never holds the model's
+    -- turn. Once moved it still queues for a slot like any other task. Moving
+    -- fails where background work is off (a zero --background-timeout), and
+    -- then the task falls back to running blocking.
+    ctx:on_background(receipt)
+    local moved, move_err = ctx:background()
+    if not moved then
+      foreground_note = string.format(FOREGROUND_NOTE, tostring(move_err))
     end
 
     if #deps > 0 then
@@ -399,9 +390,6 @@ local function handler(input, ctx)
       waiting:set_lines({})
     end
 
-    if not run_in_background then
-      ctx:on_background(receipt)
-    end
     return Runner.run(sess, prepared, ctx)
   end)
 
@@ -448,7 +436,7 @@ maki.api.register_tool({
     return build_description(tool_filter.matches("batch", dctx))
   end,
   kind = "execute",
-  audiences = { "main", "workflow" },
+  audiences = { "main" },
   examples = examples,
   schema = Runner.schema,
   handler = handler,

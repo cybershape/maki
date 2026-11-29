@@ -79,11 +79,6 @@ const TIPS: &[Tip] = &[
         "to set how hard the model thinks",
         Some("/thinking"),
     ),
-    (
-        "/workflow",
-        "to let code_execution spawn subagents",
-        Some("/tasks"),
-    ),
     ("/reload", "to apply plugin and config changes", None),
 ];
 

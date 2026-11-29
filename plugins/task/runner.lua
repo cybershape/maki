@@ -33,10 +33,6 @@ local Runner = {}
 
 local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
-  allow_background = {
-    default = true,
-    desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
-  },
   allow_model = {
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
@@ -88,15 +84,6 @@ if opts.allow_model then
   }
 end
 
-if opts.allow_background then
-  schema.properties.background = {
-    type = "boolean",
-    description = "Run in the background (default). The result arrives as a message that wakes you. Set false only when your very next step needs the result inline. Launch all in one batch (use `after` for dependencies). Never sleep or poll, end your turn when idle.",
-    needs_background = true,
-  }
-end
-
-Runner.allow_background = opts.allow_background
 Runner.schema = schema
 
 local slots = maki.async.semaphore(opts.max_concurrent)

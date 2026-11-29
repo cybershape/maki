@@ -18,9 +18,6 @@ const DATE_PLACEHOLDER: &str = "YYYY-MM-DD";
 const PERMISSION_LABEL: &str = "**Permission:**";
 const INERT_REACH: &str = "none";
 const UNDECLARED_REACH: &str = "undeclared";
-/// Tools a plugin registers only when one of its boolean options is on, as
-/// (plugin, option, tool).
-const OPTION_GATED_TOOLS: &[(&str, &str, &str)] = &[("task", "allow_background", "task_message")];
 
 pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
     (
@@ -265,7 +262,7 @@ fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
     for &sub in maki_config::EDIT_SUB_TOOLS {
         edit.opts.insert(sub.to_owned(), Value::Bool(true));
     }
-    let mut plugins = HashMap::from([
+    let plugins = HashMap::from([
         ("edit".to_owned(), edit),
         (
             maki_config::PLATFORM_OFF_SHELL.to_owned(),
@@ -275,13 +272,6 @@ fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
             },
         ),
     ]);
-    for &(plugin, option, _) in OPTION_GATED_TOOLS {
-        plugins
-            .entry(plugin.to_owned())
-            .or_default()
-            .opts
-            .insert(option.to_owned(), Value::Bool(true));
-    }
     let config = PluginsConfig::from_plugins(plugins);
 
     let registry = Arc::new(ToolRegistry::new());
@@ -292,7 +282,7 @@ fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
         host
     });
 
-    let mut opt_in: HashSet<String> = host
+    let opt_in: HashSet<String> = host
         .plugin_options()
         .expect("collecting plugin options")
         .into_values()
@@ -300,12 +290,6 @@ fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
         .filter(|o| o.ty == OptionType::Boolean && o.default == Some(Value::Bool(false)))
         .map(|o| o.name)
         .collect();
-    let gated: Vec<String> = OPTION_GATED_TOOLS
-        .iter()
-        .filter(|(_, option, _)| opt_in.contains(*option))
-        .map(|(_, _, tool)| (*tool).to_owned())
-        .collect();
-    opt_in.extend(gated);
     (registry, opt_in)
 }
 

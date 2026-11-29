@@ -8,18 +8,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
-use common::{
-    Chat, WAIT, call_ctx, done_text, exec, next_event, next_task_done, request_move, wait_live_buf,
-    wait_movable,
-};
+use common::{Chat, WAIT, call_ctx, done_text, exec, next_task_done, wait_live_buf};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent,
-    ToolOutput,
+    AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent, ToolOutput,
 };
+use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
-use maki_lua::{MoveOutcome, PluginHost};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -67,6 +63,7 @@ const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
+const NO_MODEL_CALL_PREFIX: &str = "[Could not start in the background (on_background: only the handler of a model's tool call can move to the background). Ran in the foreground.]\n\n";
 
 const SCENARIO_PLAIN: &str = "plain";
 const SCENARIO_HAPPY: &str = "happy";
@@ -350,12 +347,6 @@ fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
     load_task_host_with_opts(serde_json::Map::new())
 }
 
-fn load_background_host() -> (Arc<ToolRegistry>, PluginHost) {
-    let mut opts = serde_json::Map::new();
-    opts.insert("allow_background".into(), json!(true));
-    load_task_host_with_opts(opts)
-}
-
 fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
 ) -> (Arc<ToolRegistry>, PluginHost) {
@@ -395,7 +386,19 @@ end
     (reg, host)
 }
 
+fn strip_no_model_call_note(s: String) -> String {
+    s.strip_prefix(NO_MODEL_CALL_PREFIX)
+        .map(str::to_owned)
+        .unwrap_or(s)
+}
+
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
+    exec_tool_raw(reg, name, input)
+        .map(strip_no_model_call_note)
+        .map_err(strip_no_model_call_note)
+}
+
+fn exec_tool_raw(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
     exec_tool_with_ctx(reg, name, input, &stub_ctx(&AgentMode::Build))
 }
 
@@ -418,12 +421,6 @@ fn exec_tool_with_ctx(
         })
 }
 
-fn background_input(scenario: &str, output_schema: Option<Value>) -> Value {
-    let mut input = task_input(scenario, output_schema);
-    input["background"] = json!(true);
-    input
-}
-
 /// Blocks until every condition holds: `parked` (a scenario name),
 /// `acquires` and `notices` (minimum counts).
 fn wait(reg: &ToolRegistry, conditions: Value) {
@@ -439,10 +436,8 @@ fn probe(reg: &ToolRegistry) -> Value {
     serde_json::from_str(&out).expect("probe returned invalid json")
 }
 
-/// Policy tests exercise the blocking path: an explicit `background = false`
-/// keeps the stub ctx (no model call scope) from attempting a move.
 fn task_input(scenario: &str, output_schema: Option<Value>) -> Value {
-    let mut input = json!({ "name": scenario, "description": scenario, "prompt": TASK_PROMPT, "background": false });
+    let mut input = json!({ "name": scenario, "description": scenario, "prompt": TASK_PROMPT });
     if let Some(schema) = output_schema {
         input["output_schema"] = schema;
     }
@@ -720,17 +715,14 @@ fn plain_path_returns_text_without_local_tools() {
     assert_eq!(snap["closed"], json!(1));
 }
 
-/// A synchronous subagent cannot report mid-task: its parent is blocked
-/// waiting for the final result. So it gets no task_message tool and its
-/// prompt says to put everything in the final answer. A background subagent
-/// keeps the tool and the plain prompt.
-#[test_case::test_case(false, false ; "synchronous")]
-#[test_case::test_case(true, false ; "no_live_chat")]
-#[test_case::test_case(true, true ; "moved")]
-fn first_prompt_matches_execution_mode(background: bool, moved: bool) {
-    let (reg, mut host) = load_background_host();
-    let mut input = task_input(SCENARIO_PLAIN, None);
-    input["background"] = json!(background);
+/// A subagent whose call could not move to background cannot report mid-task:
+/// it gets no task_message tool and its prompt says to put everything in the
+/// final answer. A background subagent keeps the tool and the plain prompt.
+#[test_case::test_case(false ; "no_live_chat")]
+#[test_case::test_case(true ; "moved")]
+fn first_prompt_matches_execution_mode(moved: bool) {
+    let (reg, mut host) = load_task_host();
+    let input = task_input(SCENARIO_PLAIN, None);
     if moved {
         let mut ui = host.take_ui_action_rx().unwrap();
         let chat = Chat::live();
@@ -745,7 +737,7 @@ fn first_prompt_matches_execution_mode(background: bool, moved: bool) {
             (PLAIN_TEXT.to_owned(), false)
         );
     } else {
-        exec_tool(&reg, TASK_TOOL, input).unwrap();
+        exec_tool_raw(&reg, TASK_TOOL, input).unwrap();
     }
 
     let snap = probe(&reg);
@@ -826,20 +818,99 @@ fn a_session_that_fails_to_open_takes_no_slot() {
 }
 
 #[test]
-fn background_input_is_on_by_default_and_can_be_turned_off() {
-    let advertised = |reg: &ToolRegistry| {
-        reg.get(TASK_TOOL).unwrap().tool.schema()["properties"]["background"].is_object()
-    };
-    let mut off = serde_json::Map::new();
-    off.insert("allow_background".into(), json!(false));
-    assert!(advertised(&load_task_host().0));
-    assert!(!advertised(&load_task_host_with_opts(off).0));
+fn background_parameter_is_removed_and_always_runs_in_background() {
+    let (reg, mut host) = load_task_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    assert!(
+        entry.tool.schema()["properties"]
+            .get("background")
+            .is_none()
+    );
+    assert!(
+        entry
+            .tool
+            .offered_schema(true)
+            .unwrap()
+            .get("properties")
+            .and_then(|p| p.get("background"))
+            .is_none()
+    );
+
+    // Even if a caller passes `background = false`, it is stripped and the task
+    // still runs in the background.
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["background"] = json!(false);
+    let call = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, input);
+    assert!(call.finish().backgrounded);
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        (PLAIN_TEXT.to_owned(), false)
+    );
+}
+
+#[test]
+fn task_is_not_exposed_inside_code_execution() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_builtins(&maki_config::PluginsConfig::from_plugins(
+        std::collections::HashMap::new(),
+    ))
+    .unwrap();
+
+    let task_entry = reg.get(TASK_TOOL).expect("task tool registered");
+    assert_eq!(task_entry.tool.audience(), ToolAudience::MAIN);
+
+    let code_exec = reg
+        .get("code_execution")
+        .expect("code_execution tool registered");
+    for workflow in [false, true] {
+        let desc = runtime()
+            .block_on(
+                code_exec
+                    .tool
+                    .describe(&DescriptionContext {
+                        filter: &ToolFilter::All,
+                        audience: ToolAudience::MAIN,
+                        workflow,
+                        mcp: false,
+                        mcp_libraries: None,
+                    })
+                    .expect("code_execution describes"),
+            )
+            .unwrap();
+        assert!(
+            !desc.contains("task("),
+            "workflow={workflow} must not expose task() in code_execution: {desc}"
+        );
+        assert!(
+            !desc.contains("Not callable: task"),
+            "task must not appear in Not callable: {desc}"
+        );
+    }
+
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.workflow = true;
+    let err = exec_tool_with_ctx(
+        &reg,
+        "code_execution",
+        json!({ "code": "await task(name='Hawk', description='d', prompt='p')" }),
+        &ctx,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("NameError"),
+        "expected NameError calling task in code_execution: {err}"
+    );
 }
 
 #[test]
 fn background_without_a_chat_session_runs_blocking() {
-    let (reg, _host) = load_background_host();
-    let out = exec_tool(&reg, TASK_TOOL, background_input(SCENARIO_PLAIN, None)).unwrap();
+    let (reg, _host) = load_task_host();
+    let out = exec_tool_raw(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap();
     assert!(out.starts_with(FOREGROUND_NOTE_HEAD), "{out}");
     assert!(out.contains(FOREGROUND_NOTE_TAIL), "{out}");
     assert!(out.ends_with(PLAIN_TEXT), "{out}");
@@ -899,22 +970,12 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     let chat = Chat::live();
     let (_run_trigger, run) = CancelToken::new();
 
-    let mut first = ModelCall::start(
+    let first = ModelCall::start(
         &reg,
         &chat,
         &run,
         FIRST_CALL_ID,
         task_input(SCENARIO_PARKED, None),
-    );
-    let mut showed_waiting_row = false;
-    next_event(&mut first.events, |event| {
-        showed_waiting_row |= matches!(event, AgentEvent::LiveToolBuf { .. });
-        matches!(&event, AgentEvent::ToolMovable { movable: true, .. }).then_some(())
-    });
-    assert!(!showed_waiting_row, "a free slot needs no waiting row");
-    assert_eq!(
-        request_move(&host.event_handle(), FIRST_CALL_ID),
-        MoveOutcome::Moved
     );
     let receipt = first.finish();
     assert!(receipt.backgrounded);
@@ -928,14 +989,10 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         SECOND_CALL_ID,
         task_input(SCENARIO_PARKED_SECOND, None),
     );
+    assert!(second.finish().backgrounded);
     let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
     assert_eq!(buf_text(&waiting), WAITING_FOR_SLOT);
     wait(&reg, json!({ "acquires": 2 }));
-    assert_eq!(
-        request_move(&host.event_handle(), SECOND_CALL_ID),
-        MoveOutcome::NoHook
-    );
-    assert!(second.result.try_recv().is_err());
     assert_eq!(probe(&reg)["acquired"], json!(1));
 
     wait(&reg, json!({ "parked": SCENARIO_PARKED }));
@@ -948,23 +1005,19 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 
     wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
     assert_eq!(buf_text(&waiting), "");
-    wait_movable(&mut second.events, SECOND_CALL_ID);
     release(&reg, SCENARIO_PARKED_SECOND);
-    let result = second.finish();
-    assert!(!result.backgrounded);
-    assert_eq!(reply_text(result), PLAIN_TEXT);
-    let final_body = next_event(&mut second.events, |event| match event {
-        AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
-        _ => None,
-    });
-    assert!(final_body.contains(PLAIN_TEXT), "{final_body}");
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        (PLAIN_TEXT.to_owned(), false)
+    );
 }
 
 /// A codename a live task holds is refused with the taken names listed, so
 /// the model picks another. Once the task closes the name is free again.
 #[test]
 fn a_duplicate_codename_is_refused_until_the_task_closes() {
-    let (reg, _host) = load_task_host();
+    let (reg, mut host) = load_task_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
     let chat = Chat::live();
     let (_run_trigger, run) = CancelToken::new();
 
@@ -975,6 +1028,7 @@ fn a_duplicate_codename_is_refused_until_the_task_closes() {
         FIRST_CALL_ID,
         task_input(SCENARIO_PARKED, None),
     );
+    assert!(first.finish().backgrounded);
     wait(&reg, json!({ "parked": SCENARIO_PARKED }));
 
     let (dup_ctx, _dup_events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
@@ -987,7 +1041,7 @@ fn a_duplicate_codename_is_refused_until_the_task_closes() {
     );
 
     release(&reg, SCENARIO_PARKED);
-    assert!(!first.finish().is_error);
+    assert!(!next_task_done(&mut ui).is_error);
 
     let reuse = ModelCall::start(
         &reg,
@@ -996,10 +1050,11 @@ fn a_duplicate_codename_is_refused_until_the_task_closes() {
         SECOND_CALL_ID,
         task_input(SCENARIO_PARKED, None),
     );
+    assert!(reuse.finish().backgrounded);
     wait(&reg, json!({ "parked": SCENARIO_PARKED }));
     release(&reg, SCENARIO_PARKED);
     assert!(
-        !reuse.finish().is_error,
+        !next_task_done(&mut ui).is_error,
         "the name is free once the task closed"
     );
 }

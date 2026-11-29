@@ -31,6 +31,7 @@ local WAITING_FMT = "batch is waiting on %s"
 local NOTHING_RUNNING = "batch has no running tool left to move"
 local MOVED_HEADER = "Still running in the background, each reports back as it finishes:"
 local BACKGROUND_PARAM = "background"
+local ALWAYS_BACKGROUND_TOOLS = { task = true }
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]\n\n"
 local MOVED_ITEM_FMT = "- %s"
 local MOVED_ITEM_HEADER_FMT = ": %s"
@@ -155,10 +156,14 @@ local function normalize_entry(entry)
   return { tool = tool, params = params }
 end
 
--- Whether {params} asks {tool} to run in the background. Only a tool that
--- offers that input counts, since another tool may use `background` for
+-- Whether {params} asks {tool} to run in the background, or {tool} always
+-- runs in the background (like `task`). Only a tool that offers `background`
+-- counts for the param check, since another tool may use `background` for
 -- something else.
 local function wants_background(tool, params)
+  if ALWAYS_BACKGROUND_TOOLS[tool] then
+    return true
+  end
   if params[BACKGROUND_PARAM] ~= true then
     return false
   end

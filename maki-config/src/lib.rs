@@ -4756,11 +4756,11 @@ mod tests {
     #[test]
     fn disabling_task_keeps_its_opts_for_the_load() {
         let raw: RawConfig =
-            toml::from_str("[plugins.task]\nenabled = false\nallow_background = false\n").unwrap();
+            toml::from_str("[plugins.task]\nenabled = false\nallow_model = true\n").unwrap();
         let config = raw.into_config(&[]).unwrap();
         assert_eq!(
-            config.plugins.opts["task"]["allow_background"],
-            serde_json::json!(false),
+            config.plugins.opts["task"]["allow_model"],
+            serde_json::json!(true),
             "a tool-hidden plugin still loads, so its opts apply"
         );
     }

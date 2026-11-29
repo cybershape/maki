@@ -34,7 +34,7 @@ use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::session::NOTHING_TO_STORE;
-use maki_agent::tools::{CODE_EXECUTION_TOOL_NAME, TASK_TOOL_NAME, ToolRegistry};
+use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
@@ -264,7 +264,6 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
-        &maki_agent::AgentConfig::default(),
         100,
         permissions,
         Arc::from([]),
@@ -5850,15 +5849,14 @@ fn run_cmdline_needs_what_the_command_reaches(cmdline: &str, needed: &[Permissio
     assert_eq!(app.run_cmdline(cmdline, 1, &only_these(needed)).err(), None);
 }
 
-/// Most of these mirror `maki.session.new` or `maki.model.set`, and `/cd` and
-/// `/workflow` change where tools run and which exist. Holding the other
-/// session permission opens none of them.
+/// Most of these mirror `maki.session.new` or `maki.model.set`, and `/cd`
+/// changes where tools run. Holding the other session permission opens none of
+/// them.
 #[test_case("/new", Permission::SessionWrite, Permission::SessionSettings ; "new_with_only_settings")]
 #[test_case("/fork", Permission::SessionWrite, Permission::SessionSettings ; "fork_with_only_settings")]
 #[test_case("/model", Permission::SessionSettings, Permission::SessionWrite ; "model_with_only_write")]
 #[test_case("/fast", Permission::SessionSettings, Permission::SessionWrite ; "fast_with_only_write")]
 #[test_case("/cd", Permission::SessionSettings, Permission::SessionWrite ; "cd_with_only_write")]
-#[test_case("/workflow", Permission::SessionSettings, Permission::SessionWrite ; "workflow_with_only_write")]
 fn run_cmdline_refuses_session_commands_without_their_permission(
     cmdline: &str,
     needed: Permission,
@@ -10461,56 +10459,6 @@ fn fast_toggle_on_off_on_opus() {
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_OFF_MSG));
-}
-
-#[test]
-fn workflow_toggle_flows_into_agent_input() {
-    let mut app = test_app();
-    let msg = QueuedMessage {
-        text: "hi".into(),
-        images: Vec::new(),
-    };
-    assert!(!app.build_agent_input(&msg).workflow);
-
-    app.execute_command(cmd("/workflow"), 0);
-    assert!(app.build_agent_input(&msg).workflow);
-    assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_ON_MSG));
-
-    app.execute_command(cmd("/workflow"), 0);
-    assert!(!app.build_agent_input(&msg).workflow);
-    assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
-}
-
-#[test_case(&[TASK_TOOL_NAME], &[TASK_TOOL_NAME] ; "task_disabled")]
-#[test_case(&[CODE_EXECUTION_TOOL_NAME], &[CODE_EXECUTION_TOOL_NAME] ; "code_execution_disabled")]
-#[test_case(&[TASK_TOOL_NAME, CODE_EXECUTION_TOOL_NAME], &[TASK_TOOL_NAME, CODE_EXECUTION_TOOL_NAME] ; "both_disabled")]
-fn workflow_refused_when_its_tools_are_disabled(disabled: &[&str], gaps: &[&str]) {
-    let mut app = test_app();
-    app.refresh_workflow_gaps(&maki_agent::AgentConfig {
-        disabled_tools: disabled.iter().map(|s| (*s).to_owned()).collect(),
-        ..Default::default()
-    });
-
-    app.execute_command(cmd("/workflow"), 0);
-    assert!(!app.state.workflow);
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(format!("{WORKFLOW_UNAVAILABLE_MSG}{}", gaps.join(", "))).as_deref()
-    );
-}
-
-#[test]
-fn workflow_turns_off_even_when_its_tools_are_disabled() {
-    let mut app = test_app();
-    app.state.workflow = true;
-    app.refresh_workflow_gaps(&maki_agent::AgentConfig {
-        disabled_tools: vec![TASK_TOOL_NAME.into()],
-        ..Default::default()
-    });
-
-    app.execute_command(cmd("/workflow"), 0);
-    assert!(!app.state.workflow);
-    assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
 /// Workflow sessions have synthetic ids that no ToolDone matches, so

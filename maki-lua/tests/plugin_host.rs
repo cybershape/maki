@@ -5847,7 +5847,7 @@ fn builtin_plugins_register_their_commands() {
 }
 
 const TASKS_COMMAND: &str = "/tasks";
-const TASKS_KEY_DESC: &str = "Open tasks";
+const TASKS_KEY_DESC: &str = "Focus tasks panel";
 const TASK_TOOL: &str = "task";
 const TASK_MESSAGE_TOOL: &str = "task_message";
 const TASK_STOP_TOOL: &str = "task_stop";

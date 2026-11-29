@@ -323,8 +323,9 @@ mod tests {
         return table.concat(ids, ','), table.concat(statuses, ','), tasks[1].name
     ";
     const CTRL_S: &str = "<C-s>";
-    /// In `TASK_NAME` but not in the main chat's name.
+    const CTRL_X: &str = "<C-x>";
     const VIM_UP: &str = "k";
+    const VIM_DOWN: &str = "j";
     const TASK_NAME: &str = "work";
     const OLDEST_ID: &str = "toolu_04";
     const MIDDLE_ID: &str = "toolu_05";
@@ -528,15 +529,14 @@ mod tests {
     }
 
     /// Rows are main, then the running tasks newest first, and Ctrl+S stops
-    /// whatever the keys left selected. `k` would move up with vim keys, but
-    /// here the filter takes it. It hides main, so the newest task is left
-    /// selected.
+    /// whatever the keys left selected. Search is gone, so j/k navigate too.
     #[test_case(&[DOWN], NEWEST_ID ; "down_from_main_selects_the_next_row")]
     #[test_case(&[UP], OLDEST_ID ; "up_from_the_first_row_wraps_to_the_last")]
     #[test_case(&[PAGE_DOWN], OLDEST_ID ; "page_down_clamps_to_the_last_row")]
-    #[test_case(&[VIM_UP], NEWEST_ID ; "a_letter_filters_instead_of_moving")]
+    #[test_case(&[VIM_UP], OLDEST_ID ; "k_moves_up_without_a_filter")]
+    #[test_case(&[VIM_DOWN], NEWEST_ID ; "j_moves_down_without_a_filter")]
     fn tasks_picker_keys_move_the_selection(moves: &[&str], selected: &str) {
-        let keys: Vec<&str> = moves.iter().copied().chain([CTRL_S, ESC, ESC]).collect();
+        let keys: Vec<&str> = moves.iter().copied().chain([CTRL_S, ESC]).collect();
         let lua = picker_lua(None, &keys, &SPAWN_ORDER, false);
         lua.load("open_tasks()").exec().unwrap();
 
@@ -644,6 +644,124 @@ mod tests {
         assert!(!row.contains("nil"), "every span carries a style: {row}");
     }
 
+    #[test]
+    fn tasks_panel_caps_height_at_ten_and_opens_as_panel() {
+        let many: Vec<String> = (1..=12).map(|i| format!("toolu_{i:02}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let lua = picker_lua(None, &[ESC], &refs, false);
+        lua.load("open_tasks()").exec().unwrap();
+
+        let globals = lua.globals();
+        assert_eq!(globals.get::<String>("last_win_split").unwrap(), "panel");
+        assert!(globals.get::<bool>("last_win_focus").unwrap());
+        assert_eq!(globals.get::<u16>("last_height").unwrap(), 10);
+    }
+
+    #[test]
+    fn tasks_panel_ctrl_x_unfocuses_and_restores_origin() {
+        let lua = picker_lua(None, &[DOWN, CTRL_X], &[TASK_ID], false);
+        lua.load("open_tasks()").exec().unwrap();
+
+        let globals = lua.globals();
+        assert_eq!(globals.get::<String>("focused_id").unwrap(), MAIN_ID);
+        assert_eq!(globals.get::<u32>("focus_calls").unwrap(), 2);
+    }
+
+    #[test]
+    fn tasks_panel_dual_mode_auto_shows_passive_and_toggles_focus() {
+        let lua = Lua::new();
+        load_picker(
+            &lua,
+            &[DOWN, CTRL_X],
+            r#"
+            tasks = {
+                {id = 'main', session = 's1', name = 'chat', focused = true},
+                {id = 't1', session = 's1', name = 'hawk', status = 'working', focused = false},
+            }
+            local jobs = {}
+            autocmds = {}
+            windows = {}
+            maki = {
+                async = { run = function(fn) local ok, err = coroutine.resume(coroutine.create(fn)); assert(ok, err) end },
+                task = {
+                    list = function() return tasks end,
+                    focus = function() return true end,
+                    stop = function() return true end,
+                },
+                session = { current = function() return 's1' end },
+                fn = { joblist = function() return jobs end },
+                ui = {
+                    buf = function() return { set_lines = function(_, lines) drawn = lines end } end,
+                    open_win = function(_, opts)
+                        local w = fake_win(opts.focus and picker_keys or {})
+                        if not opts.focus then
+                            function w:recv() return coroutine.yield() end
+                        end
+                        w.opts = opts
+                        w.shown = opts.visible ~= false
+                        w.open = true
+                        function w:show() self.shown = true end
+                        function w:hide() self.shown = false end
+                        function w:is_open() return self.open end
+                        function w:set_config(c) if c.height then self.cfg_height = c.height end end
+                        local orig_close = w.close
+                        function w:close() self.open = false; orig_close(self) end
+                        windows[#windows + 1] = w
+                        return w
+                    end,
+                    humantime = function(n) return n .. 's' end,
+                    flash = function(s) flashed = s end,
+                },
+                api = {
+                    create_autocmd = function(ev, opts)
+                        if type(ev) == 'table' then
+                            for _, name in ipairs(ev) do autocmds[name] = opts.callback end
+                        else
+                            autocmds[ev] = opts.callback
+                        end
+                    end,
+                    register_command = function(opts) open_tasks = opts.handler end,
+                },
+                keymap = { set = function() end },
+            }
+            "#,
+            &[(
+                "picker_rows",
+                include_str!("../../../plugins/task/picker_rows.lua"),
+            )],
+            include_str!("../../../plugins/task/picker.lua"),
+        );
+        real_display_width(&lua);
+
+        lua.load(
+            r#"
+            autocmds.TaskStatusChanged()
+            assert(#windows == 1, 'expected passive panel window')
+            passive = windows[1]
+            assert(passive.opts.split == 'panel')
+            assert(passive.opts.focus == false)
+            assert(passive.shown == true)
+            assert(passive.cfg_height == 5)
+            for _, line in ipairs(drawn) do
+                for _, span in ipairs(line) do
+                    assert(span[2] ~= 'selected', 'passive mode must not highlight selection')
+                end
+            end
+            open_tasks()
+            assert(#windows == 2)
+            assert(windows[2].opts.focus == true)
+            assert(windows[2].open == false, 'focused window closed after Ctrl+X')
+            assert(passive.shown == true, 'passive panel stays visible after unfocus')
+
+            tasks = { {id = 'main', session = 's1', name = 'chat', focused = true} }
+            autocmds.TaskStatusChanged()
+            assert(passive.shown == false, 'passive panel hides when no tasks remain')
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
     /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
     /// chat, then {task_ids} in spawn order and, when {with_job}, one shared
     /// job, and presses {keys}.
@@ -675,10 +793,11 @@ mod tests {
             end
             local jobs = with_job and {{id = 7, command = 'cargo test', status = 'running'}} or {{}}
             list_calls = 0
+            focus_calls = 0
             maki = {
                 task = {
                     list = function() list_calls = list_calls + 1; return tasks end,
-                    focus = function() return true end,
+                    focus = function(id) focus_calls = focus_calls + 1; focused_id = id; return true end,
                     stop = function(id, opts)
                         stopped_id, stopped_session = id, opts.session
                         if stop_error then return nil, stop_error end
@@ -692,7 +811,13 @@ mod tests {
                 },
                 ui = {
                     buf = function() return {set_lines = function(_, lines) drawn = lines end} end,
-                    open_win = function() return fake_win(picker_keys) end,
+                    open_win = function(_, opts)
+                        last_win_split = opts and opts.split
+                        last_win_focus = opts and opts.focus
+                        local w = fake_win(picker_keys)
+                        function w:set_config(c) if c.height then last_height = c.height end end
+                        return w
+                    end,
                     humantime = function(n) return n .. 's' end,
                     flash = function(s) flashed = s end,
                 },

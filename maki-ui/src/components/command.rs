@@ -33,8 +33,8 @@ const CHANGES_SETTINGS: PluginAccess = PluginAccess::Needs(&[Permission::Session
 /// Mirror the guard on the Lua API that does the same thing: looser is a side
 /// door around it, stricter only sends plugins to the API instead. That is why
 /// `/model` and `/fast` need `session_settings`, as `maki.model.set` does.
-/// So do `/cd` and `/workflow`: no API mirrors them, but they change where the
-/// session's tools run and which tools it has.
+/// So does `/cd`: no API mirrors it, but it changes where the session's tools
+/// run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PluginAccess {
     /// Only what changes the view, never how a session runs or what it holds.
@@ -166,13 +166,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         name: "/fast",
         description: "Toggle fast mode (models with a fast service tier)",
-        max_args: 0,
-        bang: false,
-        plugin_access: CHANGES_SETTINGS,
-    },
-    BuiltinCommand {
-        name: "/workflow",
-        description: "Toggle workflow mode (task callable inside code_execution)",
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
