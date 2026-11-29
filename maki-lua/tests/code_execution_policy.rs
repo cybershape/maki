@@ -31,6 +31,7 @@ const ASYNCIO_HINT_SUBSTR: &str = "asyncio here has only";
 const COMPOUND_STMT_HINT_SUBSTR: &str = "compound statements";
 const POSITIONAL_ARG_HINT_SUBSTR: &str = "All tool arguments in the sandbox must use keywords";
 const MISSING_MODULE_HINT_SUBSTR: &str = "only part of the stdlib";
+const METHOD_VALUE_HINT_SUBSTR: &str = "not passed as a value";
 const PATHLIB_NAME: &str = "leaf.txt";
 const TASK_PREFIX: &str = "task:";
 const WORKFLOW_NOTE_SUBSTR: &str = "Workflow mode: orchestrate subagents";
@@ -595,6 +596,8 @@ fn failed_call_error_names_the_tool_and_hints_only_for_asyncio_gather(code: &str
 #[test_case::test_case("from asyncio import wait_for", ASYNCIO_HINT_SUBSTR ; "from_asyncio_import")]
 #[test_case::test_case("import html", MISSING_MODULE_HINT_SUBSTR ; "missing_stdlib_module")]
 #[test_case::test_case("asyncio.wait_for(\"No module named 'tools'\")", ASYNCIO_HINT_SUBSTR ; "source_preview_does_not_match")]
+#[test_case::test_case("d = {'a': 1}\nmax(d, key=d.get)", METHOD_VALUE_HINT_SUBSTR ; "bound_method_as_a_value")]
+#[test_case::test_case("list(map(str.upper, ['a']))", METHOD_VALUE_HINT_SUBSTR ; "method_taken_from_a_type")]
 #[test_case::test_case("x = 1; for i in [1]: print(i)", COMPOUND_STMT_HINT_SUBSTR ; "compound_statement_on_same_line")]
 #[test_case::test_case("interp_echo(msg='hi', 1)", POSITIONAL_ARG_HINT_SUBSTR ; "positional_arg_after_keyword")]
 fn a_known_sandbox_mistake_gets_its_hint(code: &str, hint: &str) {
@@ -604,6 +607,7 @@ fn a_known_sandbox_mistake_gets_its_hint(code: &str, hint: &str) {
         TOOLS_MODULE_HINT_SUBSTR,
         ASYNCIO_HINT_SUBSTR,
         MISSING_MODULE_HINT_SUBSTR,
+        METHOD_VALUE_HINT_SUBSTR,
         COMPOUND_STMT_HINT_SUBSTR,
         POSITIONAL_ARG_HINT_SUBSTR,
     ] {
@@ -617,6 +621,17 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
     let err = run_code(code).expect_err("the script raises");
     assert!(!err.contains(TOOLS_MODULE_HINT_SUBSTR), "got: {err}");
     assert!(!err.contains(ASYNCIO_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case("class Row:\n    pass\nRow().missing" ; "attribute_of_a_script_class")]
+#[test_case::test_case("str.upper('a')" ; "method_that_is_called")]
+#[test_case::test_case("str.upper ('a')" ; "called_with_a_space_before_the_paren")]
+#[test_case::test_case("str.upper('a')\nstr.uppercase" ; "longer_name_with_the_same_start")]
+#[test_case::test_case("'a'.stdout" ; "field_that_does_not_exist")]
+#[test_case::test_case("d = {'name': 1}\nd.name" ; "json_key_read_as_a_field")]
+fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
+    let err = run_code(code).expect_err("the script raises");
+    assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
 }
 
 #[test]

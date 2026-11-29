@@ -10,16 +10,18 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `3d2c5e6100e827cb05cd574f84f72c31dcf67998`
-  - **Commit date**: `Sat Nov 28 18:40:43 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `fix(memory): honour frontmatter a model puts in write content`
+  - **Commit SHA**: `86dcaac7fbe8503999213bd15a8d4d68594c85c9`
+  - **Commit date**: `Sun Nov 29 18:15:05 2026 +0100`
+  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
+  - **Commit message**: `test(plugins): the method hint's no-hint cases use real method names`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been successfully merged through commit `3d2c5e61`.
+> `upstream/main` has been synchronized through commit `86dcaac7`.
+>
+> The four commits after `3d2c5e61` (`51fadc46`, `91ad1181`, `f4f1ebba`, `86dcaac7`) only add the code_execution hint for passing a built-in method as a value. They were applied by hand, not by `git merge`: this fork already has its own compound-statement and positional-argument hints in the same tables, and those stay. No upstream commit was skipped. Fork behavior (tool rename, Responses-only providers, JS sandbox, task panel, math renderer, and the rest of section 3) is unchanged.
 
 ---
 
