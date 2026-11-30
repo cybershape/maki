@@ -576,12 +576,11 @@ fn set_window_title(
 ///   - `progress` (number, optional): Integer percentage 0-100 when working or blocked.
 ///   - `app` (string, optional): Application identifier (defaults to `"maki"`).
 ///   - `title` (string, optional): Short human-readable label.
-///   - `msg` (string, optional): Status description.
 /// @return
 /// @example
 /// maki.ui.set_program_status({
 ///   state = "working",
-///   msg = "Running tests",
+///   title = "Running tests",
 ///   progress = 42,
 /// })
 #[lua_fn]
@@ -596,7 +595,6 @@ fn set_program_status(
     let progress: Option<u8> = opts.opt("progress")?;
     let app: Option<String> = opts.opt("app")?;
     let title: Option<String> = opts.opt("title")?;
-    let msg: Option<String> = opts.opt("msg")?;
 
     let _ = ui_send(
         tx.as_ref(),
@@ -607,7 +605,6 @@ fn set_program_status(
             progress,
             app,
             title,
-            msg,
         }),
     );
     Ok(())
@@ -3315,7 +3312,6 @@ mod tests {
                 progress = 75,
                 app = "custom-app",
                 title = "Running tests",
-                msg = "3/4 passing",
             })
             "#,
         )
@@ -3331,7 +3327,6 @@ mod tests {
                 assert_eq!(s.progress, Some(75));
                 assert_eq!(s.app.as_deref(), Some("custom-app"));
                 assert_eq!(s.title.as_deref(), Some("Running tests"));
-                assert_eq!(s.msg.as_deref(), Some("3/4 passing"));
             }
             _ => panic!("unexpected action"),
         }

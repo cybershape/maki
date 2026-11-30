@@ -222,6 +222,7 @@ struct RunNotificationState {
     pending_completion: Option<PendingCompletion>,
     last_attention: Option<Attention>,
     outcome: Option<ProgramOutcome>,
+    last_input: Option<String>,
 }
 
 impl RunNotificationState {
@@ -229,10 +230,11 @@ impl RunNotificationState {
         *self = Self::default();
     }
 
-    fn on_queue_item_consumed(&mut self) {
+    fn on_queue_item_consumed(&mut self, text: &str) {
         self.response_candidate = None;
         self.pending_completion = None;
         self.outcome = None;
+        self.last_input = normalize_preview(text);
     }
 
     fn on_turn_complete(&mut self, message: &Message) {
@@ -385,16 +387,20 @@ fn blocked_kind(attention: &Attention) -> BlockedKind {
     }
 }
 
+/// The title the terminal shows: what the session waits on, the input it is
+/// working through, or how the last turn ended. `None` falls back to the
+/// session title.
 fn program_state_of<'a>(
     status: &SessionStatus,
     outcome: Option<&'a ProgramOutcome>,
+    last_input: Option<&'a str>,
 ) -> (ProgramState, Option<Cow<'a, str>>) {
     match status {
         SessionStatus::NeedsInput(attention) => (
             ProgramState::Blocked(blocked_kind(attention)),
             Some(Cow::Owned(attention.message())),
         ),
-        SessionStatus::Working => (ProgramState::Working, None),
+        SessionStatus::Working => (ProgramState::Working, last_input.map(Cow::Borrowed)),
         SessionStatus::Idle => outcome.map_or((ProgramState::Idle, None), |outcome| {
             (outcome.state, outcome.msg.as_deref().map(Cow::Borrowed))
         }),
@@ -538,7 +544,11 @@ impl SessionRuntime {
     }
 
     fn program_state(&self) -> (ProgramState, Option<Cow<'_, str>>) {
-        program_state_of(&self.last_status, self.notifications.outcome.as_ref())
+        program_state_of(
+            &self.last_status,
+            self.notifications.outcome.as_ref(),
+            self.notifications.last_input.as_deref(),
+        )
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -1454,8 +1464,8 @@ impl<'t> EventLoop<'t> {
                 }
                 return;
             }
-            AgentEvent::QueueItemConsumed { .. } if current => {
-                rt.notifications.on_queue_item_consumed();
+            AgentEvent::QueueItemConsumed { text, .. } if current => {
+                rt.notifications.on_queue_item_consumed(text);
                 if rt.app.exits_on_done() {
                     rt.app.clear_exit_request();
                 }
@@ -1543,7 +1553,7 @@ impl<'t> EventLoop<'t> {
                         progress: custom.progress,
                         app: custom.app.or_else(|| Some("maki".into())),
                         title: custom.title,
-                        msg: custom.msg,
+                        msg: None,
                     };
                     if let Err(error) = crate::program_status::emit_program_status(&report) {
                         warn!(%error, "failed to emit custom program status");
@@ -1824,17 +1834,17 @@ impl<'t> EventLoop<'t> {
         };
         let focused = self.focused;
         let candidates = self.sessions.iter().enumerate().map(|(i, rt)| {
-            let (state, msg) = rt.program_state();
-            (
-                state,
-                i == focused,
-                (rt.app.state.session.title.as_str(), msg),
-            )
+            let (state, override_title) = rt.program_state();
+            let title = match override_title {
+                Some(title) => title,
+                None => Cow::Borrowed(rt.app.state.session.title.as_str()),
+            };
+            (state, i == focused, title)
         });
-        let Some((state, (title, msg))) = select_program_status(candidates) else {
+        let Some((state, title)) = select_program_status(candidates) else {
             return;
         };
-        if let Err(error) = reporter.report(state, title, msg.as_deref()) {
+        if let Err(error) = reporter.report(state, &title) {
             warn!(%error, "program status reporting disabled after write failure");
             self.program_status = None;
         }
@@ -3158,6 +3168,7 @@ mod tests {
     const TOOL_NAME: &str = "bash";
     const ERROR_MSG: &str = "provider failed\nwith details";
     const NORMALIZED_ERROR_MSG: &str = "provider failed with details";
+    const CONSUMED_INPUT: &str = "next prompt";
 
     fn outcome(state: ProgramState, msg: Option<&str>) -> ProgramOutcome {
         ProgramOutcome {
@@ -3166,26 +3177,29 @@ mod tests {
         }
     }
 
-    #[test_case(SessionStatus::NeedsInput(Attention::PlanReady), None, ProgramState::Blocked(BlockedKind::Permission), Some("Plan ready") ; "plan_form_blocks")]
-    #[test_case(SessionStatus::NeedsInput(Attention::PlanReady), Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), ProgramState::Blocked(BlockedKind::Permission), Some("Plan ready") ; "plan_form_beats_done_outcome")]
-    #[test_case(SessionStatus::NeedsInput(Attention::PackReview), None, ProgramState::Blocked(BlockedKind::Permission), Some("Package changes to review") ; "pack_review_blocks")]
-    #[test_case(SessionStatus::NeedsInput(Attention::Permission { tool: None }), None, ProgramState::Blocked(BlockedKind::Permission), Some("Permission requested") ; "permission_prompt_blocks")]
-    #[test_case(SessionStatus::NeedsInput(Attention::Question), None, ProgramState::Blocked(BlockedKind::Question), Some("Question requested") ; "question_blocks")]
-    #[test_case(SessionStatus::NeedsInput(Attention::Authentication), None, ProgramState::Blocked(BlockedKind::Auth), Some("Authentication required") ; "auth_blocks")]
-    #[test_case(SessionStatus::Working, Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), ProgramState::Working, None ; "working")]
-    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), ProgramState::Done, Some(FINAL_OUTPUT) ; "done_outcome_with_output")]
-    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Done, None)), ProgramState::Done, None ; "done_outcome_without_output")]
-    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Error, Some(NORMALIZED_ERROR_MSG))), ProgramState::Error, Some(NORMALIZED_ERROR_MSG) ; "error_outcome_with_message")]
-    #[test_case(SessionStatus::Idle, None, ProgramState::Idle, None ; "idle")]
+    #[test_case(SessionStatus::NeedsInput(Attention::PlanReady), None, None, ProgramState::Blocked(BlockedKind::Permission), Some("Plan ready") ; "plan_form_blocks")]
+    #[test_case(SessionStatus::NeedsInput(Attention::PlanReady), Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), None, ProgramState::Blocked(BlockedKind::Permission), Some("Plan ready") ; "plan_form_beats_done_outcome")]
+    #[test_case(SessionStatus::NeedsInput(Attention::PackReview), None, None, ProgramState::Blocked(BlockedKind::Permission), Some("Package changes to review") ; "pack_review_blocks")]
+    #[test_case(SessionStatus::NeedsInput(Attention::Permission { tool: None }), None, None, ProgramState::Blocked(BlockedKind::Permission), Some("Permission requested") ; "permission_prompt_blocks")]
+    #[test_case(SessionStatus::NeedsInput(Attention::Question), None, None, ProgramState::Blocked(BlockedKind::Question), Some("Question requested") ; "question_blocks")]
+    #[test_case(SessionStatus::NeedsInput(Attention::Authentication), None, None, ProgramState::Blocked(BlockedKind::Auth), Some("Authentication required") ; "auth_blocks")]
+    #[test_case(SessionStatus::Working, Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), None, ProgramState::Working, None ; "working_without_input")]
+    #[test_case(SessionStatus::Working, None, Some(CONSUMED_INPUT), ProgramState::Working, Some(CONSUMED_INPUT) ; "working_titles_the_input")]
+    #[test_case(SessionStatus::Working, Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), Some(CONSUMED_INPUT), ProgramState::Working, Some(CONSUMED_INPUT) ; "input_beats_stale_outcome")]
+    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT))), None, ProgramState::Done, Some(FINAL_OUTPUT) ; "done_outcome_with_output")]
+    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Done, None)), None, ProgramState::Done, None ; "done_outcome_without_output")]
+    #[test_case(SessionStatus::Idle, Some(outcome(ProgramState::Error, Some(NORMALIZED_ERROR_MSG))), None, ProgramState::Error, Some(NORMALIZED_ERROR_MSG) ; "error_outcome_with_message")]
+    #[test_case(SessionStatus::Idle, None, None, ProgramState::Idle, None ; "idle")]
     fn program_state_cases(
         status: SessionStatus,
         outcome: Option<ProgramOutcome>,
+        last_input: Option<&str>,
         expected: ProgramState,
-        expected_msg: Option<&str>,
+        expected_title: Option<&str>,
     ) {
-        let (state, msg) = program_state_of(&status, outcome.as_ref());
+        let (state, title) = program_state_of(&status, outcome.as_ref(), last_input);
         assert_eq!(state, expected);
-        assert_eq!(msg.as_deref(), expected_msg);
+        assert_eq!(title.as_deref(), expected_title);
     }
 
     struct QuotaProvider {
@@ -3273,8 +3287,11 @@ mod tests {
             state.outcome,
             Some(outcome(ProgramState::Done, Some(FINAL_OUTPUT)))
         );
-        state.on_queue_item_consumed();
+        state.on_queue_item_consumed(CONSUMED_INPUT);
         assert_eq!(state.outcome, None);
+        assert_eq!(state.last_input.as_deref(), Some(CONSUMED_INPUT));
+        state.reset();
+        assert_eq!(state.last_input, None);
     }
 
     #[test]
@@ -3320,7 +3337,7 @@ mod tests {
         assert_eq!(state.reconcile(&SessionStatus::Working), None);
 
         if new_work {
-            state.on_queue_item_consumed();
+            state.on_queue_item_consumed(CONSUMED_INPUT);
         }
 
         assert_eq!(state.reconcile(&SessionStatus::Idle).is_some(), fires);

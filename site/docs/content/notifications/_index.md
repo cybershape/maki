@@ -78,6 +78,12 @@ waits on you. Other terminals ignore it.
 | `done` | The last turn finished. |
 | `error` | The last turn stopped with an error. |
 
+The report carries a title the terminal can show as text. While a turn runs,
+the title is the input it works through. When the turn ends, the title becomes
+a preview of the final answer, or the error message. A prompt waiting on you
+uses its own reason, like `Permission requested`. Long text is cut to 192
+bytes. Without any of these, the title is the session title.
+
 With several sessions open, Maki reports the most urgent one. The status clears
 when Maki exits. With `--exit-on-done` the final `done` or `error` stays.
 

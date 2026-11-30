@@ -812,7 +812,6 @@ pub struct CustomProgramStatus {
     pub progress: Option<u8>,
     pub app: Option<String>,
     pub title: Option<String>,
-    pub msg: Option<String>,
 }
 
 pub enum UiAction {

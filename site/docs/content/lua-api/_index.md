@@ -8453,14 +8453,13 @@ Shares current execution state (`"idle"`, `"working"`, `"blocked"`, `"done"`,
   - `progress` (`number, optional`) Integer percentage 0-100 when working or blocked.
   - `app` (`string, optional`) Application identifier (defaults to `"maki"`).
   - `title` (`string, optional`) Short human-readable label.
-  - `msg` (`string, optional`) Status description.
 
 **Example:**
 
 ```lua
 maki.ui.set_program_status({
   state = "working",
-  msg = "Running tests",
+  title = "Running tests",
   progress = 42,
 })
 ```
@@ -9876,6 +9875,11 @@ function Collector:append(line, bytes)
 --- Whether the collector has dropped anything, so a caller that promised
 --- the whole output can say it could not keep it.
 function Collector:truncated()
+
+--- The first and last line number (1-based) the reply no longer holds, when
+--- a caller kept the whole output elsewhere and can point a `read` at the
+--- gap. nil while nothing has been dropped.
+function Collector:gap()
 
 --- The newest lines kept with no gap between them, and how many lines came
 --- before them: every line until the collector cuts, its tail window after.

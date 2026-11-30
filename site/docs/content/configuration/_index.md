@@ -362,6 +362,7 @@ maki.setup({
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `timeout_secs` | integer | `30` | 5 | Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it. |
+| `tool_timeout_secs` | integer | `300` | 5 | Default timeout in seconds for a child tool call inside code_execution when neither the tool call nor an outer script `timeout` sets one. |
 
 ### `plugins.completion`
 

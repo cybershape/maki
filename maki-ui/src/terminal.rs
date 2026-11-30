@@ -49,7 +49,6 @@ const POP_KEYBOARD_ENHANCEMENT_SEQUENCE: &str = "\u{1b}[<u";
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 const PROGRAM_STATUS_APP: &str = "maki";
 const PROGRAM_STATUS_TITLE_MAX_BYTES: usize = 192;
-const PROGRAM_STATUS_MSG_MAX_BYTES: usize = 2048;
 const PROGRAM_STATUS_CLEAR: &str = "state=clear";
 const PROGRAM_STATUS_ID_MAX_LEN: usize = 32;
 const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
@@ -360,7 +359,6 @@ impl ProgramState {
 struct ProgramStatusReport {
     state: ProgramState,
     title: String,
-    msg: Option<String>,
 }
 
 pub(crate) struct ProgramStatusReporter {
@@ -379,23 +377,19 @@ impl ProgramStatusReporter {
         }
     }
 
-    pub(crate) fn report(
-        &mut self,
-        state: ProgramState,
-        title: &str,
-        msg: Option<&str>,
-    ) -> std::io::Result<()> {
-        if self.last.as_ref().is_some_and(|last| {
-            last.state == state && last.title == title && last.msg.as_deref() == msg
-        }) {
+    pub(crate) fn report(&mut self, state: ProgramState, title: &str) -> std::io::Result<()> {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.state == state && last.title == title)
+        {
             return Ok(());
         }
-        let body = program_status_body(self.id.as_deref(), state, title, msg);
+        let body = program_status_body(self.id.as_deref(), state, title);
         write_sequence(&self.mux.wrap_for_mux(program_status_osc(&body)))?;
         self.last = Some(ProgramStatusReport {
             state,
             title: title.to_owned(),
-            msg: msg.map(str::to_owned),
         });
         Ok(())
     }
@@ -432,20 +426,12 @@ fn program_status_clear_body(id: Option<&str>) -> String {
     body
 }
 
-fn program_status_body(
-    id: Option<&str>,
-    state: ProgramState,
-    title: &str,
-    msg: Option<&str>,
-) -> String {
+fn program_status_body(id: Option<&str>, state: ProgramState, title: &str) -> String {
     let mut body = state.fields().to_owned();
     push_program_status_id(&mut body, id);
     body.push_str(":app=");
     body.push_str(PROGRAM_STATUS_APP);
     push_program_status_text(&mut body, "title", title, PROGRAM_STATUS_TITLE_MAX_BYTES);
-    if let Some(msg) = msg {
-        push_program_status_text(&mut body, "msg", msg, PROGRAM_STATUS_MSG_MAX_BYTES);
-    }
     body
 }
 
@@ -1134,17 +1120,16 @@ mod tests {
         assert!(!auto_supports_osc9(&terminal, None));
     }
 
-    #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]
-    #[test_case(None, ProgramState::Blocked(BlockedKind::Question), "fix\nbug", Some("Ask"), "state=blocked:kind=question:app=maki:title=Zml4IGJ1Zw==:msg=QXNr" ; "blocked_kind_title_and_msg")]
-    #[test_case(Some("3"), ProgramState::Done, "\u{7}\t", None, "state=done:id=3:app=maki" ; "id_and_control_only_title")]
+    #[test_case(None, ProgramState::Working, "", "state=working:app=maki" ; "empty_title_omitted")]
+    #[test_case(None, ProgramState::Blocked(BlockedKind::Question), "fix\nbug", "state=blocked:kind=question:app=maki:title=Zml4IGJ1Zw==" ; "blocked_kind_and_title")]
+    #[test_case(Some("3"), ProgramState::Done, "\u{7}\t", "state=done:id=3:app=maki" ; "id_and_control_only_title")]
     fn program_status_body_cases(
         id: Option<&str>,
         state: ProgramState,
         title: &str,
-        msg: Option<&str>,
         expected: &str,
     ) {
-        assert_eq!(program_status_body(id, state, title, msg), expected);
+        assert_eq!(program_status_body(id, state, title), expected);
     }
 
     #[test_case(None, "state=clear" ; "root_clears_everything")]
@@ -1168,18 +1153,13 @@ mod tests {
     fn program_status_title_caps_decoded_bytes_on_char_boundary() {
         let long = format!("a{}", "あ".repeat(PROGRAM_STATUS_TITLE_MAX_BYTES));
         let kept = format!("a{}", "あ".repeat((PROGRAM_STATUS_TITLE_MAX_BYTES - 1) / 3));
-        let body = program_status_body(None, ProgramState::Idle, &long, None);
+        let body = program_status_body(None, ProgramState::Idle, &long);
         assert!(body.ends_with(&format!(":title={}", STANDARD.encode(&kept))));
     }
 
     #[test]
     fn program_status_roundtrips_mux_passthrough() {
-        let plain = program_status_osc(&program_status_body(
-            Some("3"),
-            ProgramState::Error,
-            "x",
-            None,
-        ));
+        let plain = program_status_osc(&program_status_body(Some("3"), ProgramState::Error, "x"));
         let tmux = TerminalMux::Tmux.wrap_for_mux(plain.clone());
         assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), plain);
     }

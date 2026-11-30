@@ -353,7 +353,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     // already said why on the event stream.
     let _ = input_tx.send(
         AgentInput::from_defaults(
-            prompt,
+            prompt.clone(),
             AgentMode::Build,
             images,
             defaults,
@@ -401,9 +401,9 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     );
 
     if program_status {
-        let _ = maki_ui::program_status::emit_program_status(
-            &maki_ui::program_status::ProgramStatusReport::working(Some("Working".into())),
-        );
+        let mut report = maki_ui::program_status::ProgramStatusReport::working(None);
+        report.title = maki_ui::app::normalize_preview(&prompt);
+        let _ = maki_ui::program_status::emit_program_status(&report);
     }
     let mut last_response: Option<String> = None;
 
@@ -427,37 +427,27 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
             out.emit_tasks(task_messages.before, &session_id)?;
         }
         match event {
-            AgentEvent::ToolStart(inv) => {
-                if program_status && parent_tool_use_id.is_none() {
-                    let _ = maki_ui::program_status::emit_program_status(
-                        &maki_ui::program_status::ProgramStatusReport::working(Some(format!(
-                            "Running {}",
-                            inv.tool
-                        ))),
-                    );
-                }
-            }
             AgentEvent::Done { .. } => {
                 if program_status {
-                    let msg = last_response
+                    let title = last_response
                         .take()
                         .unwrap_or_else(|| "Task complete".into());
-                    let _ = maki_ui::program_status::emit_program_status(
-                        &maki_ui::program_status::ProgramStatusReport::done(Some(msg)),
-                    );
+                    let mut report = maki_ui::program_status::ProgramStatusReport::done(None);
+                    report.title = Some(title);
+                    let _ = maki_ui::program_status::emit_program_status(&report);
                 }
             }
             AgentEvent::Error { message, .. } => {
                 if program_status {
-                    let msg =
-                        maki_ui::app::normalize_preview(message).unwrap_or_else(|| message.clone());
-                    let _ = maki_ui::program_status::emit_program_status(
-                        &maki_ui::program_status::ProgramStatusReport::error(Some(msg)),
-                    );
+                    let mut report = maki_ui::program_status::ProgramStatusReport::error(None);
+                    report.title =
+                        maki_ui::app::normalize_preview(message).or_else(|| Some(message.clone()));
+                    let _ = maki_ui::program_status::emit_program_status(&report);
                 }
             }
             AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ToolStart(_)
             | AgentEvent::ToolPending { .. }
             | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolDone(_)
