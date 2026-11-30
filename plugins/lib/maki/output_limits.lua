@@ -165,6 +165,22 @@ function Collector:truncated()
   return self.head ~= nil
 end
 
+--- The first and last line number (1-based) the reply no longer holds, when
+--- a caller kept the whole output elsewhere and can point a `read` at the
+--- gap. nil while nothing has been dropped.
+function Collector:gap()
+  if not self.head then
+    return nil
+  end
+  local kept = self.tail_last - self.tail_first + 1
+  local first = self.head_end + 1
+  local last = self.line_count - kept
+  if first > last then
+    return nil
+  end
+  return first, last
+end
+
 --- The newest lines kept with no gap between them, and how many lines came
 --- before them: every line until the collector cuts, its tail window after.
 function Collector:newest()

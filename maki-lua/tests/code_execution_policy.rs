@@ -2089,3 +2089,49 @@ fn python_non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
         "non-MCP error must not emit MCP parameter hint: {err}"
     );
 }
+
+const OUTPUT_LINES: usize = 400;
+const LINE_TEXT: &str = "0123456789abcdef";
+const FULL_OUTPUT: &str = "Full output: ";
+const READ_FURTHER: &str = "Read them with the read tool: offset=";
+
+/// Output past the reply budget is kept whole in a log, and the reply names
+/// the first line it cut so a `read` from there recovers the gap.
+#[test]
+fn output_past_the_budget_names_the_log_and_the_read_offset() {
+    let session = maki_storage::id::MakiId::generate();
+    let call_id = "toolu_overflow".to_owned();
+    let code = format!(
+        "for i in range({OUTPUT_LINES}): print('{LINE_TEXT}' + str(i).zfill(4))"
+    );
+
+    let out = run_code_with(&code, |ctx| {
+        ctx.session_id = Some(maki_storage::id::SessionRef::from_id(session));
+        ctx.tool_use_id = Some(call_id.clone());
+        ctx.config.max_output_bytes = 2 * 1024;
+        ctx.config.max_output_lines = 40;
+    })
+    .expect("a long print must still succeed");
+
+    let log_path = out
+        .lines()
+        .find_map(|line| line.strip_prefix(FULL_OUTPUT))
+        .expect("the reply names the full output log");
+    let offset: usize = out
+        .lines()
+        .find_map(|line| line.rsplit_once(READ_FURTHER))
+        .map(|(_, rest)| rest.trim_end_matches('.'))
+        .expect("the reply names the read offset")
+        .parse()
+        .expect("the offset is a line number");
+
+    let log = std::fs::read_to_string(log_path).expect("the log holds the whole output");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), OUTPUT_LINES, "every printed line reaches the log");
+    let recovered = lines[offset - 1];
+    assert!(
+        !out.contains(recovered),
+        "offset {offset} must point at a line the reply cut: {recovered}"
+    );
+    assert_eq!(recovered, lines[offset - 1]);
+}

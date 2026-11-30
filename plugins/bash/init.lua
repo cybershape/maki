@@ -37,6 +37,9 @@ local EARLIER_ROTATED = "[%d earlier lines are in the full output log or %s; the
 local EARLIER_DROPPED = "[%d earlier lines dropped]"
 local FULL_OUTPUT_PATTERN = "^(.*)\nFull output: ([^\n]+)$"
 local FULL_OUTPUT_LINE = "Full output: %s"
+-- The lines the reply dropped sit in the log with their original numbering,
+-- so one `read` from this offset recovers them.
+local READ_GAP = "Lines %d-%d were cut. Read them with the read tool: offset=%d."
 local EXPIRE_BACKGROUND = { expire = "background" }
 local HEADER_LINES = 1
 -- A shell command a file tool does the same job as: only with these flags,
@@ -841,6 +844,12 @@ maki.api.register_tool({
     -- The view ends on the log line the reply ends on: the UI repeats an
     -- error reply under a view that lacks the reply's last line.
     local function reply_text(llm_output)
+      if log and collected and not log.broken and not log.rotated_path then
+        local first, last = collected:gap()
+        if first then
+          llm_output = llm_output .. "\n" .. READ_GAP:format(first, last, first)
+        end
+      end
       if log then
         local log_line = FULL_OUTPUT_LINE:format(log.path)
         view:append({ { log_line, "dim" } })

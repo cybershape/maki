@@ -35,8 +35,6 @@ pub const DECISION_SOURCE_PLUGIN: &str = "plugin";
 
 const TASK_TOOL: &str = "task";
 const BASH_TOOL: &str = "bash";
-/// The bash plugin's directory under a session's plugin data dir.
-const BASH_PLUGIN_DIR: &str = "bash";
 const READ_TOOL: &str = "read";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
@@ -385,7 +383,7 @@ pub struct PermissionManager {
     plugin_rules: Arc<PluginRuleStore>,
     /// Canonical root of the per-session plugin data dirs. It usually does
     /// not exist yet, so a plain canonicalize would keep a symlinked state
-    /// dir as spelled. See [`Self::bash_logs_rule`].
+    /// dir as spelled. See [`Self::session_logs_rule`].
     plugin_data: Option<PathBuf>,
 }
 
@@ -460,12 +458,12 @@ impl PermissionManager {
         }
     }
 
-    /// Lets `read` into the calling session's own bash logs, which its
-    /// receipts point the model at. A subagent shares its parent's session,
-    /// so either side reads what the other started. Other sessions' logs,
-    /// from this project or any other, get the usual outside-project
+    /// Lets `read` into the calling session's own tool output logs, which a
+    /// truncated reply points the model at. A subagent shares its parent's
+    /// session, so either side reads what the other started. Other sessions'
+    /// logs, from this project or any other, get the usual outside-project
     /// handling.
-    fn bash_logs_rule(
+    fn session_logs_rule(
         &self,
         tool: &ToolKey,
         session: Option<&SessionRef>,
@@ -473,11 +471,7 @@ impl PermissionManager {
         if !matches!(tool, ToolKey::Native(name) if name.as_ref() == READ_TOOL) {
             return None;
         }
-        let dir = self
-            .plugin_data
-            .as_ref()?
-            .join(session?.id().to_string())
-            .join(BASH_PLUGIN_DIR);
+        let dir = self.plugin_data.as_ref()?.join(session?.id().to_string());
         Some(PermissionRule {
             tool: tool.clone(),
             scope: Some(format!("{}/**", dir.display())),
@@ -507,7 +501,7 @@ impl PermissionManager {
     ) -> PermissionCheck {
         let session = self.session_rules();
         let plugin = self.plugin_rules.snapshot();
-        let bash_logs = self.bash_logs_rule(tool, session_id);
+        let session_logs = self.session_logs_rule(tool, session_id);
 
         let gate = ApprovalGate::new(tool, plan_path);
 
@@ -529,7 +523,7 @@ impl PermissionManager {
                 .chain(
                     self.builtin_rules
                         .iter()
-                        .chain(&bash_logs)
+                        .chain(&session_logs)
                         .map(|r| (ORIGIN_BUILTIN, r)),
                 )
                 .chain(plugin.iter().map(|r| (ORIGIN_PLUGIN, r)))
@@ -1246,6 +1240,8 @@ mod tests {
     const PROJECT_PERMISSIONS: &str = ".maki/permissions.toml";
     const SESSIONS_DATA_DIR: &str = "sessions/data";
     const BASH_LOG: &str = "call.log";
+    const BASH_PLUGIN_DIR: &str = "bash";
+    const CODE_EXECUTION_PLUGIN_DIR: &str = "code_execution";
     const OWN_SESSION: &str = "{own}";
     const OTHER_SESSION: &str = "{other}";
     #[cfg(unix)]
@@ -1652,7 +1648,8 @@ mod tests {
 
     #[test_case("{own}/bash/call.log" => true ; "own_log")]
     #[test_case("{own}/bash/call.log.1" => true ; "own_rotated_log")]
-    #[test_case("{own}/notes/scratch.md" => false ; "another_plugin_dir")]
+    #[test_case("{own}/code_execution/call.log" => true ; "own_other_plugin_log")]
+    #[test_case("{own}/notes/scratch.md" => true ; "own_plugin_dir")]
     #[test_case("{other}/bash/call.log" => false ; "another_sessions_log")]
     #[test_case("{own}/../{other}/bash/call.log" => false ; "dotdot_into_another_session")]
     #[test_case("{own}_sibling/bash/call.log" => false ; "sibling_of_own_dir")]
@@ -1673,12 +1670,13 @@ mod tests {
     async fn read_of_bash_logs_without_a_session_is_not_allowed() {
         let tmp = tempfile::tempdir().unwrap();
         let session = SessionRef::generate();
-        let log = maki_storage::paths::session_data_dir(tmp.path(), session.id())
-            .join(BASH_PLUGIN_DIR)
-            .join(BASH_LOG);
+        let dir = maki_storage::paths::session_data_dir(tmp.path(), session.id());
         let mgr = mgr_with_bash_logs(tmp.path());
-        assert!(read_allowed(&mgr, &log, Some(&session)).await);
-        assert!(!read_allowed(&mgr, &log, None).await);
+        for plugin in [BASH_PLUGIN_DIR, CODE_EXECUTION_PLUGIN_DIR] {
+            let log = dir.join(plugin).join(BASH_LOG);
+            assert!(read_allowed(&mgr, &log, Some(&session)).await, "{log:?}");
+            assert!(!read_allowed(&mgr, &log, None).await, "{log:?}");
+        }
     }
 
     #[test_case(true ; "read_through_the_link")]

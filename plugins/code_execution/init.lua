@@ -7,6 +7,8 @@ local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
 local tool_filter = require("maki.tool_filter")
+local output_log = require("output_log")
+
 
 local ENGINE_PYTHON = "python"
 local ENGINE_JS = "js"
@@ -24,6 +26,11 @@ local REMOVAL_POWERSHELL = "use the powershell tool"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
+local LOG_EXT = ".log"
+local FULL_OUTPUT_LINE = "Full output: %s"
+-- The lines the reply dropped sit in the log with their original numbering,
+-- so one `read` from this offset recovers them.
+local READ_GAP = "Lines %d-%d were cut. Read them with the read tool: offset=%d."
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
 -- Same marker the batch tool uses for a failed child, so a failure reads the
 -- same wherever the model meets it.
@@ -983,6 +990,22 @@ local function pick_error_hint(libs, tools, code, err, is_js)
   return code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
 end
 
+-- Where a run that outgrew its reply keeps the lines the reply cut. nil when
+-- there is no session to keep it under.
+local function spill_path(ctx)
+  local session = ctx:session_id()
+  local call_id = ctx:tool_use_id()
+  if not session or not call_id then
+    return nil
+  end
+  local dir, dir_err = maki.session.data_dir({ session = session })
+  if not dir then
+    maki.log.warn("code_execution: no output log: " .. tostring(dir_err))
+    return nil
+  end
+  return maki.fs.joinpath(dir, call_id:gsub("[^%w_%-]", "_") .. LOG_EXT)
+end
+
 local function handler(input, ctx)
   local started_at = os.time()
   local timeout = input.timeout or opts.timeout_secs
@@ -997,10 +1020,24 @@ local function handler(input, ctx)
 
   local waiting = true
   local collected = output_limits.collector(max_lines, max_bytes)
+  -- The output callback cannot yield, so a run that outgrows its reply keeps
+  -- every line here and the file is written once the run has returned. The
+  -- collector drops the middle, so it cannot be the copy the file is made from.
+  local log = nil
   local function show(line)
     if waiting then
       waiting = false
       view:clear()
+    end
+    if log or not collected:fits(#line) then
+      if not log then
+        log = output_log.open()
+        local kept = collected:newest()
+        if #kept > 0 then
+          log:push(table.concat(kept, "\n") .. "\n")
+        end
+      end
+      log:push(line .. "\n")
     end
     collected:append(line)
     view:append(line)
@@ -1220,6 +1257,21 @@ local function handler(input, ctx)
     view:append({ { "No output", "dim" } })
   elseif over_full_limit then
     llm_output = llm_output .. "\n" .. output_limits.FULL_LIMIT_NOTE
+  end
+  if log then
+    local path = spill_path(ctx)
+    local saved, save_err = path and log:flush(path)
+    if saved then
+      local first, last = collected:gap()
+      if first then
+        llm_output = llm_output .. "\n" .. READ_GAP:format(first, last, first)
+      end
+      local log_line = FULL_OUTPUT_LINE:format(path)
+      view:append({ { log_line, "dim" } })
+      llm_output = llm_output .. "\n" .. log_line
+    elseif path then
+      maki.log.warn(("code_execution: cannot write %s: %s"):format(path, tostring(save_err)))
+    end
   end
   view:finish()
 
