@@ -362,14 +362,57 @@ fn subagent_not_found(entries: &[BackgroundTask], asker: Option<MakiId>, id: &st
     not_found(NO_RUNNING_SUBAGENT, id, running)
 }
 
-fn ended_subagent(id: &str, end: TaskEnd) -> String {
-    let hint = match end {
-        TaskEnd::Finished => "finished. See its background result.",
-        TaskEnd::Failed => "failed. See its background result for the error.",
-        TaskEnd::Cancelled => "was cancelled. See its stop reply or background result.",
-        TaskEnd::Lost => "was lost. See the loss notice for its receipt.",
-    };
-    format!("Background task {id} {hint}")
+/// Why a message reached nobody. `ended` names a target that already
+/// stopped; `Finished` among them is a normal outcome the caller reports as a
+/// plain result, since the message was merely late and flagging it as a
+/// failure makes the model resend it. `Unknown` is an id that never matched,
+/// and it names what still runs so the caller can correct itself.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SendMiss {
+    Ended(EndedSubagent),
+    Unknown(String),
+}
+
+impl std::fmt::Display for SendMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended(ended) => write!(f, "{ended}"),
+            Self::Unknown(text) => write!(f, "{text}"),
+        }
+    }
+}
+
+/// A message that reached nobody because its target already ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EndedSubagent {
+    id: String,
+    end: TaskEnd,
+}
+
+impl EndedSubagent {
+    fn new(id: &str, end: TaskEnd) -> Self {
+        Self {
+            id: id.to_owned(),
+            end,
+        }
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.end == TaskEnd::Finished
+    }
+}
+
+impl std::fmt::Display for EndedSubagent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let EndedSubagent { id, end } = self;
+        let hint = match end {
+            TaskEnd::Finished => "finished. See its background result.",
+            TaskEnd::Failed => "failed. See its background result for the error.",
+            TaskEnd::Cancelled => "was cancelled. See its stop reply or background result.",
+            TaskEnd::Lost => "was lost. See the loss notice for its receipt.",
+        };
+        write!(f, "Background task {id} {hint}")
+    }
 }
 
 impl BackgroundTasks {
@@ -454,7 +497,7 @@ impl BackgroundTasks {
         id: &str,
         input: impl Fn() -> AgentInput,
         delivery: Delivery,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, SendMiss> {
         let mailbox = asker.and_then(|asker| SessionMailbox::open(asker).ok());
         let exact_end = |id| {
             mailbox
@@ -500,8 +543,8 @@ impl BackgroundTasks {
                         }
                     });
                 return Err(end.map_or_else(
-                    || subagent_not_found(&entries, asker, id),
-                    |end| ended_subagent(id, end),
+                    || SendMiss::Unknown(subagent_not_found(&entries, asker, id)),
+                    |end| SendMiss::Ended(EndedSubagent::new(id, end)),
                 ));
             }
             targets
@@ -530,8 +573,8 @@ impl BackgroundTasks {
                 })
             });
             return Err(end.map_or_else(
-                || subagent_not_found(&entries, asker, id),
-                |end| ended_subagent(id, end),
+                || SendMiss::Ended(EndedSubagent::new(id, TaskEnd::Lost)),
+                |end| SendMiss::Ended(EndedSubagent::new(id, end)),
             ));
         }
         Ok(names)
@@ -1510,7 +1553,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             registry.send(Some(chat), SUMMARY, finish, Delivery::NextTurn),
-            Err(ended_subagent(SUMMARY, end))
+            Err(SendMiss::Ended(EndedSubagent::new(SUMMARY, end)))
         );
         assert_eq!(mailbox.drain().len(), 1);
         let later_control = Arc::new(SessionControl::default());
@@ -1519,7 +1562,7 @@ pub(crate) mod tests {
         registry.register(later).unwrap();
         assert_eq!(
             registry.send(Some(chat), CALL_ID, message, Delivery::NextTurn),
-            Err(ended_subagent(CALL_ID, end))
+            Err(SendMiss::Ended(EndedSubagent::new(CALL_ID, end)))
         );
         assert_eq!(
             registry.send(Some(chat), SUMMARY, message, Delivery::NextTurn),
@@ -1529,7 +1572,9 @@ pub(crate) mod tests {
         for asker in [Some(other.session_id()), None] {
             assert_eq!(
                 registry.send(asker, CALL_ID, message, Delivery::NextTurn),
-                Err(format!("{NO_RUNNING_SUBAGENT} {CALL_ID}; {NONE_RUNNING}"))
+                Err(SendMiss::Unknown(format!(
+                    "{NO_RUNNING_SUBAGENT} {CALL_ID}; {NONE_RUNNING}"
+                )))
             );
         }
     }
@@ -1545,7 +1590,10 @@ pub(crate) mod tests {
 
         assert_eq!(
             registry.send(Some(chat), NESTED_ID, message, Delivery::NextTurn),
-            Err(ended_subagent(NESTED_ID, TaskEnd::Failed))
+            Err(SendMiss::Ended(EndedSubagent::new(
+                NESTED_ID,
+                TaskEnd::Failed,
+            )))
         );
         assert_eq!(
             registry.send(Some(chat), CALL_ID, message, Delivery::NextTurn),
@@ -1589,19 +1637,19 @@ pub(crate) mod tests {
         let (registry, [_, ended]) = registry_with_nested(chat);
         ended.end(EndReason::Closed);
 
+        let want = format!(
+            "{NO_RUNNING_SUBAGENT} {id}; {RUNNING_LIST} {NESTED_ID} ({NESTED_ID})"
+        );
         let missed = match lookup {
-            Lookup::Messages => registry.subagent(Some(chat), id).map(|_| ()),
+            Lookup::Messages => registry.subagent(Some(chat), id).map(|_| ()).err(),
             Lookup::Send => registry
                 .send(Some(chat), id, message, Delivery::NextTurn)
-                .map(|_| ()),
+                .map(|_| ())
+                .err()
+                .map(|miss| miss.to_string()),
         };
 
-        assert_eq!(
-            missed,
-            Err(format!(
-                "{NO_RUNNING_SUBAGENT} {id}; {RUNNING_LIST} {NESTED_ID} ({NESTED_ID})"
-            ))
-        );
+        assert_eq!(missed, Some(want));
     }
 
     /// A nested session has no final reply to wait for. What it did comes back

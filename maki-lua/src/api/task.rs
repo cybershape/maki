@@ -16,7 +16,7 @@ use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::background::BackgroundTasks;
+use crate::background::{BackgroundTasks, SendMiss};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{CANCEL_ABANDON_AFTER, is_user_action};
 
@@ -220,7 +220,16 @@ async fn send(
     let asker = try_pair!(asker(&ctx, "maki.task.send"));
     // A sent message never picks the run's settings, so these are inert.
     let input = || plugin_input(text.clone(), RequestOptions::default());
-    let names = try_pair!(BackgroundTasks::of(&lua).send(asker, &id, input, delivery));
+    let names = match BackgroundTasks::of(&lua).send(asker, &id, input, delivery) {
+        Ok(names) => names,
+        // The target already finished on its own, so the message was only
+        // late. Both slots are filled and the caller reports it as a plain
+        // result; a failure flag makes the model resend the message.
+        Err(SendMiss::Ended(ended)) if ended.finished() => {
+            return Ok((Some(lua.create_table()?), Some(ended.to_string())));
+        }
+        Err(miss) => return Ok(err_pair(miss)),
+    };
     let sent = lua.create_table()?;
     sent.set(NAME_KEY, names.join(NAMES_SEP))?;
     Ok((Some(sent), None))

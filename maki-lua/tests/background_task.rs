@@ -250,11 +250,14 @@ fn assert_refused(host: &Host, chat: MakiId, id: &str) {
     assert!(failed && output.starts_with(NOT_RUNNING), "{output}");
 }
 
-fn assert_ended(host: &Host, chat: MakiId, id: &str, hint: &str) {
-    let (output, failed) = message(host, chat, id, false);
+/// `failed` is false only for a task that finished on its own: the message
+/// was merely late, so the note comes back as a plain result. A task that
+/// failed, was cancelled or got lost is still reported as an error.
+fn assert_ended(host: &Host, chat: MakiId, id: &str, hint: &str, failed: bool) {
+    let (output, is_error) = message(host, chat, id, false);
     assert!(
-        failed && output.contains(&format!("{id} {hint}")),
-        "{output}"
+        is_error == failed && output.contains(&format!("{id} {hint}")),
+        "is_error {is_error}, want {failed}: {output}"
     );
 }
 
@@ -555,7 +558,7 @@ fn a_message_reaches_a_running_background_task_at_its_next_turn() {
         .map(|opts| opts.thinking)
         .collect();
     assert_eq!(thinking, [STEERING_THINKING; 2]);
-    assert_ended(&host, chat.id, CALL_ID, FINISHED_TASK);
+    assert_ended(&host, chat.id, CALL_ID, FINISHED_TASK, false);
 }
 
 /// A task still waiting for a slot has opened its session but not prompted
@@ -649,7 +652,7 @@ fn a_message_is_refused_by_a_task_the_user_just_stopped() {
     parked.wait_started();
 
     host.host.event_handle().cancel_plugin_session(CALL_ID);
-    assert_ended(&host, chat.id, CALL_ID, CANCELLED_TASK);
+    assert_ended(&host, chat.id, CALL_ID, CANCELLED_TASK, true);
     host.task_done();
 }
 
@@ -672,7 +675,7 @@ fn a_message_is_refused_by_tasks_the_caller_cannot_reach() {
     let mut agent = chat.seed.tool_context(CancelToken::none());
     agent.mailbox = Some(chat.mailbox.clone());
     exec(&host.reg, STOP_TOOL, json!({ "id": CALL_ID }), &agent);
-    assert_ended(&host, chat.id, CALL_ID, CANCELLED_TASK);
+    assert_ended(&host, chat.id, CALL_ID, CANCELLED_TASK, true);
 }
 
 /// When a subagent sees `task_message`, the parent's steering inputs stay
@@ -747,7 +750,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
         done_text(&exec(&host.reg, STOP_TOOL, json!({ "id": second }), &agent)),
         (format!("{NESTED_STOPPED}{second}."), false)
     );
-    assert_ended(&host, chat.id, second, CANCELLED_TASK);
+    assert_ended(&host, chat.id, second, CANCELLED_TASK, true);
     let notices = poll_until("the stopped subagent never reported", || {
         Some(chat.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
     });

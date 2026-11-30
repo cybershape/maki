@@ -79,6 +79,11 @@ local function to_subagent(input, ctx)
   if not sent then
     return { llm_output = err, is_error = true }
   end
+  -- A target that already finished comes back with both slots filled: the
+  -- message was only late, so the note is a plain result, not a failure.
+  if err then
+    return sent_reply(err, sent.name or input.id, input)
+  end
   return sent_reply((interrupt and INTERRUPTED or QUEUED):format(sent.name), sent.name, input)
 end
 
