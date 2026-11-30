@@ -10,8 +10,8 @@
 --   previewing, stopping, and deleting. Ctrl+X, Esc, or Enter exits focus,
 --   returning to passive mode on builtin if work remains, or hiding the panel.
 
-local ListPicker = require("maki.list_picker")
-local ListNav = require("maki.list_nav")
+local ListPicker = require("@maki/list_picker")
+local ListNav = require("@maki/list_nav")
 local Rows = require("picker_rows")
 
 local PASSIVE_ENABLED = not maki.herdr

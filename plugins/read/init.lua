@@ -1,7 +1,7 @@
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
-local truncate = require("maki.truncate")
-local output_limits = require("maki.output_limits")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
+local truncate = require("@maki/truncate")
+local output_limits = require("@maki/output_limits")
 
 local HIGHLIGHT_CONTEXT_LINES = 200
 local INDEX_MARKER_RESERVE_BYTES = 64

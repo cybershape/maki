@@ -7,6 +7,7 @@
 -- owns structured output and subagent concurrency. Rust exposes primitives only
 -- (`maki.agent.session`, `maki.json.schema_validator`, `maki.async.semaphore`).
 
+
 local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."

@@ -1,9 +1,9 @@
-local dir_listing = require("maki.dir_listing")
+local dir_listing = require("@maki/dir_listing")
 local indexer = require("indexer")
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
-local truncate = require("maki.truncate")
-local output_limits = require("maki.output_limits")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
+local truncate = require("@maki/truncate")
+local output_limits = require("@maki/output_limits")
 
 local TRUNCATED_SUFFIX = indexer.TRUNCATED_SUFFIX
 local TRUNCATED_INFIX = " more truncated]"
