@@ -684,13 +684,19 @@ mod tests {
             r#"
             tasks = {
                 {id = 'main', session = 's1', name = 'chat', focused = true},
-                {id = 't1', session = 's1', name = 'hawk', status = 'working', focused = false},
+                {id = 't1', session = 's1', name = 'hawk', status = 'working', tool = 'task', focused = false},
             }
             jobs = {}
             autocmds = {}
             windows = {}
             maki = {
-                async = { run = function(fn) local ok, err = coroutine.resume(coroutine.create(fn)); assert(ok, err) end },
+                async = {
+                    run = function(fn) fn() end,
+                    spawn = function(fn)
+                        panel_events = coroutine.wrap(fn)
+                        panel_events()
+                    end,
+                },
                 task = {
                     list = function() return tasks end,
                     focus = function() return true end,
@@ -750,6 +756,13 @@ mod tests {
             assert(passive.opts.focus == false)
             assert(passive.shown == true)
             assert(passive.cfg_height == 5)
+            for _, width in ipairs({ passive.width + 12, passive.width - 12 }) do
+                panel_events({ type = 'resize', width = width, height = passive.cfg_height - 2 })
+                local text = ''
+                for _, span in ipairs(drawn[#drawn]) do text = text .. span[1] end
+                assert(text:sub(-5) == 'task ' and maki.ui.display_width(text) == width,
+                    'tool column must follow the right edge while the panel is passive')
+            end
             for _, line in ipairs(drawn) do
                 local first = line[1] and line[1][1] or ''
                 assert(first:sub(1, 1) ~= ' ', 'task panel lines must align flush left: ' .. first)

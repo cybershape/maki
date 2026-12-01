@@ -247,7 +247,7 @@ local function arm_clock_timer()
 end
 
 local function watch_passive(sid, panel)
-  maki.async.run(function()
+  maki.async.spawn(function()
     while panels[sid] == panel do
       local ev = panel.win:recv()
       if not ev or ev.type == "close" then
