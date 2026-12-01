@@ -33,6 +33,7 @@ const INTERP_ECHO_SIG: &str = "- interp_echo({ msg: string, count?: number, flag
 const WF_TASK_SIG: &str = "- wf_task({ prompt: string, model?: string }) -> Promise<string>";
 const SUB_TOOL_SIG: &str = "- sub_tool() -> Promise<string>";
 const LIST_DIR_SIG: &str = "- list_dir({ path: string }) -> Promise<string>";
+const BASH_BACKGROUND: &str = "background?:";
 const MCP_NOTE_SUBSTR: &str = "External libraries";
 const MCP_TOOL_QUALIFIED: &str = "srv.fetch_issue";
 const MCP_TOOL_WIRE: &str = "srv__fetch_issue";
@@ -473,6 +474,28 @@ fn fs_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
     let (out, content) = run_on_file(code, NO_POLICY, |_| {}, &[]);
     out.expect("fs must be served");
     assert_eq!(content, expected);
+}
+
+/// A script cannot move a command to the background, so the parameter is
+/// neither advertised nor forwarded. Dropping it lets the command run.
+#[test]
+fn bash_background_is_hidden_and_dropped() {
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let desc = describe(&reg, &ToolFilter::All, ToolAudience::MAIN, false);
+    let bash = desc
+        .lines()
+        .find(|line| line.starts_with("- bash("))
+        .expect("bash is advertised");
+    assert!(!bash.contains(BASH_BACKGROUND), "got: {bash}");
+
+    let out = exec_code(
+        &reg,
+        &shaped_ctx(&reg, |_| {}),
+        "await bash({ command: 'printf hi', background: true })",
+    )
+    .expect("the extra parameter must not fail the call");
+    assert!(out.contains("hi"), "got: {out}");
 }
 
 #[test]

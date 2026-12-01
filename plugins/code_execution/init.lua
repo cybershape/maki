@@ -513,10 +513,33 @@ local function interpreter_tools(tools, audience, workflow)
   return out
 end
 
+local function sandbox_schema(t)
+  local schema = t.schema
+  if not schema or not schema.properties then
+    return schema
+  end
+  local hidden = t.background_params
+  if not hidden or #hidden == 0 then
+    return schema
+  end
+  local properties = {}
+  for name, prop in pairs(schema.properties) do
+    if not table.find(hidden, name) then
+      properties[name] = prop
+    end
+  end
+  return {
+    type = schema.type,
+    required = schema.required,
+    properties = properties,
+  }
+end
+
 local function signature(t)
-  local schema_props = (t.schema and t.schema.properties) or {}
+  local shown = sandbox_schema(t)
+  local schema_props = (shown and shown.properties) or {}
   local required = {}
-  for _, r in ipairs((t.schema and t.schema.required) or {}) do
+  for _, r in ipairs((shown and shown.required) or {}) do
     required[r] = true
   end
   local names = {}
@@ -785,8 +808,14 @@ local function handler(input, ctx)
   for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
     if bind:match(JS_IDENTIFIER) then
-      schemas[bind] = t.schema or {}
+      schemas[bind] = sandbox_schema(t) or {}
+      local hidden = t.background_params
       tools[bind] = function(tool_input)
+        if hidden and type(tool_input) == "table" then
+          for _, name in ipairs(hidden) do
+            tool_input[name] = nil
+          end
+        end
         local record = {
           tool = name,
           params = type(tool_input) == "table" and tool_input or nil,
