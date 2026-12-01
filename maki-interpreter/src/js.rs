@@ -25,7 +25,7 @@ use rquickjs::{
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value};
 
 use crate::error::InterpreterError;
-use crate::runner::{
+use crate::host::{
     DirCreate, ENV_ALLOWLIST, FileOp, FileWrite, HOST_TIME_EXCEEDED, InterpreterResult,
     OS_CALLS_DENIED, PendingCall, REMOVAL_UNSUPPORTED,
 };
@@ -97,6 +97,12 @@ const JS_BOOTSTRAP: &str = r#"
   globalThis.gather = async function gather(...calls) {
     if (calls.length === 1 && Array.isArray(calls[0])) {
       calls = calls[0];
+    }
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i];
+      if (call == null || typeof call.then !== "function") {
+        throw new TypeError("gather() argument " + i + " is not a call");
+      }
     }
     const settled = await Promise.allSettled(calls);
     return settled.map((entry) => {
@@ -1226,6 +1232,14 @@ mod tests {
             max_concurrent.load(Ordering::SeqCst) >= 2,
             "tool calls inside gather should execute concurrently"
         );
+    }
+
+    #[test]
+    fn gather_rejects_a_value_that_is_not_a_call() {
+        let err = run_simple("await gather('not a call')").expect_err("a non-call must raise");
+        let msg = err.to_string();
+        assert!(msg.contains("is not a call"), "got: {msg}");
+        assert!(!msg.contains("[ERROR]"), "got: {msg}");
     }
 
     #[test]

@@ -6907,7 +6907,7 @@ fn interpreter_on_output_streams_lines() {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 local lines = {{}}
-                local result, err = maki.interpreter.run("print('a')\nprint('b')", {{
+                local result, err = maki.interpreter.run("console.log('a'); console.log('b')", {{
                     timeout = 10,
                     max_memory_mb = 50,
                     on_output = function(line)
@@ -6926,7 +6926,7 @@ fn interpreter_on_output_streams_lines() {
 
 const SESSION_CLOSED_ERR: &str = "session closed";
 
-fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {
+fn interp_tool_plugin(name: &str, code: &str, tools_lua: &str) -> String {
     format!(
         r#"maki.api.register_tool({{
             name = "{name}",
@@ -6935,7 +6935,7 @@ fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 local lines = {{}}
-                local result, err = maki.interpreter.run("{python}", {{
+                local result, err = maki.interpreter.run("{code}", {{
                     timeout = 10,
                     max_memory_mb = 50,
                     on_output = function(line) table.insert(lines, line) end,
@@ -6954,7 +6954,7 @@ fn interpreter_tools_fn_map_kwargs_reach_lua_tool() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_tools",
-        r"r = await greet(name='bob')\nprint(r)",
+        r"const r = await greet({ name: 'bob' }); console.log(r)",
         "{ greet = function(input) return 'hi:' .. input.name end }",
     );
     host.load_source("interp_tools_plugin", &src).unwrap();
@@ -6968,7 +6968,7 @@ fn interpreter_tools_nil_err_pair_fails_call() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_err",
-        r"await bad()",
+        r"await bad({})",
         "{ bad = function(input) return nil, 'boom' end }",
     );
     host.load_source("interp_err_plugin", &src).unwrap();
@@ -6983,7 +6983,7 @@ fn interpreter_tools_gather_resolves_parallel_batch() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_gather",
-        r"import asyncio\nasync def main():\n    a, b = await asyncio.gather(t_a(), t_b())\n    print(a + '|' + b)\nawait main()",
+        r"const [a, b] = await gather(t_a({}), t_b({})); console.log(a + '|' + b)",
         "{ t_a = function(input) return 'A' end, t_b = function(input) return 'B' end }",
     );
     host.load_source("interp_gather_plugin", &src).unwrap();
@@ -6994,7 +6994,7 @@ fn interpreter_tools_gather_resolves_parallel_batch() {
 const MKDIR_REFUSED: &str = "mkdir refused";
 const READ_NOT_CONTENT: &str = "expected string";
 
-fn interp_files_plugin(name: &str, python: &str) -> String {
+fn interp_files_plugin(name: &str, code: &str) -> String {
     format!(
         r#"maki.api.register_tool({{
             name = "{name}",
@@ -7003,7 +7003,7 @@ fn interp_files_plugin(name: &str, python: &str) -> String {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 local lines = {{}}
-                local result, err = maki.interpreter.run("{python}", {{
+                local result, err = maki.interpreter.run("{code}", {{
                     timeout = 10,
                     max_memory_mb = 50,
                     on_output = function(line) table.insert(lines, line) end,
@@ -7028,12 +7028,12 @@ fn interpreter_files_inspect_and_mkdir_reach_lua() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = interp_files_plugin(
         "interp_files",
-        r"import os\nprint(os.path.isdir('.'))\ntry:\n    os.makedirs('maki-never-created/x')\nexcept OSError as e:\n    print(e)",
+        "console.log(fs.existsSync('.')); try { fs.mkdirSync('maki-never-created/x', { recursive: true }) } catch (e) { console.log(String(e)) }",
     );
     host.load_source("interp_files_plugin", &src).unwrap();
     let out = exec_tool(&reg, "interp_files", serde_json::json!({})).unwrap();
     let made = out
-        .strip_prefix(&format!("True|{MKDIR_REFUSED} "))
+        .strip_prefix(&format!("true|Error: {MKDIR_REFUSED} "))
         .and_then(|rest| rest.strip_suffix(" true"));
     let expected = std::env::current_dir()
         .unwrap()
@@ -7051,7 +7051,7 @@ fn interpreter_files_read_must_return_content() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = interp_files_plugin(
         "interp_read_ack",
-        r"try:\n    open('x').read()\nexcept OSError as e:\n    print(e)",
+        r"try {{ fs.readFileSync('x') }} catch (e) {{ console.log(String(e)) }}",
     );
     host.load_source("interp_read_ack_plugin", &src).unwrap();
     let out = exec_tool(&reg, "interp_read_ack", serde_json::json!({})).unwrap();

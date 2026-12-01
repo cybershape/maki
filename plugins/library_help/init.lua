@@ -1,104 +1,74 @@
 local ToolView = require("maki.tool_view")
-local sandbox_engine = maki.api.declare_slot("library_help.sandbox_engine", function()
-  return "python"
-end, { capability = {} })
 
-local PY_IDENTIFIER = "^[%a_][%w_]*$"
-local PYTHON_KEYWORDS = {
-  ["False"] = true,
-  ["None"] = true,
-  ["True"] = true,
-  ["and"] = true,
-  ["as"] = true,
-  ["assert"] = true,
-  ["async"] = true,
+local JS_IDENTIFIER = "^[%a_$][%w_$]*$"
+local JS_KEYWORDS = {
   ["await"] = true,
   ["break"] = true,
+  ["case"] = true,
+  ["catch"] = true,
   ["class"] = true,
+  ["const"] = true,
   ["continue"] = true,
-  ["def"] = true,
-  ["del"] = true,
-  ["elif"] = true,
+  ["debugger"] = true,
+  ["default"] = true,
+  ["delete"] = true,
+  ["do"] = true,
   ["else"] = true,
-  ["except"] = true,
+  ["enum"] = true,
+  ["export"] = true,
+  ["extends"] = true,
+  ["false"] = true,
   ["finally"] = true,
   ["for"] = true,
-  ["from"] = true,
-  ["global"] = true,
+  ["function"] = true,
   ["if"] = true,
   ["import"] = true,
   ["in"] = true,
-  ["is"] = true,
-  ["lambda"] = true,
-  ["nonlocal"] = true,
-  ["not"] = true,
-  ["or"] = true,
-  ["pass"] = true,
-  ["raise"] = true,
+  ["instanceof"] = true,
+  ["new"] = true,
+  ["null"] = true,
   ["return"] = true,
+  ["super"] = true,
+  ["switch"] = true,
+  ["this"] = true,
+  ["throw"] = true,
+  ["true"] = true,
   ["try"] = true,
+  ["typeof"] = true,
+  ["var"] = true,
+  ["void"] = true,
   ["while"] = true,
   ["with"] = true,
   ["yield"] = true,
+  ["let"] = true,
+  ["static"] = true,
+  ["implements"] = true,
+  ["interface"] = true,
+  ["package"] = true,
+  ["private"] = true,
+  ["protected"] = true,
+  ["public"] = true,
 }
 
-local function to_py_identifier(name)
+local function to_js_identifier(name)
   if not name or #name == 0 then
     return nil
   end
-  local clean = name:gsub("[^%w_]", "_")
+  local clean = name:gsub("[^%w_$]", "_")
   if clean:match("^%d") then
     clean = "_" .. clean
   end
-  if PYTHON_KEYWORDS[clean] then
+  if JS_KEYWORDS[clean] then
     clean = clean .. "_"
   end
-  return clean:match(PY_IDENTIFIER) and clean or nil
+  return clean:match(JS_IDENTIFIER) and clean or nil
 end
 
 local function identifier_alias(name)
   if not name or #name == 0 or name:match("^%d") then
     return nil
   end
-  return to_py_identifier(name)
-end
-
-local PY_TYPES = {
-  string = "str",
-  integer = "int",
-  number = "float",
-  boolean = "bool",
-  object = "dict",
-  array = "list",
-  null = "None",
-}
-
-local function py_type(prop)
-  if not prop or type(prop) ~= "table" then
-    return "any"
-  end
-  local t = prop.type
-  local variants = prop.anyOf or prop.oneOf
-  if type(t) == "table" then
-    variants = {}
-    for _, kind in ipairs(t) do
-      table.insert(variants, { type = kind, items = prop.items })
-    end
-  end
-  if type(variants) == "table" and #variants > 0 then
-    local types = {}
-    for _, variant in ipairs(variants) do
-      table.insert(types, py_type(variant))
-    end
-    return table.concat(types, " | ")
-  end
-  if t == "array" then
-    if type(prop.items) == "table" then
-      return "list[" .. py_type(prop.items) .. "]"
-    end
-    return "list"
-  end
-  return PY_TYPES[t] or "any"
+  return to_js_identifier(name)
 end
 
 local function returns_lines(output_schema, type_fn, indent)
@@ -124,106 +94,6 @@ local function returns_lines(output_schema, type_fn, indent)
     end
   end
   return lines
-end
-
-local function format_python_docstring(name, desc, schema, output_schema)
-  schema = schema or {}
-  local props = schema.properties or {}
-  local req_set = {}
-  if schema.required and type(schema.required) == "table" then
-    for _, k in ipairs(schema.required) do
-      req_set[k] = true
-    end
-  end
-
-  local req_args = {}
-  local opt_args = {}
-  local seen = {}
-  for k in pairs(props) do
-    seen[k] = true
-  end
-  for k, v in pairs(props) do
-    local py_name = to_py_identifier(k) or k
-    while seen[py_name] and py_name ~= k do
-      py_name = py_name .. "_"
-    end
-    if req_set[k] then
-      table.insert(req_args, { name = py_name, raw_name = k, prop = v })
-    else
-      table.insert(opt_args, { name = py_name, raw_name = k, prop = v })
-    end
-  end
-
-  table.sort(req_args, function(a, b)
-    return a.name < b.name
-  end)
-  table.sort(opt_args, function(a, b)
-    return a.name < b.name
-  end)
-
-  local sig_lines = {}
-  for _, a in ipairs(req_args) do
-    table.insert(sig_lines, string.format("    %s: %s,", a.name, py_type(a.prop)))
-  end
-  for _, a in ipairs(opt_args) do
-    local def_val = "None"
-    if a.prop and a.prop.default ~= nil then
-      if type(a.prop.default) == "string" then
-        def_val = string.format("%q", a.prop.default)
-      elseif type(a.prop.default) == "boolean" then
-        def_val = a.prop.default and "True" or "False"
-      else
-        def_val = tostring(a.prop.default)
-      end
-    end
-    table.insert(sig_lines, string.format("    %s: %s = %s,", a.name, py_type(a.prop), def_val))
-  end
-
-  local sig_args_str = ""
-  if #sig_lines > 0 then
-    sig_args_str = "\n" .. table.concat(sig_lines, "\n") .. "\n"
-  end
-
-  local fn_name = to_py_identifier(name) or name
-  local ret_type = output_schema and py_type(output_schema) or "str"
-  local doc_lines = {}
-  table.insert(doc_lines, string.format("async def %s(%s) -> %s:", fn_name, sig_args_str, ret_type))
-  table.insert(doc_lines, '    """')
-  if desc and #desc > 0 then
-    table.insert(doc_lines, "    " .. desc:gsub("\n", "\n    "))
-    table.insert(doc_lines, "")
-  end
-
-  if #req_args > 0 or #opt_args > 0 then
-    table.insert(doc_lines, "    Parameters:")
-    for _, a in ipairs(req_args) do
-      local pdesc = (a.prop and a.prop.description) or ""
-      if #pdesc > 0 then
-        table.insert(doc_lines, string.format("    - %s (%s, required): %s", a.name, py_type(a.prop), pdesc))
-      else
-        table.insert(doc_lines, string.format("    - %s (%s, required)", a.name, py_type(a.prop)))
-      end
-    end
-    for _, a in ipairs(opt_args) do
-      local pdesc = (a.prop and a.prop.description) or ""
-      if #pdesc > 0 then
-        table.insert(doc_lines, string.format("    - %s (%s, optional): %s", a.name, py_type(a.prop), pdesc))
-      else
-        table.insert(doc_lines, string.format("    - %s (%s, optional)", a.name, py_type(a.prop)))
-      end
-    end
-  end
-
-  local returns = returns_lines(output_schema, py_type, "    ")
-  if returns then
-    table.insert(doc_lines, "")
-    for _, line in ipairs(returns) do
-      table.insert(doc_lines, line)
-    end
-  end
-
-  table.insert(doc_lines, '    """')
-  return table.concat(doc_lines, "\n")
 end
 
 local JS_TYPES = {
@@ -346,18 +216,13 @@ local function format_js_doc(name, desc, schema, output_schema)
   return table.concat(doc_lines, "\n")
 end
 
-local PYTHON_DESC =
-  "Retrieve the Python function signature, parameter types, and docstring documentation for an external library function before calling it in code_execution."
-local JS_DESC =
+local DESCRIPTION =
   "Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in code_execution."
 
 maki.api.register_tool({
   name = "library_help",
   kind = "inspect",
-  description = PYTHON_DESC,
-  describe = function()
-    return sandbox_engine() == "js" and JS_DESC or PYTHON_DESC
-  end,
+  description = DESCRIPTION,
 
   schema = {
     type = "object",
@@ -469,19 +334,12 @@ maki.api.register_tool({
       }
     end
 
-    local doc = sandbox_engine() == "js"
-        and format_js_doc(
-          matched_fn_name or matched_fn.name,
-          matched_fn.description,
-          matched_fn.schema,
-          matched_fn.output_schema
-        )
-      or format_python_docstring(
-        matched_fn_name or matched_fn.name,
-        matched_fn.description,
-        matched_fn.schema,
-        matched_fn.output_schema
-      )
+    local doc = format_js_doc(
+      matched_fn_name or matched_fn.name,
+      matched_fn.description,
+      matched_fn.schema,
+      matched_fn.output_schema
+    )
     return { llm_output = doc }
   end,
 })

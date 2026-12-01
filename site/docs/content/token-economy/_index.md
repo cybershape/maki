@@ -68,14 +68,14 @@ Every round-trip re-sends the context, so round-trips are the other half of the 
 
 **batch** runs independent tool calls in one turn: one request, N results.
 
-**code_execution** goes further: a Python sandbox where tools are async functions. Chained calls, loops, and filtering happen inside the sandbox, and only what the script prints or returns enters context. Tools called from Python return complete output, without the caps or RTK rewriting, so the script can parse it.
+**code_execution** goes further: a JavaScript sandbox where tools are async functions. Chained calls, loops, and filtering happen inside the sandbox, and only what the script prints or returns enters context. Tools called from the script return complete output, without the caps or RTK rewriting, so the script can parse it.
 
 ```
 without                          with code_execution
 ─────────────────────            ─────────────────────────────
 glob        → 300 paths          results = gather(read × 300)
-read × 300  → 300 files          filter in python
-300 turns, every file            print("3 files call foo_v1")
+read × 300  → 300 files          filter in JavaScript
+300 turns, every file            console.log("3 files call foo_v1")
 in context forever               1 turn, 1 line in context
 ```
 

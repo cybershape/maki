@@ -140,7 +140,7 @@ fn run(ctx: &ToolContext, name: &str, input: Value) -> Result<String, String> {
     interpreter_bridge::flatten(&done)
 }
 
-fn python(ctx: &ToolContext, code: &str) -> Result<String, String> {
+fn script(ctx: &ToolContext, code: &str) -> Result<String, String> {
     run(
         ctx,
         "code_execution",
@@ -150,7 +150,7 @@ fn python(ctx: &ToolContext, code: &str) -> Result<String, String> {
 
 #[test]
 #[cfg(unix)]
-fn python_parses_complete_bash_json_with_bounded_final_output() {
+fn script_parses_complete_bash_json_with_bounded_final_output() {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("payload.json");
@@ -160,9 +160,9 @@ fn python_parses_complete_bash_json_with_bounded_final_output() {
     fs::write(&path, &payload).unwrap();
     let command = format!("cat '{}'", path.display());
     let code = format!(
-        "text = await bash(command={command:?})\ndata = json.loads(text)\nprint(len(text), len(data), data[-1])"
+        "const text = await bash({{ command: {command:?} }});\nconst data = JSON.parse(text);\nconsole.log(text.length, data.length, data[data.length - 1])"
     );
-    let output = python(&ctx, &code).expect("Python must parse the complete command result");
+    let output = script(&ctx, &code).expect("the script must parse the complete command result");
     assert_eq!(
         output.trim(),
         format!("{} {} {LAST_ITEM}", payload.len(), items.len())
@@ -171,29 +171,33 @@ fn python_parses_complete_bash_json_with_bounded_final_output() {
     let model_output = run(&ctx, "bash", json!({ "command": command })).unwrap();
     assert!(model_output.contains("[truncated"));
     assert!(!model_output.contains(LAST_ITEM));
-    let returned = python(&ctx, &format!("await bash(command={command:?})")).unwrap();
+    let returned = script(&ctx, &format!("await bash({{ command: {command:?} }})")).unwrap();
     assert!(returned.starts_with("return: "));
     assert!(returned.contains("[truncated"));
     assert!(returned.len() < MODEL_BYTES * 2);
 }
 
-#[test_case::test_case("pass" ; "nothing")]
-#[test_case::test_case("print()" ; "an_empty_line")]
-fn python_without_output_says_so(code: &str) {
+#[test_case::test_case("" ; "nothing")]
+#[test_case::test_case("console.log()" ; "an_empty_line")]
+fn script_without_output_says_so(code: &str) {
     let (_registry, _host, ctx) = setup();
-    assert_eq!(python(&ctx, code).unwrap(), NO_OUTPUT);
+    assert_eq!(script(&ctx, code).unwrap(), NO_OUTPUT);
 }
 
 #[test]
-fn final_python_output_keeps_model_limits() {
+fn final_script_output_keeps_model_limits() {
     let (_registry, _host, ctx) = setup();
-    let output = python(&ctx, &format!("print('x' * {})", MODEL_BYTES * 2)).unwrap();
+    let output = script(
+        &ctx,
+        &format!("console.log('x'.repeat({}))", MODEL_BYTES * 2),
+    )
+    .unwrap();
     assert!(output.contains("[truncated"));
     assert!(output.len() < MODEL_BYTES * 2);
-    let output = python(
+    let output = script(
         &ctx,
         &format!(
-            "print('\\n'.join(str(i) for i in range({})))",
+            "console.log(Array.from({{ length: {} }}, (_, i) => i).join('\\n'))",
             MODEL_LINES * 3
         ),
     )
@@ -210,7 +214,7 @@ fn final_python_output_keeps_model_limits() {
 
 #[test_case::test_case(1, 0, MODEL_LINES * 3 ; "through_eof")]
 #[test_case::test_case(3, MODEL_LINES + 2, MODEL_LINES + 2 ; "explicit_range")]
-fn python_read_preserves_long_lines_and_requested_range(offset: usize, limit: usize, count: usize) {
+fn script_read_preserves_long_lines_and_requested_range(offset: usize, limit: usize, count: usize) {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long-lines.txt");
@@ -220,10 +224,10 @@ fn python_read_preserves_long_lines_and_requested_range(offset: usize, limit: us
     fs::write(&path, lines.join("\n")).unwrap();
     let expected_last = &lines[offset + count - 2];
     let code = format!(
-        "text = await read(path={:?}, offset={offset}, limit={limit})\nlines = [line.split(': ', 1)[1] for line in text.splitlines() if re.match(r'^\\s*\\d+: ', line)]\nprint(len(lines), lines[-1] == {expected_last:?})",
+        "const text = await read({{ path: {:?}, offset: {offset}, limit: {limit} }});\nconst lines = text.split('\\n').filter((line) => /^\\s*\\d+: /.test(line)).map((line) => line.split(': ').slice(1).join(': '));\nconsole.log(lines.length, lines[lines.length - 1] === {expected_last:?})",
         path.to_str().unwrap()
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), format!("{count} True"));
+    assert_eq!(script(&ctx, &code).unwrap().trim(), format!("{count} true"));
     let model_output = run(
         &ctx,
         "read",
@@ -234,7 +238,7 @@ fn python_read_preserves_long_lines_and_requested_range(offset: usize, limit: us
 }
 
 #[test]
-fn python_grep_preserves_match_and_context_text() {
+fn script_grep_preserves_match_and_context_text() {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("grep.txt");
@@ -242,10 +246,10 @@ fn python_grep_preserves_match_and_context_text() {
     let matched = "m".repeat(MODEL_BYTES) + "needle-end";
     fs::write(&path, format!("{context}\n{matched}\n{context}")).unwrap();
     let code = format!(
-        "text = await grep(pattern='needle', path={:?}, context_before=1, context_after=1, limit=1)\nprint(text.count({context:?}), {matched:?} in text)",
+        "const text = await grep({{ pattern: 'needle', path: {:?}, context_before: 1, context_after: 1, limit: 1 }});\nconsole.log(text.split({context:?}).length - 1, text.includes({matched:?}))",
         path.to_str().unwrap()
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), "2 True");
+    assert_eq!(script(&ctx, &code).unwrap().trim(), "2 true");
     let model_output = run(
         &ctx,
         "grep",
@@ -357,13 +361,16 @@ fn grep_invalid_regex_hints_only_inside_code_execution(count: bool) {
 
     let call = if count {
         format!(
-            "await grep(pattern={pattern:?}, path={:?}, count=True)",
+            "await grep({{ pattern: {pattern:?}, path: {:?}, count: true }})",
             dir.path()
         )
     } else {
-        format!("await grep(pattern={pattern:?}, path={:?})", dir.path())
+        format!(
+            "await grep({{ pattern: {pattern:?}, path: {:?} }})",
+            dir.path()
+        )
     };
-    let sandboxed = python(&ctx, &call).expect_err("the script's grep must fail");
+    let sandboxed = script(&ctx, &call).expect_err("the script's grep must fail");
     assert!(sandboxed.contains("unclosed group"), "got: {sandboxed}");
     assert!(
         sandboxed.contains(GREP_REGEX_HINT),
@@ -372,7 +379,7 @@ fn grep_invalid_regex_hints_only_inside_code_execution(count: bool) {
 }
 
 #[test]
-fn python_glob_preserves_all_results_beyond_compact_limit() {
+fn script_glob_preserves_all_results_beyond_compact_limit() {
     let (_registry, _host, mut ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let count = COMPACT_GLOB_LIMIT + MODEL_LINES * 3;
@@ -380,10 +387,10 @@ fn python_glob_preserves_all_results_beyond_compact_limit() {
         fs::write(dir.path().join(format!("record-{i}.txt")), "").unwrap();
     }
     let code = format!(
-        "paths = (await glob(pattern='*.txt', path={:?})).splitlines()\nprint(len(paths))",
+        "const paths = (await glob({{ pattern: '*.txt', path: {:?} }})).split('\\n').filter(Boolean);\nconsole.log(paths.length)",
         dir.path().to_str().unwrap()
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), count.to_string());
+    assert_eq!(script(&ctx, &code).unwrap().trim(), count.to_string());
     assert!(
         run(
             &ctx,
@@ -406,7 +413,7 @@ fn python_glob_preserves_all_results_beyond_compact_limit() {
 
 #[test]
 #[cfg(unix)]
-fn python_bash_returns_full_output_and_keeps_complete_error_output() {
+fn script_bash_returns_full_output_and_keeps_complete_error_output() {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lines.txt");
@@ -415,15 +422,17 @@ fn python_bash_returns_full_output_and_keeps_complete_error_output() {
         .collect();
     fs::write(&path, lines.join("\n")).unwrap();
     let command = format!("cat '{}'", path.display());
-    let code = format!("text = await bash(command={command:?})\nprint(len(text.splitlines()))");
-    assert_eq!(python(&ctx, &code).unwrap().trim(), lines.len().to_string());
-    let failing = command + "; exit 7";
     let code = format!(
-        "try:\n    await bash(command={failing:?})\nexcept RuntimeError as error:\n    print({:?} in str(error), 'Exit code: 7' in str(error))",
-        lines.last().unwrap()
+        "const text = await bash({{ command: {command:?} }});\nconsole.log(text.split('\\n').length)"
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), "True True");
-    let uncaught = python(&ctx, &format!("await bash(command={failing:?})")).unwrap_err();
+    assert_eq!(script(&ctx, &code).unwrap().trim(), lines.len().to_string());
+    let failing = command + "; exit 7";
+    let last = lines.last().unwrap();
+    let code = format!(
+        "try {{ await bash({{ command: {failing:?} }}); }} catch (error) {{ console.log(String(error).includes({last:?}), String(error).includes('Exit code: 7')); }}"
+    );
+    assert_eq!(script(&ctx, &code).unwrap().trim(), "true true");
+    let uncaught = script(&ctx, &format!("await bash({{ command: {failing:?} }})")).unwrap_err();
     assert!(uncaught.contains("[truncated"));
     assert!(uncaught.len() < MODEL_BYTES);
     assert!(
@@ -452,11 +461,11 @@ fn lua_calls_default_to_full_with_isolated_compact_overrides() {
         count
     );
     let code = format!(
-        "a, b = await gather(relay_read(path={0:?}), relay_read(path={0:?}, mode='compact'))\nprint(len([line for line in a.splitlines() if ': record-' in line]), len([line for line in b.splitlines() if ': record-' in line]))",
+        "const [a, b] = await gather(relay_read({{ path: {0:?} }}), relay_read({{ path: {0:?}, mode: 'compact' }}));\nconst count = (text) => text.split('\\n').filter((line) => line.includes(': record-')).length;\nconsole.log(count(a), count(b))",
         path.to_str().unwrap()
     );
     assert_eq!(
-        python(&ctx, &code).unwrap().trim(),
+        script(&ctx, &code).unwrap().trim(),
         format!("{count} {MODEL_LINES}")
     );
     let batch = run(
@@ -477,10 +486,10 @@ fn lua_calls_default_to_full_with_isolated_compact_overrides() {
             .count(),
         count
     );
-    let error = python(
+    let error = script(
         &ctx,
         &format!(
-            "await relay_read(path={:?}, mode='invalid')",
+            "await relay_read({{ path: {:?}, mode: 'invalid' }})",
             path.to_str().unwrap()
         ),
     )
@@ -510,10 +519,10 @@ end)
     let path = dir.path().join("private.txt");
     fs::write(&path, "private\n".repeat(MODEL_LINES * 3) + LAST_ITEM).unwrap();
     let code = format!(
-        "print(await read(path={:?}, offset=1, limit=0))",
+        "console.log(await read({{ path: {:?}, offset: 1, limit: 0 }}))",
         path.to_str().unwrap()
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), "redacted:1");
+    assert_eq!(script(&ctx, &code).unwrap().trim(), "redacted:1");
 }
 
 #[test]
@@ -526,7 +535,11 @@ maki.api.set_slot("tool.read.input", function() return nil, "read blocked" end)
 "#,
     )
     .unwrap();
-    let error = python(&ctx, "await read(path='does-not-exist', offset=1, limit=0)").unwrap_err();
+    let error = script(
+        &ctx,
+        "await read({ path: 'does-not-exist', offset: 1, limit: 0 })",
+    )
+    .unwrap_err();
     assert!(error.contains("read blocked"));
     assert!(!error.contains("read error"));
 }
@@ -550,10 +563,10 @@ fn programmatic_mode_keeps_permission_denials() {
     ));
     let path = dir.path().join("secret.txt");
     fs::write(&path, LAST_ITEM).unwrap();
-    let error = python(
+    let error = script(
         &ctx,
         &format!(
-            "await write(path={:?}, content='changed')",
+            "await write({{ path: {:?}, content: 'changed' }})",
             path.to_str().unwrap()
         ),
     )
@@ -566,7 +579,7 @@ fn programmatic_mode_keeps_permission_denials() {
 /// Nobody saw a prompt for the write inside the script, so the code_execution
 /// row is where the user learns a plugin let it through.
 #[test]
-fn a_write_a_plugin_allowed_inside_python_marks_the_code_execution_row() {
+fn a_write_a_plugin_allowed_inside_the_script_marks_the_code_execution_row() {
     let (_registry, host, mut ctx) = setup();
     host.load_source(PROMPT_PLUGIN, ALLOW_EVERY_PROMPT).unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -583,10 +596,10 @@ fn a_write_a_plugin_allowed_inside_python_marks_the_code_execution_row() {
     ctx.tool_use_id = Some(CALL_ID.to_owned());
     let path = outside.path().join("allowed.txt");
 
-    python(
+    script(
         &ctx,
         &format!(
-            "await write(path={:?}, content={LAST_ITEM:?})",
+            "await write({{ path: {:?}, content: {LAST_ITEM:?} }})",
             path.to_str().unwrap()
         ),
     )
@@ -627,14 +640,14 @@ fn serve_once(content_type: &str, payload: &[u8]) -> (String, JoinHandle<String>
 }
 
 #[test]
-fn python_webfetch_parses_complete_response_text() {
+fn script_webfetch_parses_complete_response_text() {
     let (_registry, _host, ctx) = setup();
     let payload = json!({ "padding": "x".repeat(MODEL_BYTES * 2), "last": LAST_ITEM }).to_string();
     let (url, server) = serve_once("application/json", payload.as_bytes());
     let code = format!(
-        "data = json.loads(await webfetch(url={url:?}, format='text'))\nprint(data['last'])"
+        "const data = JSON.parse(await webfetch({{ url: {url:?}, format: 'text' }}));\nconsole.log(data['last'])"
     );
-    let output = python(&ctx, &code).unwrap();
+    let output = script(&ctx, &code).unwrap();
     server.join().unwrap();
     assert_eq!(output.trim(), LAST_ITEM);
 }
@@ -703,14 +716,17 @@ fn programmatic_bash_skips_automatic_rtk_rewriting() {
         assert!(before.contains("--version"));
         assert!(before.contains("rewrite"));
         assert_eq!(
-            python(&ctx, &format!("print(await bash(command={RTK_COMMAND:?}))"))
-                .unwrap()
-                .trim(),
+            script(
+                &ctx,
+                &format!("console.log(await bash({{ command: {RTK_COMMAND:?} }}))")
+            )
+            .unwrap()
+            .trim(),
             "original"
         );
         assert_eq!(fs::read_to_string(&log_path).unwrap(), before);
         assert_eq!(
-            python(&ctx, "print(await bash(command='rtk emit'))")
+            script(&ctx, "console.log(await bash({ command: 'rtk emit' }))")
                 .unwrap()
                 .trim(),
             "explicit"

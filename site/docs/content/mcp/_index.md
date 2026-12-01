@@ -88,15 +88,15 @@ Set `command` for stdio, `url` for HTTP. Pick one.
 
 Every tool definition a server exposes costs context window space on every request. A server with dozens of tools can consume thousands of tokens before a conversation even starts. Adding or loading tool definitions mid-session also alters the request prefix, invalidating the prompt cache and triggering costly cache writes.
 
-To keep the prompt cache completely stable across all models, Maki treats MCP servers as **external Python libraries** called exclusively inside `code_execution`.
+To keep the prompt cache completely stable across all models, Maki treats MCP servers as **external JavaScript libraries** called exclusively inside `code_execution`.
 
-MCP functions never enter the top-level API `tools` array. The model sees available modules and their functions listed in the `code_execution` environment description, and can call them via module attributes:
+MCP functions never enter the top-level API `tools` array. The model sees available libraries and their functions listed in the `code_execution` environment description, and calls them as properties of a global object:
 
-```python
-await github.create_issue(title="Bug fix", body="Details")
+```javascript
+await github.create_issue({ title: "Bug fix", body: "Details" })
 ```
 
-Flat namespaced names (`await github__create_issue(...)`) remain supported as aliases.
+Flat namespaced names (`await github__create_issue({ ... })`) remain supported as aliases.
 
 ```
 MCP servers (e.g. github, datadog)
@@ -104,35 +104,34 @@ MCP servers (e.g. github, datadog)
         ▼
 context keeps tools array static: [read, write, edit, bash, code_execution, library_help]
         │
-        ▼  model calls library_help(library_name="github", function_name="create_issue")
-gets Python signature + docstring
+        ▼  model calls library_help({ library_name: "github", function_name: "create_issue" })
+gets a JavaScript signature and parameter list
         │
-        ▼  model writes Python script in code_execution
-await github.create_issue(title="Bug fix")
+        ▼  model writes a JavaScript script in code_execution
+await github.create_issue({ title: "Bug fix" })
 ```
 
 ### Inspecting function documentation
 
-When at least one MCP server is configured, Maki exposes the `library_help` tool to the model. The tool takes both `library_name` and `function_name` and returns the exact Python async function signature, parameter types, and docstring:
+When at least one MCP server is configured, Maki exposes the `library_help` tool to the model. The tool takes both `library_name` and `function_name` and returns the JavaScript function signature, parameter types, and descriptions:
 
-```python
-async def create_issue(
-    owner: str,
-    repo: str,
-    title: str,
-    body: str = None,
-    labels: list[str] = None
-) -> str:
-    """
-    Create an issue in a repository.
+```javascript
+async function create_issue({
+  owner: string,
+  repo: string,
+  title: string,
+  body?: string,
+  labels?: string[],
+}): Promise<string>
 
-    Parameters:
-    - owner (str, required): The account owner of the repository.
-    - repo (str, required): The name of the repository.
-    - title (str, required): The issue title.
-    - body (str, optional): The issue contents.
-    - labels (list[str], optional): Labels to associate with this issue.
-    """
+Create an issue in a repository.
+
+Parameters:
+- owner (string, required): The account owner of the repository.
+- repo (string, required): The name of the repository.
+- title (string, required): The issue title.
+- body (string, optional): The issue contents.
+- labels (string[], optional): Labels to associate with this issue.
 ```
 
 When no MCP servers are configured, `library_help` is automatically hidden from the model.
@@ -142,12 +141,12 @@ When no MCP servers are configured, `library_help` is automatically hidden from 
 A server can declare an `outputSchema` for a tool and return the matching data in the `structuredContent` field of a `tools/call` response. Maki uses both:
 
 - A response with `structuredContent` becomes compact JSON text, preferred over the text `content`. This also covers servers that return structured data with no text at all. Error responses still read their text.
-- `library_help` shows the declared return type and a `Returns:` section listing the top-level fields, instead of the default `str`.
-- In `code_execution`, a function with an `outputSchema` returns a native dict/list (Python) or object/array (JavaScript). The sandbox decodes the JSON for you, so you can index the result directly:
+- `library_help` shows the declared return type and a `Returns:` section listing the top-level fields, instead of the default `Promise<string>`.
+- In `code_execution`, a function with an `outputSchema` returns an object or array. The sandbox decodes the JSON for you, so you can read the result directly:
 
-```python
-issue = await github.create_issue(title="Bug fix")
-print(issue["number"])
+```javascript
+const issue = await github.create_issue({ title: "Bug fix" })
+console.log(issue.number)
 ```
 
 If decoding fails, the function returns the raw string. Functions without an `outputSchema` keep returning strings, so parse those yourself.

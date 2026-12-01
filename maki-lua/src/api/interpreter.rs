@@ -1,9 +1,8 @@
-//! Runs Python in the monty sandbox with Lua fns as tools. Monty blocks on
-//! a `spawn_blocking` thread. Stdout and tool-call batches share one FIFO
-//! channel so ordering is preserved and cancellation (dropped channel) makes
-//! the blocked thread unwind instead of leaking.
+//! Runs JavaScript in the QuickJS-NG sandbox with Lua fns as tools. The
+//! engine blocks on a `spawn_blocking` thread. Stdout and tool calls share one
+//! FIFO channel so ordering is preserved and cancellation (dropped channel)
+//! makes the blocked thread unwind instead of leaking.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,20 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::interpreter_bridge::build_tool_input;
-use maki_interpreter::error::InterpreterError;
+use maki_interpreter::host::{FileOp, PendingCall};
 use maki_interpreter::js::{self, JsFileFn, JsLimits, JsOutputFn, JsRunConfig, JsToolFn};
-use maki_interpreter::runner::{self, FileFn, FileOp, ToolFn};
-use maki_interpreter::{AsyncResolver, PendingCall};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{
     Function, IntoLuaMulti, Lua, MultiValue, Result as LuaResult, Table, Value as LuaValue,
 };
 use serde_json::Value;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, yield_now};
 
@@ -36,20 +32,11 @@ use crate::runtime::{TaskHandle, lock_cell};
 const INTERPRETER_RUN: &str = "interpreter.run";
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
 const FILE_OP_DENIED: &str = "not permitted in this sandbox";
-const ENGINE_PYTHON: &str = "python";
-const ENGINE_JS: &str = "js";
 /// A backlog of lines is ready on every recv, so the loop must yield on its
 /// own or a chatty script holds the Lua thread until the watchdog kills it.
 const LINES_PER_YIELD: usize = 256;
 
-type CallResults = Vec<(u32, Result<Value, String>)>;
 type FileResult = Result<String, String>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Engine {
-    Python,
-    Js,
-}
 
 struct CancelOnDrop(Arc<AtomicBool>);
 
@@ -62,20 +49,7 @@ impl Drop for CancelOnDrop {
 enum BridgeMsg {
     Line(String),
     Call(PendingCall, oneshot::Sender<Result<Value, String>>),
-    Calls(Vec<PendingCall>, oneshot::Sender<CallResults>),
     File(FileOp, oneshot::Sender<FileResult>),
-}
-
-fn forward_calls(
-    tx: &UnboundedSender<BridgeMsg>,
-    calls: Vec<PendingCall>,
-) -> Result<CallResults, InterpreterError> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(BridgeMsg::Calls(calls, reply_tx))
-        .map_err(|_| InterpreterError::Runtime(BRIDGE_CLOSED.into()))?;
-    reply_rx
-        .blocking_recv()
-        .map_err(|_| InterpreterError::Runtime(BRIDGE_CLOSED.into()))
 }
 
 async fn call_lua_file_fn(
@@ -112,54 +86,49 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
     lua_tool_result(values).map(Value::String)
 }
 
-/// Run Python code in a sandboxed interpreter with memory and time limits.
+/// Run JavaScript in a sandboxed interpreter with memory and time limits.
 /// Stdout lines are streamed to your {on_output} callback as they are produced.
-/// If the Python code calls tools, those calls are dispatched to the Lua
-/// functions you provide in {opts}.tools.
+/// If the code calls tools, those calls are dispatched to the Lua functions you
+/// provide in {opts}.tools.
 ///
 /// The result table has optional fields: `stdout` (string, trimmed combined
 /// output) and `output` (string, the final expression value). On error, the
 /// table is empty and the second return value is the error message.
 ///
-/// @param code string Python source code to execute.
+/// @param code string JavaScript source code to execute.
 /// @param opts table Required fields:
 ///   `timeout` (integer) - execution time limit in seconds.
 ///   `max_memory_mb` (integer) - memory limit in megabytes.
 ///   `on_output` (function) - called with each stdout line (string) as it is
 ///     produced. Must not yield.
 /// Optional fields:
-///   `engine` (string?) - Sandbox engine: `"python"` (Monty, default) or `"js"`
-///     (QuickJS-NG).
-///   `preamble` (string?) - Source (imports, helpers) evaluated ahead of {code}.
+///   `preamble` (string?) - Source (helpers) evaluated ahead of {code}.
 ///     Tracebacks keep line 1 at {code} line 1.
 ///   `tools` (table?) - map of `name -> function` for tools the sandbox may call.
 ///     Each function receives the tool input table and must return `(string)` or
 ///     `(nil, err)`. Tool calls are batched and dispatched concurrently.
-///   `files` (table?) - callbacks that serve `open()`, `os` and `pathlib`.
-///     Without it, any OS call ends the run. A missing callback refuses that
-///     access, and `(nil, err)` refuses one call. Binary I/O, removing and
-///     renaming always raise `RuntimeError`. `os.getenv` sees only non-secret
-///     variables like `HOME`. Sleeps and metadata queries, `inspect` included,
-///     share a budget of `timeout` seconds, and going over ends the run.
-///     - `read(path)` returns `(content)`. A refusal raises `OSError`.
-///     - `write(path, content, append)` returns `(string)` or `(true)`. Writes
-///       are buffered per file, and flushed before a read of that file, before
-///       any tool call or metadata query, and at the end of the run. A
-///       cancelled run drops them. A failed flush ends the run, unless a read
-///       triggered it, then the read raises `OSError`.
+///   `files` (table?) - callbacks that serve `fs`.
+///     Without it, any filesystem call ends the run. A missing callback refuses
+///     that access, and `(nil, err)` refuses one call. Removing and renaming
+///     always raise. `process.env` sees only non-secret variables like `HOME`.
+///     Sleeps and metadata queries, `inspect` included, share a budget of
+///     `timeout` seconds, and going over ends the run.
+///     - `read(path)` returns `(content)`. A refusal raises.
+///     - `write(path, content, append)` returns `(string)` or `(true)`. A
+///       cancelled run drops a write still in flight. A failed write ends the
+///       run, unless a read triggered it, then the read raises.
 ///     - `inspect(path)` gets the absolute path of each metadata query
-///       (`os.stat`, `os.walk`, `Path.glob`) and returns `(true)` to allow it.
-///       A walk or glob covers everything under {path}. A refusal raises
-///       `RuntimeError`. Needs the `fs_read` permission.
+///       (`statSync`, `readdirSync`) and returns `(true)` to allow it. A
+///       listing covers everything under {path}. A refusal raises. Needs the
+///       `fs_read` permission.
 ///     - `mkdir(path, parents)` returns `(true)` once the directory exists.
-///       It only gets missing paths that passed `inspect`. A refusal raises
-///       `OSError`.
+///       It only gets missing paths that passed `inspect`. A refusal raises.
 /// @return (table, string?) Result table, plus an error string on failure.
 /// @example
-/// local result, err = maki.interpreter.run("print(2 + 2)", {
+/// local result, err = maki.interpreter.run("console.log(2 + 2)", {
 ///   timeout = 30,
 ///   max_memory_mb = 256,
-///   on_output = function(line) print("py: " .. line) end,
+///   on_output = function(line) print("js: " .. line) end,
 /// })
 /// if err then error(err) end
 /// if result.stdout then print(result.stdout) end
@@ -173,15 +142,6 @@ async fn interpreter_run(
     let timeout_secs: u64 = required(&opts, INTERPRETER_RUN, "timeout")?;
     let max_memory_mb: usize = required(&opts, INTERPRETER_RUN, "max_memory_mb")?;
     let on_output: Function = required(&opts, INTERPRETER_RUN, "on_output")?;
-    let engine = match opts.opt::<String>("engine")?.as_deref() {
-        None | Some(ENGINE_PYTHON) => Engine::Python,
-        Some(ENGINE_JS) => Engine::Js,
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "{INTERPRETER_RUN}: unknown engine \"{other}\" (expected \"{ENGINE_PYTHON}\" or \"{ENGINE_JS}\")"
-            )));
-        }
-    };
     let preamble: String = opts.opt::<String>("preamble")?.unwrap_or_default();
     let tools_tbl: Option<Table> = opts.opt("tools")?;
     let files_tbl: Option<Table> = opts.opt("files")?;
@@ -196,14 +156,14 @@ async fn interpreter_run(
         return Err(denied_error(Permission::FsRead));
     }
 
-    let mut fns: HashMap<String, Function> = HashMap::new();
+    let mut fns = Vec::new();
     if let Some(t) = tools_tbl {
         for pair in t.pairs::<String, Function>() {
             let (name, f) = pair?;
-            fns.insert(name, f);
+            fns.push((name, f));
         }
     }
-    let names: Vec<String> = fns.keys().cloned().collect();
+    let names: Vec<String> = fns.iter().map(|(name, _)| name.clone()).collect();
 
     let cancel = lua
         .app_data_ref::<TaskHandle>()
@@ -216,120 +176,55 @@ async fn interpreter_run(
     let cancelled_bg = Arc::clone(&cancelled);
 
     let (tx, mut rx) = unbounded_channel::<BridgeMsg>();
-    let run = spawn_blocking(move || match engine {
-        Engine::Python => {
-            let limits = runner::limits(timeout, max_memory);
-            let tools: HashMap<String, ToolFn> = names
-                .into_iter()
-                .map(|name| {
-                    let tx = tx.clone();
-                    let f: ToolFn = Box::new(
-                        move |fn_name: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>| {
-                            let call = PendingCall {
-                                call_id: 0,
-                                name: fn_name.to_owned(),
-                                args,
-                                kwargs,
-                            };
-                            forward_calls(&tx, vec![call])
-                                .map_err(|e| e.to_string())?
-                                .pop()
-                                .map(|(_, r)| r)
-                                .unwrap_or_else(|| Err(BRIDGE_CLOSED.into()))
-                        },
-                    );
-                    (name, f)
-                })
-                .collect();
-            let resolver: AsyncResolver = {
+    let run = spawn_blocking(move || {
+        let call_tool: JsToolFn = {
+            let tx = tx.clone();
+            Arc::new(move |pc| {
                 let tx = tx.clone();
-                Box::new(move |pending| forward_calls(&tx, pending))
-            };
-            let files: FileFn = {
-                let tx = tx.clone();
-                Box::new(move |op| {
+                Box::pin(async move {
                     let (reply_tx, reply_rx) = oneshot::channel();
-                    tx.send(BridgeMsg::File(op, reply_tx))
+                    tx.send(BridgeMsg::Call(pc, reply_tx))
                         .map_err(|_| BRIDGE_CLOSED.to_owned())?;
-                    reply_rx
-                        .blocking_recv()
-                        .map_err(|_| BRIDGE_CLOSED.to_owned())?
+                    reply_rx.await.map_err(|_| BRIDGE_CLOSED.to_owned())?
                 })
-            };
-
-            let mut flushed = 0usize;
-            let result = runner::run(
-                &code,
-                &preamble,
-                &tools,
-                Some(&resolver),
-                Some(&files),
-                limits,
-                &mut |chunk| {
-                    flushed += chunk.len();
-                    for line in chunk.lines() {
-                        let _ = tx.send(BridgeMsg::Line(line.to_owned()));
-                    }
-                },
-            )
-            .map_err(|e| e.to_string());
-            if let Ok(ir) = &result {
-                for line in ir.stdout[flushed..].lines() {
+            })
+        };
+        let files: JsFileFn = {
+            let tx = tx.clone();
+            Arc::new(move |op| {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                tx.send(BridgeMsg::File(op, reply_tx))
+                    .map_err(|_| BRIDGE_CLOSED.to_owned())?;
+                reply_rx
+                    .blocking_recv()
+                    .map_err(|_| BRIDGE_CLOSED.to_owned())?
+            })
+        };
+        let on_output: JsOutputFn = {
+            let tx = tx.clone();
+            Arc::new(move |chunk| {
+                for line in chunk.lines() {
                     let _ = tx.send(BridgeMsg::Line(line.to_owned()));
                 }
-            }
-            result
-        }
-        Engine::Js => {
-            let call_tool: JsToolFn = {
-                let tx = tx.clone();
-                Arc::new(move |pc| {
-                    let tx = tx.clone();
-                    Box::pin(async move {
-                        let (reply_tx, reply_rx) = oneshot::channel();
-                        tx.send(BridgeMsg::Call(pc, reply_tx))
-                            .map_err(|_| BRIDGE_CLOSED.to_owned())?;
-                        reply_rx.await.map_err(|_| BRIDGE_CLOSED.to_owned())?
-                    })
-                })
-            };
-            let files: JsFileFn = {
-                let tx = tx.clone();
-                Arc::new(move |op| {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    tx.send(BridgeMsg::File(op, reply_tx))
-                        .map_err(|_| BRIDGE_CLOSED.to_owned())?;
-                    reply_rx
-                        .blocking_recv()
-                        .map_err(|_| BRIDGE_CLOSED.to_owned())?
-                })
-            };
-            let on_output: JsOutputFn = {
-                let tx = tx.clone();
-                Arc::new(move |chunk| {
-                    for line in chunk.lines() {
-                        let _ = tx.send(BridgeMsg::Line(line.to_owned()));
-                    }
-                })
-            };
+            })
+        };
 
-            js::run(
-                &code,
-                JsRunConfig {
-                    preamble,
-                    tool_names: names,
-                    call_tool,
-                    files: Some(files),
-                    limits: JsLimits {
-                        timeout,
-                        max_memory,
-                    },
-                    cancelled: cancelled_bg,
-                    on_output,
+        js::run(
+            &code,
+            JsRunConfig {
+                preamble,
+                tool_names: names,
+                call_tool,
+                files: Some(files),
+                limits: JsLimits {
+                    timeout,
+                    max_memory,
                 },
-            )
-            .map_err(|e| e.to_string())
-        }
+                cancelled: cancelled_bg,
+                on_output,
+            },
+        )
+        .map_err(|e| e.to_string())
     });
 
     let recv_loop = async {
@@ -355,25 +250,15 @@ async fn interpreter_run(
                             }
                         }
                         BridgeMsg::Call(pc, reply) => {
-                            let f = fns.get(&pc.name).cloned();
+                            let f = fns
+                                .iter()
+                                .find(|(name, _)| name == &pc.name)
+                                .map(|(_, f)| f.clone());
                             let lua = lua.clone();
                             in_flight.push(Box::pin(async move {
                                 let result = call_lua_tool(lua, f, &pc).await;
                                 let _ = reply.send(result.map_err(|e| format!("{}: {e}", pc.name)));
                             }));
-                        }
-                        BridgeMsg::Calls(batch, reply) => {
-                            let futs = batch.into_iter().map(|pc| {
-                                let f = fns.get(&pc.name).cloned();
-                                let lua = lua.clone();
-                                // Name the tool on every failure: neither a traceback nor a
-                                // list of gathered results says which call broke.
-                                async move {
-                                    let result = call_lua_tool(lua, f, &pc).await;
-                                    (pc.call_id, result.map_err(|e| format!("{}: {e}", pc.name)))
-                                }
-                            });
-                            let _ = reply.send(join_all(futs).await);
                         }
                         BridgeMsg::File(op, reply) => {
                             let result = match op {
@@ -429,13 +314,13 @@ async fn interpreter_run(
 }
 
 lua_table! {
-    /// Run Python code in a memory-safe, time-limited sandbox.
+    /// Run JavaScript in a memory-safe, time-limited sandbox.
     ///
-    /// The sandbox uses the monty interpreter. Python code can call back into
-    /// Lua-defined tools, and stdout is streamed line by line.
+    /// The sandbox uses QuickJS-NG. Code can call back into Lua-defined tools,
+    /// and stdout is streamed line by line.
     ///
     /// ```lua
-    /// local r, err = maki.interpreter.run("print('hello')", {
+    /// local r, err = maki.interpreter.run("console.log('hello')", {
     ///   timeout = 10,
     ///   max_memory_mb = 128,
     ///   on_output = function(line) print(line) end,

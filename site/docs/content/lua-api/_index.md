@@ -132,7 +132,7 @@ The rules:
 | [`maki.fs`](#maki-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
 | [`maki.image`](#maki-image) | Small building blocks for working with images: probe metadata, decode pixels, resize, and encode back to bytes. |
 | [`maki.image.Image`](#maki-image-Image) | An image you can inspect, resize, and re-encode. |
-| [`maki.interpreter`](#maki-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
+| [`maki.interpreter`](#maki-interpreter) | Run JavaScript in a memory-safe, time-limited sandbox. |
 | [`maki.json`](#maki-json) | JSON encoding, decoding, and schema validation. |
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
@@ -3949,13 +3949,13 @@ local bytes = img:encode("png")
 
 ## maki.interpreter {#maki-interpreter}
 
-Run Python code in a memory-safe, time-limited sandbox.
+Run JavaScript in a memory-safe, time-limited sandbox.
 
-The sandbox uses the monty interpreter. Python code can call back into
-Lua-defined tools, and stdout is streamed line by line.
+The sandbox uses QuickJS-NG. Code can call back into Lua-defined tools,
+and stdout is streamed line by line.
 
 ```lua
-local r, err = maki.interpreter.run("print('hello')", {
+local r, err = maki.interpreter.run("console.log('hello')", {
   timeout = 10,
   max_memory_mb = 128,
   on_output = function(line) print(line) end,
@@ -3970,10 +3970,10 @@ local r, err = maki.interpreter.run("print('hello')", {
 maki.interpreter.run({code}, {opts})
 ```
 
-Run Python code in a sandboxed interpreter with memory and time limits.
+Run JavaScript in a sandboxed interpreter with memory and time limits.
 Stdout lines are streamed to your {on_output} callback as they are produced.
-If the Python code calls tools, those calls are dispatched to the Lua
-functions you provide in {opts}.tools.
+If the code calls tools, those calls are dispatched to the Lua functions you
+provide in {opts}.tools.
 
 The result table has optional fields: `stdout` (string, trimmed combined
 output) and `output` (string, the final expression value). On error, the
@@ -3983,7 +3983,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
-- `{code}` (`string`) Python source code to execute.
+- `{code}` (`string`) JavaScript source code to execute.
 - `{opts}` (`table`) Required fields:
   - `timeout` (`integer`) execution time limit in seconds.
   - `max_memory_mb` (`integer`) memory limit in megabytes.
@@ -3992,42 +3992,37 @@ Requires the `run` [plugin permission](#plugin-permissions).
 
   Optional fields:
 
-  - `engine` (`string?`) Sandbox engine: `"python"` (Monty, default) or `"js"`
-    (QuickJS-NG).
-  - `preamble` (`string?`) Source (imports, helpers) evaluated ahead of {code}.
+  - `preamble` (`string?`) Source (helpers) evaluated ahead of {code}.
     Tracebacks keep line 1 at {code} line 1.
   - `tools` (`table?`) map of `name -> function` for tools the sandbox may call.
     Each function receives the tool input table and must return `(string)` or
     `(nil, err)`. Tool calls are batched and dispatched concurrently.
-  - `files` (`table?`) callbacks that serve `open()`, `os` and `pathlib`.
-    Without it, any OS call ends the run. A missing callback refuses that
-    access, and `(nil, err)` refuses one call. Binary I/O, removing and
-    renaming always raise `RuntimeError`. `os.getenv` sees only non-secret
-    variables like `HOME`. Sleeps and metadata queries, `inspect` included,
-    share a budget of `timeout` seconds, and going over ends the run.
-    - `read(path)` returns `(content)`. A refusal raises `OSError`.
-    - `write(path, content, append)` returns `(string)` or `(true)`. Writes
-    are buffered per file, and flushed before a read of that file, before
-    any tool call or metadata query, and at the end of the run. A
-    cancelled run drops them. A failed flush ends the run, unless a read
-    triggered it, then the read raises `OSError`.
+  - `files` (`table?`) callbacks that serve `fs`.
+    Without it, any filesystem call ends the run. A missing callback refuses
+    that access, and `(nil, err)` refuses one call. Removing and renaming
+    always raise. `process.env` sees only non-secret variables like `HOME`.
+    Sleeps and metadata queries, `inspect` included, share a budget of
+    `timeout` seconds, and going over ends the run.
+    - `read(path)` returns `(content)`. A refusal raises.
+    - `write(path, content, append)` returns `(string)` or `(true)`. A
+    cancelled run drops a write still in flight. A failed write ends the
+    run, unless a read triggered it, then the read raises.
     - `inspect(path)` gets the absolute path of each metadata query
-    (`os.stat`, `os.walk`, `Path.glob`) and returns `(true)` to allow it.
-    A walk or glob covers everything under {path}. A refusal raises
-    `RuntimeError`. Needs the `fs_read` permission.
+    (`statSync`, `readdirSync`) and returns `(true)` to allow it. A
+    listing covers everything under {path}. A refusal raises. Needs the
+    `fs_read` permission.
     - `mkdir(path, parents)` returns `(true)` once the directory exists.
-    It only gets missing paths that passed `inspect`. A refusal raises
-    `OSError`.
+    It only gets missing paths that passed `inspect`. A refusal raises.
 
 **Returns:** (`table`, `string?`) Result table, plus an error string on failure.
 
 **Example:**
 
 ```lua
-local result, err = maki.interpreter.run("print(2 + 2)", {
+local result, err = maki.interpreter.run("console.log(2 + 2)", {
   timeout = 30,
   max_memory_mb = 256,
-  on_output = function(line) print("py: " .. line) end,
+  on_output = function(line) print("js: " .. line) end,
 })
 if err then error(err) end
 if result.stdout then print(result.stdout) end

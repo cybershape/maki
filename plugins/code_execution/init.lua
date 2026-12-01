@@ -1,6 +1,6 @@
--- Policy for the Python interpreter: which tools it may call, what the model
--- sees (via the `describe(dctx)` callback), and the preamble. The sandbox and
--- dispatch live in Rust, which exposes primitives only (`maki.api.get_tools`,
+-- Policy for the JavaScript sandbox: which tools it may call, and what the
+-- model sees (via the `describe(dctx)` callback). The sandbox and dispatch live
+-- in Rust, which exposes primitives only (`maki.api.get_tools`,
 -- `maki.agent.call_tool`); orchestration policy is here.
 
 local ToolView = require("maki.tool_view")
@@ -10,15 +10,13 @@ local tool_filter = require("maki.tool_filter")
 local output_log = require("output_log")
 
 
-local ENGINE_PYTHON = "python"
-local ENGINE_JS = "js"
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1
 local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_INPUT_SLOTS = { "tool.list_dir.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
 local INSPECT_HOOKED_ERR =
-  "os and pathlib cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
+  "fs cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
 local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
 local MKDIR_POWERSHELL_HINT = ", create the directory with the powershell tool instead"
 local REMOVAL_BASH = "use the bash tool"
@@ -40,117 +38,10 @@ local CALL_SUCCESS = "success"
 local CALL_ERROR = "error"
 local NANOS_PER_MILLISECOND = 1000000
 local ANNOTATION_SEP = " · "
-local ASYNCIO_GATHER = "asyncio.gather"
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
   .. ERROR_PREFIX
   .. "...` for the failed call."
--- Mistakes the description leaves out to save tokens on every request: the
--- hint costs tokens only when the model actually makes one. Each key is a
--- pattern for the start of the exception line, the first unindented line under
--- the traceback header. A source preview is indented and a tool's error text
--- sits behind `RuntimeError: <tool>: `, so neither can match, and neither can
--- the later lines of a multi-line message.
-local EXCEPTION_LINE = "\n(%S[^\n]*)"
-local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
-local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
-local COMPOUND_STMT_HINT =
-  "\n\nHint: In Python, compound statements (`for`, `if`, `while`, `def`, `try`, `with`) cannot follow another statement on the same line after a semicolon (`;`). Write standard multi-line Python with newlines and proper indentation:\n\n# Put each statement on its own line:\nx = await gather(...)\nfor item in x:\n    print(item)"
-local POSITIONAL_ARG_HINT =
-  "\n\nHint: All tool arguments in the sandbox must use keywords. Never place a positional argument after a keyword argument, e.g. use `read(path='...', offset=1, limit=10)`."
-local MISSING_MODULE_HINT =
-  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
--- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
--- so `key=d.get` fails as if the method were missing. A method the script does
--- call is a real mistake, like `.get()` on a tool result, which is a string.
-local METHOD_VALUE_HINT =
-  "\n\nHint: a built-in method can be called here but not passed as a value, like `key=d.get`. Use a lambda: `key=lambda k: d[k]`."
-local MISSING_ATTRIBUTE = "'(%l+)' .*has no attribute '([%w_]+)'$"
-local IDENTIFIER_CHAR = "[%w_]"
-local CALL_OPEN = "^%s*%("
--- The methods someone would hand to `key=`, `map` or `filter`. A name that
--- is none of them is a field that does not exist, like `.stdout` on a tool
--- result, and no lambda fixes that.
-local BUILTIN_METHODS = {
-  str = "upper lower strip lstrip rstrip split rsplit splitlines join replace startswith endswith find rfind index count format encode title capitalize casefold swapcase isdigit isalpha isalnum isspace isupper islower zfill partition rpartition removeprefix removesuffix",
-  dict = "get keys values items pop setdefault update copy __getitem__ __contains__",
-  list = "append extend insert pop remove index count sort reverse copy __getitem__ __contains__",
-  set = "add discard remove pop update union intersection difference issubset issuperset copy __contains__",
-}
-
-local function is_builtin_method(type_name, name)
-  for method in (BUILTIN_METHODS[type_name] or ""):gmatch("%S+") do
-    if method == name then
-      return true
-    end
-  end
-  return false
-end
-
-local function passed_as_value(exception, code)
-  local type_name, name = exception:match(MISSING_ATTRIBUTE)
-  if not is_builtin_method(type_name, name) then
-    return false
-  end
-  for after in code:gmatch("%." .. name .. "()") do
-    if not code:sub(after, after):match(IDENTIFIER_CHAR) and not code:match(CALL_OPEN, after) then
-      return true
-    end
-  end
-  return false
-end
-
-local ERROR_HINTS = {
-  { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
-  { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
-  { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
-  { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
-  { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
-  { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
-  { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
-  { "^SyntaxError: Compound statements are not allowed on the same line as simple statements", COMPOUND_STMT_HINT },
-  { "^SyntaxError: Positional argument cannot follow keyword argument", POSITIONAL_ARG_HINT },
-}
--- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
--- results the model already paid for, so `gather` awaits each call in its own
--- `try` instead. Awaiting one at a time is still concurrent: every call was made
--- before the first await, so they all sit pending and the host dispatches them in
--- one batch. Tasks look like the obvious fix, but monty 0.0.21 fails the whole
--- gather on an external call error rather than raising inside the awaiting task,
--- and a coroutine wrapper is lazy, so a call handed over that way would run alone.
--- Only `RuntimeError` is caught, the shape a failed tool call arrives in; a
--- TypeError from the script itself must still stop the run.
-local PREAMBLE = [[
-import re
-import asyncio
-import sys
-import os
-import json
-import urllib.parse
-import pathlib
-from pathlib import Path
-async def gather(*calls):
-    if len(calls) == 1 and isinstance(calls[0], list):
-        calls = calls[0]
-    results = []
-    for c in calls:
-        try:
-            results.append(await c)
-        except RuntimeError as e:
-            results.append(']] .. ERROR_PREFIX .. [[' + str(e))
-    return results
-_orig_open = open
-def open(file, mode='r', buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
-    if encoding is not None:
-        enc_norm = str(encoding).lower().replace('-', '').replace('_', '')
-        if enc_norm in ('utf8', 'cp65001'):
-            return _orig_open(file, mode, encoding='utf-8')
-        raise ValueError("Monty sandbox only supports UTF-8 encoding. For other encodings (" + repr(encoding) + "), execute a script via the shell tool on the host system.")
-    return _orig_open(file, mode)
-]]
-local TOOLS_HEADER = "\n\nAvailable tools (async Python functions, keyword args only):\n"
 local JS_TOOLS_HEADER = "\n\nAvailable tools (async JavaScript functions taking an options object):\n"
-local WORKFLOW_TOOLS_NOTE =
-  "\nWorkflow mode: orchestrate subagents from this script. Await every `task(...)` call and use `gather(task(...), task(...))` for parallel fan-out. Pass `output_schema` to task for machine-readable results (a JSON string, parse with `json.loads`).\n"
 local JS_WORKFLOW_TOOLS_NOTE =
   "\nWorkflow mode: orchestrate subagents from this script. Await every `task(...)` call and use `gather(task(...), task(...))` for parallel fan-out. Pass `output_schema` to task for machine-readable results (a JSON string, parse with `JSON.parse`).\n"
 local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
@@ -186,8 +77,7 @@ local NON_SCHEMA_MCP_ERR_PATTERNS = {
 }
 -- `alias` covers hyphens; what is left is a name no substitution can fix, like
 -- a leading digit. Binding it would raise a SyntaxError the model cannot act on.
-local PY_IDENTIFIER = "^[%a_][%w_]*$"
-local PY_TYPES = { string = "str", integer = "int", boolean = "bool", array = "list" }
+local JS_IDENTIFIER = "^[%a_$][%w_$]*$"
 local JS_TYPES = {
   string = "string",
   integer = "number",
@@ -196,103 +86,74 @@ local JS_TYPES = {
   array = "any[]",
   object = "object",
 }
-local PYTHON_KEYWORDS = {
-  ["False"] = true,
-  ["None"] = true,
-  ["True"] = true,
-  ["and"] = true,
-  ["as"] = true,
-  ["assert"] = true,
-  ["async"] = true,
+local JS_KEYWORDS = {
   ["await"] = true,
   ["break"] = true,
+  ["case"] = true,
+  ["catch"] = true,
   ["class"] = true,
+  ["const"] = true,
   ["continue"] = true,
-  ["def"] = true,
-  ["del"] = true,
-  ["elif"] = true,
+  ["debugger"] = true,
+  ["default"] = true,
+  ["delete"] = true,
+  ["do"] = true,
   ["else"] = true,
-  ["except"] = true,
+  ["enum"] = true,
+  ["export"] = true,
+  ["extends"] = true,
+  ["false"] = true,
   ["finally"] = true,
   ["for"] = true,
-  ["from"] = true,
-  ["global"] = true,
+  ["function"] = true,
   ["if"] = true,
   ["import"] = true,
   ["in"] = true,
-  ["is"] = true,
-  ["lambda"] = true,
-  ["nonlocal"] = true,
-  ["not"] = true,
-  ["or"] = true,
-  ["pass"] = true,
-  ["raise"] = true,
+  ["instanceof"] = true,
+  ["new"] = true,
+  ["null"] = true,
   ["return"] = true,
+  ["super"] = true,
+  ["switch"] = true,
+  ["this"] = true,
+  ["throw"] = true,
+  ["true"] = true,
   ["try"] = true,
+  ["typeof"] = true,
+  ["var"] = true,
+  ["void"] = true,
   ["while"] = true,
   ["with"] = true,
   ["yield"] = true,
+  ["let"] = true,
+  ["static"] = true,
+  ["implements"] = true,
+  ["interface"] = true,
+  ["package"] = true,
+  ["private"] = true,
+  ["protected"] = true,
+  ["public"] = true,
 }
 
-local function to_py_identifier(name)
+local function to_js_identifier(name)
   if not name or #name == 0 then
     return nil
   end
-  local clean = name:gsub("[^%w_]", "_")
+  local clean = name:gsub("[^%w_$]", "_")
   if clean:match("^%d") then
     clean = "_" .. clean
   end
-  if PYTHON_KEYWORDS[clean] then
+  if JS_KEYWORDS[clean] then
     clean = clean .. "_"
   end
-  return clean:match(PY_IDENTIFIER) and clean or nil
+  return clean:match(JS_IDENTIFIER) and clean or nil
 end
 
 local function identifier_alias(name)
   if not name or #name == 0 or name:match("^%d") then
     return nil
   end
-  return to_py_identifier(name)
-end
-
-local function build_param_map(schema)
-  if not schema or not schema.properties then
-    return nil
-  end
-  local map = nil
-  local seen = {}
-  for raw_name in pairs(schema.properties) do
-    seen[raw_name] = true
-  end
-  for raw_name in pairs(schema.properties) do
-    local py_name = to_py_identifier(raw_name)
-    if py_name then
-      while seen[py_name] and py_name ~= raw_name do
-        py_name = py_name .. "_"
-      end
-      if py_name ~= raw_name then
-        map = map or {}
-        map[py_name] = raw_name
-        seen[py_name] = true
-      end
-    end
-  end
-  return map
-end
-
-local function apply_param_map(tool_input, param_map)
-  if not param_map or type(tool_input) ~= "table" then
-    return tool_input
-  end
-  for py_name, raw_name in pairs(param_map) do
-    if tool_input[py_name] ~= nil then
-      if tool_input[raw_name] == nil then
-        tool_input[raw_name] = tool_input[py_name]
-      end
-      tool_input[py_name] = nil
-    end
-  end
-  return tool_input
+  return to_js_identifier(name)
 end
 
 local function js_missing_global_hint(tools, err)
@@ -409,48 +270,30 @@ local function is_non_schema_mcp_err(err)
   return false
 end
 
-local function mcp_library_hint(libs, code, err, is_js)
+local function mcp_library_hint(libs, code, err)
   if not libs or #libs == 0 then
     return ""
   end
   local function help_call(lib_name, fn_name)
-    if is_js then
-      return string.format('library_help({ library_name: "%s", function_name: "%s" })', lib_name, fn_name)
-    end
-    return string.format('library_help(library_name="%s", function_name="%s")', lib_name, fn_name)
+    return string.format('library_help({ library_name: "%s", function_name: "%s" })', lib_name, fn_name)
   end
 
-  local allow_js_import_scan = not (
-    is_js
-    and (
-      err:find("Unexpected token '}'", 1, true)
-      or err:find("Unexpected token ','", 1, true)
-      or err:find("Unexpected string", 1, true)
-      or err:find("unexpected end of string", 1, true)
-    )
+  local allow_import_scan = not (
+    err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ','", 1, true)
+    or err:find("Unexpected string", 1, true)
+    or err:find("unexpected end of string", 1, true)
   )
   local mcp_wires = {}
   for _, lib in ipairs(libs) do
     local lib_name = identifier_alias(lib.name)
     if lib_name then
-      local tried_import = (allow_js_import_scan and code:match("import%s+" .. lib_name))
-        or err:find("No module named '" .. lib_name .. "'", 1, true)
-        or (
-          is_js
-          and (code:find("require('" .. lib_name .. "'", 1, true) or code:find('require("' .. lib_name .. '"', 1, true))
-        )
+      local tried_import = (allow_import_scan and code:match("import%s+" .. lib_name))
+        or code:find("require('" .. lib_name .. "'", 1, true)
+        or code:find('require("' .. lib_name .. '"', 1, true)
       if tried_import then
-        if is_js then
-          return string.format(
-            "\n\nHint: '%s' is an external library already injected as a global object in this sandbox. DO NOT import or require it; call its functions directly via `await %s.<function>({ ... })`. Use `%s` to inspect its available functions.",
-            lib_name,
-            lib_name,
-            help_call(lib_name, "...")
-          )
-        end
         return string.format(
-          "\n\nHint: '%s' is an external library already injected as a global object in this sandbox. DO NOT write `import %s`; call its functions directly via `await %s.<function>(...)`. Use `%s` to inspect its available functions.",
-          lib_name,
+          "\n\nHint: '%s' is an external library already injected as a global object in this sandbox. DO NOT import or require it; call its functions directly via `await %s.<function>({ ... })`. Use `%s` to inspect its available functions.",
           lib_name,
           lib_name,
           help_call(lib_name, "...")
@@ -472,8 +315,7 @@ local function mcp_library_hint(libs, code, err, is_js)
   end
 
   local non_schema_err = is_non_schema_mcp_err(err)
-  local tool_prefix = is_js and err:match("^runtime error: Error: ([%a_][%w_%-]*):")
-    or (err:match("\nRuntimeError: ([%a_][%w_%-]*):") or err:match("^RuntimeError: ([%a_][%w_%-]*):"))
+  local tool_prefix = err:match("^runtime error: Error: ([%a_][%w_%-]*):")
   if tool_prefix then
     local matched = not non_schema_err and mcp_wires[tool_prefix] or nil
     if not matched then
@@ -498,16 +340,10 @@ local function mcp_library_hint(libs, code, err, is_js)
           end
         end
       end
-      if is_js and err:find("TypeError: not a function", 1, true) then
+      if err:find("TypeError: not a function", 1, true) then
         local fn_call = js_stack_line_calls(code, err, lib_name, known_fns)
         if fn_call then
           return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, fn_call))
-        end
-      end
-      if not is_js then
-        local missing_attr = err:match("AttributeError: '_McpNamespace' object has no attribute '([%a_][%w_]*)'")
-        if missing_attr and code:find(lib_name .. "." .. missing_attr, 1, true) then
-          return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, missing_attr))
         end
       end
     end
@@ -516,10 +352,6 @@ local function mcp_library_hint(libs, code, err, is_js)
 end
 
 local opts = maki.api.register_options(output_limits.extend({
-  engine = {
-    default = ENGINE_PYTHON,
-    desc = 'Sandbox engine: "python" (Monty) or "js" (QuickJS-NG).',
-  },
   timeout_secs = {
     default = 30,
     min = 5,
@@ -530,23 +362,8 @@ local opts = maki.api.register_options(output_limits.extend({
     min = 5,
     desc = "Default timeout in seconds for a child tool call inside code_execution when neither the tool call nor an outer script `timeout` sets one.",
   },
-  max_memory_mb = { default = 50, min = 10, desc = "Memory limit for the Python sandbox (MB)." },
+  max_memory_mb = { default = 50, min = 10, desc = "Memory limit for the sandbox (MB)." },
 }))
-
-if opts.engine ~= ENGINE_PYTHON and opts.engine ~= ENGINE_JS then
-  error(
-    string.format(
-      'plugins.code_execution.engine: unknown value "%s" (expected "%s" or "%s")',
-      tostring(opts.engine),
-      ENGINE_PYTHON,
-      ENGINE_JS
-    )
-  )
-end
-local IS_JS = opts.engine == ENGINE_JS
-maki.api.set_slot("library_help.sandbox_engine", function(_next)
-  return opts.engine
-end)
 
 local function new_view(ctx, buf)
   return ToolView.new(buf, { max_lines = ctx:tool_output_lines().code_execution or 3 })
@@ -588,7 +405,7 @@ local function build_body(ctx, code)
   end)
 
   local function highlight()
-    local highlighted = maki.ui.highlight(table.concat(lines, "\n"), IS_JS and "js" or "py")
+    local highlighted = maki.ui.highlight(table.concat(lines, "\n"), "js")
     if highlighted then
       hl = highlighted
       view:set_header(header())
@@ -597,72 +414,29 @@ local function build_body(ctx, code)
   return buf, view, highlight
 end
 
-local function common_description_parts(batch_disabled, mcp_lib_names, is_js)
+local function common_description_parts(batch_disabled, mcp_lib_names)
   local use_prefix = batch_disabled and "Use for parallel/batch calls (the batch tool is disabled; use gather), "
     or "Use for "
-  local concurrency
-  if is_js then
-    concurrency = batch_disabled
-        and "- Concurrency / Batch execution: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-      or "- Concurrency: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot."
-  else
-    concurrency = batch_disabled
-        and "- Concurrency / Batch execution: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-      or "- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=100), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot."
-  end
+  local concurrency = batch_disabled
+      and "- Concurrency / Batch execution: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
+    or "- Concurrency: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot."
   local single_call = batch_disabled
       and "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly (batching 2+ independent calls via gather is allowed when batch is disabled)."
     or "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly."
 
   local mcp_line = ""
   if mcp_lib_names and #mcp_lib_names > 0 then
-    local fmt = is_js
-        and "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT import or require, call directly via `await <lib>.<fn>({ ... })`). Functions that declare an output schema return an object/array directly (no `JSON.parse` needed); others return strings."
-      or "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT write `import <lib>`, call directly via `await <lib>.<fn>(...)`). Functions that declare an output schema return a dict/list directly (no `json.loads` needed); others return strings."
-    mcp_line = string.format(fmt, table.concat(mcp_lib_names, ", "))
+    mcp_line = string.format(
+      "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT import or require, call directly via `await <lib>.<fn>({ ... })`). Functions that declare an output schema return an object/array directly (no `JSON.parse` needed); others return strings.",
+      table.concat(mcp_lib_names, ", ")
+    )
   end
 
   return use_prefix, concurrency, mcp_line, single_call
 end
 
 local function build_description(batch_disabled, mcp_lib_names)
-  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names, false)
-
-  return ([[Execute a minimal embedded Python subset (Monty sandbox) — NOT a full standard Python runtime.
-
-Purpose:
-- %schained/dependent tool calls and filtering/processing results, e.g. filtering tool output. **DRAMATICALLY** cheaper than sequential tool calls!
-- Exclusively for orchestrating and chaining the available async tool functions listed below (such as `read`, `grep`, `bash`, `edit`).
-- For data analysis, third-party packages (e.g. pandas, openpyxl, scipy), or standard Python runtime features: DO NOT execute them here. Run scripts on the host system via the `bash` tool (using the host's `python3` or virtual environment) instead.
-
-Available Modules & Global Objects:
-- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=100)`. Parse output yourself.
-- Tool results are complete. Only what you print/return is capped.
-- Pass arguments by KEYWORD only: always specify parameter names (e.g. `await edit(path='...', old_string='...', new_string='...')`). NEVER pass positional arguments after keywords (e.g. `edit(path=p, old_string=s, 'b')` causes `SyntaxError: Positional argument cannot follow keyword argument`).
-%s
-- Importable modules ONLY: re, asyncio, sys, os, json, pathlib, urllib.parse, glob. No other standard or third-party packages can be imported.%s
-- Pre-imported globals (no import needed): re, asyncio, sys, os, json, pathlib, Path (= pathlib.Path), urllib.parse, gather.
-- `open()` supports basic text read/write (UTF-8 only; defensive parameters like `errors=`, `buffering=`, `newline=` are absorbed). For non-UTF-8 encodings or binary data, run via the host shell instead. `os`/`pathlib` can stat, listdir, walk, and mkdir. For file matching, prefer `Path.glob()`.
-- Fresh sandbox each run: no state persists between executions.
-- 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
-%s
-- NOT a thinking scratchpad. Reason in your response text.
-
-Syntax & Execution Limitations (Frequent Failure Points):
-- Formatting: Write standard multi-line Python with proper indentation. DO NOT chain compound statements (`for`, `if`, `while`, `def`) on the same line with semicolons (`;`) — this causes `SyntaxError: Compound statements are not allowed on the same line as simple statements`. Avoid long single-line semicolon chains.
-- NO JavaScript / TypeScript syntax: DO NOT use JS template backticks (`), Promise methods (`.catch()`, `Promise.all`), or arrow functions (`() => ...`) inside Python code. Use standard Python triple quotes `'''...'''` for multi-line strings.
-- Shell commands & Regex quotes: For Shell commands or regex patterns containing quotes or backslashes, use raw triple-quoted strings `r'''...'''` to avoid multi-level quote escaping failures.
-- NO generator iterators: Generator expressions `(x for ...)` materialize as `list`, and `iter()` is unavailable: DO NOT use `next(x for ...)`; use a `for` loop or `[...][0]` instead.
-- NO suspension inside sync callbacks: DO NOT call async tool functions or OS operations (like `stat()`, `read_text()`) inside `sorted(key=...)`, `max(key=...)`, or `map()` (cannot suspend); extract attributes beforehand via list comprehension.
-- Builtins NOT implemented: `iter`, `callable`, `dir`, `globals`, `locals`, `eval`, `exec`.
-- Unsupported syntax: No `:=` (walrus), no `del` (use `d.pop(k, None)`), no `*args` unpacking in calls (`f(*args)`), no `match/case`, no decorators (`@...`).
-- `pathlib.Path` does NOT support `.relative_to()`.
-- `re.sub()` replacement must be a string: callable/lambda replacements are NOT supported.
-]]):format(use_prefix, concurrency, mcp_line, single_call)
-end
-
-local function build_js_description(batch_disabled, mcp_lib_names)
-  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names, true)
+  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names)
 
   return ([[Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime.
 
@@ -683,14 +457,7 @@ Execution Model & Globals:
 - NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
 end
 
-local function build_active_description(batch_disabled, mcp_lib_names)
-  if IS_JS then
-    return build_js_description(batch_disabled, mcp_lib_names)
-  end
-  return build_description(batch_disabled, mcp_lib_names)
-end
-
-local description = build_active_description(false, nil)
+local description = build_description(false, nil)
 
 local schema = {
   type = "object",
@@ -699,9 +466,7 @@ local schema = {
   properties = {
     code = {
       type = "string",
-      description = IS_JS
-          and "JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`."
-        or "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=100)`.",
+      description = "JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`.",
     },
     timeout = {
       type = "integer",
@@ -710,47 +475,29 @@ local schema = {
   },
 }
 
-local examples = IS_JS
-    and {
-      {
-        code = [[const files = (await glob({ pattern: '**/*.rs' })).trim().split('\n').filter(Boolean);
+local examples = {
+  {
+    code = [[const files = (await glob({ pattern: '**/*.rs' })).trim().split('\n').filter(Boolean);
 const results = await gather(files.map((f) => read({ path: f, offset: 1, limit: 0 })));
 for (let i = 0; i < files.length; i++) {
   if (results[i].includes('fn main')) console.log(files[i]);
 }]],
-      },
-      {
-        code = [[const result = await grep({ pattern: 'TODO', include: '*.rs' });
+  },
+  {
+    code = [[const result = await grep({ pattern: 'TODO', include: '*.rs' });
 console.log(`${result.trim().split('\n').filter(Boolean).length} TODOs found`);]],
-      },
-      {
-        code = [[const content = await webfetch({ url: 'https://example.com/docs' });
+  },
+  {
+    code = [[const content = await webfetch({ url: 'https://example.com/docs' });
 for (const line of content.split('\n')) {
   if (line.toLowerCase().includes('auth')) console.log(line);
 }]],
-      },
-    }
-  or {
-    {
-      code = [[files = (await glob(pattern='**/*.rs')).strip().split('\n')
-results = await gather([read(path=f, offset=1, limit=0) for f in files if f.strip()])
-for f, c in zip(files, results):
-    if 'fn main' in c: print(f)]],
-    },
-    {
-      code = [[result = await grep(pattern='TODO', include='*.rs')
-print(f"{len(result.strip().splitlines())} TODOs found")]],
-    },
-    {
-      code = [[content = await webfetch(url='https://example.com/docs')
-for line in content.splitlines():
-    if 'auth' in line.lower(): print(line)]],
-    },
-  }
+  },
+}
 
 -- Shared predicate for describe and handler so advertised == callable.
 -- The interpreter is a calling convention, not a capability grant: a read-only
--- subagent must not reach edit/write through Python.
+-- subagent must not reach edit/write through the sandbox.
 local function interpreter_tools(tools, audience, workflow)
   local out = {}
   for _, t in ipairs(tools) do
@@ -784,20 +531,12 @@ local function signature(t)
     return a < b
   end)
   local params = {}
-  if IS_JS then
-    for _, pname in ipairs(names) do
-      local ptype = JS_TYPES[schema_props[pname].type] or "any"
-      params[#params + 1] = required[pname] and (pname .. ": " .. ptype) or (pname .. "?: " .. ptype)
-    end
-    local arg_sig = #params > 0 and ("{ " .. table.concat(params, ", ") .. " }") or ""
-    return "- " .. (t.alias or t.name) .. "(" .. arg_sig .. ") -> Promise<string>"
-  end
   for _, pname in ipairs(names) do
-    local py_pname = to_py_identifier(pname) or pname
-    local ptype = PY_TYPES[schema_props[pname].type] or "any"
-    params[#params + 1] = required[pname] and (py_pname .. ": " .. ptype) or (py_pname .. ": " .. ptype .. " = None")
+    local ptype = JS_TYPES[schema_props[pname].type] or "any"
+    params[#params + 1] = required[pname] and (pname .. ": " .. ptype) or (pname .. "?: " .. ptype)
   end
-  return "- " .. (t.alias or t.name) .. "(" .. table.concat(params, ", ") .. ") -> str"
+  local arg_sig = #params > 0 and ("{ " .. table.concat(params, ", ") .. " }") or ""
+  return "- " .. (t.alias or t.name) .. "(" .. arg_sig .. ") -> Promise<string>"
 end
 
 -- Keep cheap: runs on every request build. get_tools skips descriptions
@@ -811,8 +550,8 @@ local function describe(dctx)
     end
   end
   local batch_disabled = not tool_filter.matches("batch", dctx)
-  local base_desc = build_active_description(batch_disabled, mcp_lib_names)
-  local parts = { base_desc, IS_JS and JS_TOOLS_HEADER or TOOLS_HEADER }
+  local base_desc = build_description(batch_disabled, mcp_lib_names)
+  local parts = { base_desc, JS_TOOLS_HEADER }
   local has_workflow_only, gated = false, {}
   -- Ask as if workflow were on, then hold back what it would unlock: those
   -- names are listed as not callable, so the model stops trying them.
@@ -827,16 +566,14 @@ local function describe(dctx)
     end
   end
   if has_workflow_only then
-    parts[#parts + 1] = IS_JS and JS_WORKFLOW_TOOLS_NOTE or WORKFLOW_TOOLS_NOTE
+    parts[#parts + 1] = JS_WORKFLOW_TOOLS_NOTE
   end
   if #gated > 0 then
     parts[#parts + 1] = WORKFLOW_OFF_NOTE:format(table.concat(gated, ", "))
   end
   if dctx.mcp and dctx.mcp_libraries and #dctx.mcp_libraries > 0 then
     local lines = {
-      IS_JS
-          and "\nExternal libraries (pre-bound global objects, callable in JavaScript via `await <library_name>.<function_name>({ ... })`; DO NOT import or require):"
-        or "\nExternal libraries (pre-bound global objects, callable in Python via `await <library_name>.<function_name>(...)`; DO NOT import):",
+      "\nExternal libraries (pre-bound global objects, callable in JavaScript via `await <library_name>.<function_name>({ ... })`; DO NOT import or require):",
     }
     for _, lib in ipairs(dctx.mcp_libraries) do
       local lib_name = identifier_alias(lib.name) or lib.name
@@ -855,9 +592,7 @@ local function describe(dctx)
     end
     table.insert(
       lines,
-      IS_JS
-          and 'Use `library_help({ library_name: "...", function_name: "..." })` to inspect parameter schemas and function documentation. Always inspect unfamiliar external library functions with library_help before calling them for the first time.\n'
-        or 'Use `library_help(library_name="...", function_name="...")` to inspect parameter schemas and function documentation. Always inspect unfamiliar external library functions with library_help before calling them for the first time.\n'
+      'Use `library_help({ library_name: "...", function_name: "..." })` to inspect parameter schemas and function documentation. Always inspect unfamiliar external library functions with library_help before calling them for the first time.\n'
     )
     parts[#parts + 1] = table.concat(lines, "\n")
   end
@@ -892,27 +627,14 @@ end
 -- A replacement write tool without `append` would drop the flag and overwrite
 -- the file, so appends are refused there.
 -- Metadata and listings (inspect) remain available to the sandbox even when
--- the list_dir tool itself is disabled or hidden from the model, since
--- os/pathlib inspection is a core interpreter capability. mkdir looks before
--- it creates, so mkdir also needs `inspect`.
+-- the list_dir tool itself is disabled or hidden from the model, since `fs`
+-- inspection is a core interpreter capability. mkdir looks before it creates,
+-- so mkdir also needs `inspect`.
 local function shell_hint(tools, bash_text, powershell_text)
   if not tools.bash and tools.powershell then
     return powershell_text
   end
   return bash_text
-end
-
-local function unsupported_module_hint(tools, err)
-  local mod = err:match("No module named ['\"]([%w_]+)['\"]")
-  if mod then
-    local shell_tool = shell_hint(tools, "bash", "powershell")
-    return string.format(
-      "\n\nHint: '%s' is not available in this minimal sandbox (importable modules are only: re, asyncio, sys, os, json, pathlib, urllib.parse, glob). For external packages or full Python capabilities, execute a Python script via the `%s` tool on the host system instead.",
-      mod,
-      shell_tool
-    )
-  end
-  return ""
 end
 
 local function file_access(tools, schemas, ctx)
@@ -954,40 +676,24 @@ local function file_access(tools, schemas, ctx)
   return files
 end
 
-local function pick_error_hint(libs, tools, code, err, is_js)
-  local mcp_hint = mcp_library_hint(libs, code, err, is_js)
+local function pick_error_hint(libs, tools, code, err)
+  local mcp_hint = mcp_library_hint(libs, code, err)
   if mcp_hint ~= "" then
     return mcp_hint
   end
-  if is_js then
-    local syntax = js_syntax_hints(code, err)
-    if syntax ~= "" then
-      return syntax
-    end
-    local missing_global = js_missing_global_hint(tools, err)
-    if missing_global ~= "" then
-      return missing_global
-    end
-    local runtime = js_runtime_hints(err)
-    if runtime ~= "" then
-      return runtime
-    end
-    return code:find(JS_PROMISE_ALL, 1, true) and GATHER_HINT or ""
+  local syntax = js_syntax_hints(code, err)
+  if syntax ~= "" then
+    return syntax
   end
-
-  local py_hint = ""
-  local exception = err:match(EXCEPTION_LINE) or ""
-  for _, entry in ipairs(ERROR_HINTS) do
-    if exception:find(entry[1]) and (not entry.when or entry.when(exception, code)) then
-      py_hint = entry[2]
-      break
-    end
+  local missing_global = js_missing_global_hint(tools, err)
+  if missing_global ~= "" then
+    return missing_global
   end
-  py_hint = py_hint .. unsupported_module_hint(tools, err)
-  if py_hint ~= "" then
-    return py_hint
+  local runtime = js_runtime_hints(err)
+  if runtime ~= "" then
+    return runtime
   end
-  return code:find(ASYNCIO_GATHER, 1, true) and GATHER_HINT or ""
+  return code:find(JS_PROMISE_ALL, 1, true) and GATHER_HINT or ""
 end
 
 -- Where a run that outgrew its reply keeps the lines the reply cut. nil when
@@ -1076,18 +782,11 @@ local function handler(input, ctx)
   end
 
   local tools, schemas = {}, {}
-  local param_maps = {}
   for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
-    if bind:match(PY_IDENTIFIER) then
+    if bind:match(JS_IDENTIFIER) then
       schemas[bind] = t.schema or {}
-      if not IS_JS then
-        param_maps[bind] = build_param_map(t.schema)
-      end
       tools[bind] = function(tool_input)
-        if param_maps[bind] then
-          tool_input = apply_param_map(tool_input, param_maps[bind])
-        end
         local record = {
           tool = name,
           params = type(tool_input) == "table" and tool_input or nil,
@@ -1139,18 +838,14 @@ local function handler(input, ctx)
     end
   end
 
-  local preamble_parts = IS_JS and {} or { PREAMBLE }
+  local preamble_parts = {}
   local libs = maki.agent.mcp_libraries(ctx)
   if libs and #libs > 0 then
-    local ns_lines = IS_JS and {} or { "class _McpNamespace:\n    pass\n" }
+    local ns_lines = {}
     for _, lib in ipairs(libs) do
       local lib_name = identifier_alias(lib.name)
       if lib_name then
-        if IS_JS then
-          table.insert(ns_lines, string.format("globalThis.%s = {};\n", lib_name))
-        else
-          table.insert(ns_lines, string.format("%s = _McpNamespace()\n", lib_name))
-        end
+        table.insert(ns_lines, string.format("globalThis.%s = {};\n", lib_name))
         for _, fn in ipairs(lib.functions or {}) do
           local raw_fn_name = fn.name
           local fn_name = identifier_alias(raw_fn_name) or raw_fn_name
@@ -1163,44 +858,25 @@ local function handler(input, ctx)
             if tools[wire] then
               if fn.schema then
                 schemas[wire] = fn.schema
-                if not IS_JS then
-                  param_maps[wire] = build_param_map(fn.schema)
-                end
               end
               -- A declared output schema means the result is JSON: decode it in
               -- the sandbox so scripts work with objects, not strings. The raw
               -- tool keeps its string contract for the host.
               if fn.output_schema then
                 local raw_alias = "_raw_" .. wire
-                if IS_JS then
-                  table.insert(ns_lines, string.format("const %s = %s;\n", raw_alias, wire))
-                  table.insert(
-                    ns_lines,
-                    string.format(
-                      "globalThis.%s = async (o) => { const s = await %s(o); try { return JSON.parse(s); } catch { return s; } };\n",
-                      wire,
-                      raw_alias
-                    )
+                table.insert(ns_lines, string.format("const %s = %s;\n", raw_alias, wire))
+                table.insert(
+                  ns_lines,
+                  string.format(
+                    "globalThis.%s = async (o) => { const s = await %s(o); try { return JSON.parse(s); } catch { return s; } };\n",
+                    wire,
+                    raw_alias
                   )
-                else
-                  table.insert(ns_lines, string.format("%s = %s\n", raw_alias, wire))
-                  table.insert(
-                    ns_lines,
-                    string.format(
-                      "async def %s(**kwargs):\n    out = await %s(**kwargs)\n    try:\n        return json.loads(out)\n    except Exception:\n        return out\n",
-                      wire,
-                      raw_alias
-                    )
-                  )
-                end
+                )
               end
-              if IS_JS then
-                table.insert(ns_lines, string.format("globalThis.%s.%s = %s;\n", lib_name, fn_name, wire))
-                if raw_fn_name ~= fn_name then
-                  table.insert(ns_lines, string.format("globalThis.%s[%q] = %s;\n", lib_name, raw_fn_name, wire))
-                end
-              else
-                table.insert(ns_lines, string.format("%s.%s = %s\n", lib_name, fn_name, wire))
+              table.insert(ns_lines, string.format("globalThis.%s.%s = %s;\n", lib_name, fn_name, wire))
+              if raw_fn_name ~= fn_name then
+                table.insert(ns_lines, string.format("globalThis.%s[%q] = %s;\n", lib_name, raw_fn_name, wire))
               end
             end
           end
@@ -1211,7 +887,6 @@ local function handler(input, ctx)
   end
 
   local result, err = maki.interpreter.run(input.code, {
-    engine = opts.engine,
     timeout = timeout,
     max_memory_mb = opts.max_memory_mb,
     preamble = table.concat(preamble_parts),
@@ -1233,7 +908,7 @@ local function handler(input, ctx)
     err = shell_hint(tools, err, (err:gsub(REMOVAL_BASH, REMOVAL_POWERSHELL, 1)))
     view:append_text(err)
     view:finish()
-    local hint = pick_error_hint(libs, tools, input.code, err, IS_JS)
+    local hint = pick_error_hint(libs, tools, input.code, err)
     return {
       llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes),
       is_error = true,

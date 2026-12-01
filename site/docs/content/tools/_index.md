@@ -193,18 +193,18 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 
 ### `code_execution` {#code_execution}
 
-Execute a minimal embedded Python subset (Monty sandbox) — NOT a full standard Python runtime.
+Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=100)`. |
+| `code` | string | yes |  | JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`. |
 | `timeout` | integer | no | 30 | Script execution timeout in seconds |
 
 ### `library_help` {#library_help}
 
-Retrieve the Python function signature, parameter types, and docstring documentation for an external library function before calling it in code_execution.
+Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in code_execution.
 
 **Permission:** undeclared
 

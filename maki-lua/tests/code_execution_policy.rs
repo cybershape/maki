@@ -26,29 +26,23 @@ const ECHO_PREFIX: &str = "echo:";
 const FAIL_MSG: &str = "fixture blew up";
 const ERROR_PREFIX: &str = "[ERROR] ";
 const GATHER_HINT_SUBSTR: &str = "`gather(...)` keeps the other results";
-const TOOLS_MODULE_HINT_SUBSTR: &str = "There is no `tools` module";
-const ASYNCIO_HINT_SUBSTR: &str = "asyncio here has only";
-const COMPOUND_STMT_HINT_SUBSTR: &str = "compound statements";
-const POSITIONAL_ARG_HINT_SUBSTR: &str = "All tool arguments in the sandbox must use keywords";
-const MISSING_MODULE_HINT_SUBSTR: &str = "only part of the stdlib";
-const METHOD_VALUE_HINT_SUBSTR: &str = "not passed as a value";
-const PATHLIB_NAME: &str = "leaf.txt";
 const TASK_PREFIX: &str = "task:";
 const WORKFLOW_NOTE_SUBSTR: &str = "Workflow mode: orchestrate subagents";
 const WF_TASK_GATED_LINE: &str = "Not callable: wf_task";
-const INTERP_ECHO_SIG: &str = "- interp_echo(msg: str, count: int = None, flag: bool = None, items: list = None, raw: any = None) -> str";
-const WF_TASK_SIG: &str = "- wf_task(prompt: str, model: str = None) -> str";
-const SUB_TOOL_SIG: &str = "- sub_tool() -> str";
+const INTERP_ECHO_SIG: &str = "- interp_echo({ msg: string, count?: number, flag?: boolean, items?: any[], raw?: any }) -> Promise<string>";
+const WF_TASK_SIG: &str = "- wf_task({ prompt: string, model?: string }) -> Promise<string>";
+const SUB_TOOL_SIG: &str = "- sub_tool() -> Promise<string>";
+const LIST_DIR_SIG: &str = "- list_dir({ path: string }) -> Promise<string>";
 const MCP_NOTE_SUBSTR: &str = "External libraries";
 const MCP_TOOL_QUALIFIED: &str = "srv.fetch_issue";
 const MCP_TOOL_WIRE: &str = "srv__fetch_issue";
-/// Servers publish names Python cannot spell; the sandbox binds the alias.
+/// Servers publish names JavaScript cannot spell; the sandbox binds the alias.
 const HYPHEN_QUALIFIED: &str = "srv.get-docs";
 const HYPHEN_ALIAS: &str = "srv__get_docs";
 /// The stub transport fails every request with this, so seeing it proves the
 /// call reached MCP instead of dying at name lookup.
 const MCP_REACHED_ERR: &str = "unknown MCP tool";
-const NAME_ERROR: &str = "NameError";
+const NAME_ERROR: &str = "ReferenceError";
 const CODE_EXECUTION: &str = "code_execution";
 const TOOLS_MCP_PROBE: &str = "tools_mcp_probe";
 /// Stands in for an ACP client tool: dispatched from the context, not the
@@ -63,8 +57,13 @@ const EDITED_B: &str = "bbb";
 const OPEN_TARGET: &str = "notes.txt";
 const OPEN_ORIGINAL: &str = "hello\n";
 const PLAN_FILE: &str = "plan.md";
-const FILE_WRITE_FAILED: &str = "file write failed";
-const OPEN_REFUSED: &str = "refused";
+const WRITE_REFUSED: &str = "not permitted in this sandbox";
+const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
+const OPEN_REFUSED: &str = "cannot read while a plugin hooks the read tool";
+const INSPECT_REFUSED: &str = "cannot look at files while a plugin hooks the list_dir tool";
+const UTF8_ONLY: &str = "JavaScript sandbox only supports UTF-8 encoding";
+const MODULE_UNAVAILABLE: &str = "is not available in this JavaScript sandbox";
+const USER_LINE: &str = "agent.js:2";
 const BLOCKING_READ_HOOK: &str =
     r#"maki.api.set_slot("tool.read.input", function() return nil, "blocked" end)"#;
 /// Points reads at a file that exists, so the read tool says yes.
@@ -78,7 +77,6 @@ const WILDCARD_INPUT_HOOK: &str =
 const NO_POLICY: &str = "";
 const LIST_HOOK: &str =
     r#"maki.api.set_slot("tool.list_dir.input", function(prev, input) return input end)"#;
-const RUNTIME_ERROR: &str = "RuntimeError";
 const MADE_DIR: &str = "made/deep";
 const OPEN_APPEND_REFUSED: &str = "write tool has no append option";
 const WRITE_WITHOUT_APPEND: &str = r#"maki.api.register_tool({
@@ -320,16 +318,9 @@ fn except_filter_removes_tool_from_description(name: &str) {
 
 #[test]
 fn interpreter_calls_advertised_tool_end_to_end() {
-    let out = run_code("result = await interp_echo(msg='hi')\nprint(result)")
+    let out = run_code("const result = await interp_echo({ msg: 'hi' });\nconsole.log(result)")
         .expect("advertised tool must be callable");
     assert!(out.contains(&format!("{ECHO_PREFIX}hi")), "got: {out}");
-}
-
-#[test]
-fn preamble_preimports_pathlib_and_path() {
-    let out =
-        run_code("print(pathlib.Path is Path)").expect("pathlib and Path must be pre-imported");
-    assert!(out.contains("True"), "got: {out}");
 }
 
 #[test]
@@ -337,8 +328,8 @@ fn describe_includes_list_dir_tool() {
     let (reg, _host) = setup();
     let desc = describe(&reg, &ToolFilter::All, ToolAudience::MAIN, false);
     assert!(
-        desc.lines().any(|l| l.starts_with("- list_dir(")),
-        "expected list_dir in tool signatures: {desc}"
+        desc.lines().any(|l| l == LIST_DIR_SIG),
+        "expected exact line {LIST_DIR_SIG:?} in: {desc}"
     );
 }
 
@@ -352,7 +343,7 @@ fn describe_excludes_list_dir_when_filtered() {
         false,
     );
     assert!(
-        !desc.lines().any(|l| l.starts_with("- list_dir(")),
+        !desc.contains(LIST_DIR_SIG),
         "did not expect list_dir in tool signatures: {desc}"
     );
 }
@@ -383,22 +374,21 @@ fn describe_notes_batch_execution_when_batch_tool_disabled() {
 }
 
 #[test]
-fn list_dir_tool_is_callable_and_preserves_builtin_list() {
-    let out = run_code(
-        "res = await list_dir(path='test_path')\nitems = list([1, 2])\nprint(f'{res}')\nprint(f'items: {len(items)}')",
-    )
-    .expect("list_dir must be callable and builtin list must be preserved");
+fn list_dir_tool_is_callable() {
+    let out = run_code("console.log(await list_dir({ path: 'test_path' }))")
+        .expect("list_dir must be callable");
     assert!(out.contains("listed:test_path"), "got: {out}");
-    assert!(out.contains("items: 2"), "got: {out}");
 }
 
 /// The list form covers a model that forgets the `*`. It must run rather than
 /// cost a TypeError round-trip.
-#[test_case::test_case("gather(interp_echo(msg='hi'), interp_fail())" ; "varargs")]
-#[test_case::test_case("gather([interp_echo(msg='hi'), interp_fail()])" ; "single_list")]
+#[test_case::test_case("gather(interp_echo({ msg: 'hi' }), interp_fail())" ; "varargs")]
+#[test_case::test_case("gather([interp_echo({ msg: 'hi' }), interp_fail()])" ; "single_list")]
 fn gather_keeps_sibling_results_when_one_call_fails(call: &str) {
-    let out = run_code(&format!("ok, bad = await {call}\nprint(ok)\nprint(bad)"))
-        .expect("a failed call must not fail the script");
+    let out = run_code(&format!(
+        "const [ok, bad] = await {call};\nconsole.log(ok);\nconsole.log(bad)"
+    ))
+    .expect("a failed call must not fail the script");
     assert!(out.contains(&format!("{ECHO_PREFIX}hi")), "got: {out}");
     assert!(
         out.contains(&format!("{ERROR_PREFIX}interp_fail: {FAIL_MSG}")),
@@ -407,7 +397,7 @@ fn gather_keeps_sibling_results_when_one_call_fails(call: &str) {
 }
 
 /// Regression, and the sibling of `parallel_edits_to_one_file_all_apply` in
-/// `batch_policy`: `asyncio.gather` is the other way two `edit` calls end up
+/// `batch_policy`: `gather` is the other way two `edit` calls end up
 /// interleaved, and a batch-only fix would miss it.
 #[test]
 fn parallel_edits_to_one_file_all_apply() {
@@ -422,9 +412,9 @@ fn parallel_edits_to_one_file_all_apply() {
         &reg,
         &shaped_ctx(&reg, |_| {}),
         &format!(
-            "await asyncio.gather(\n\
-             \x20 edit(path='{quoted}', old_string='{MARKER_A}', new_string='{EDITED_A}'),\n\
-             \x20 edit(path='{quoted}', old_string='{MARKER_B}', new_string='{EDITED_B}'),\n\
+            "await gather(\n\
+             \x20 edit({{ path: '{quoted}', old_string: '{MARKER_A}', new_string: '{EDITED_A}' }}),\n\
+             \x20 edit({{ path: '{quoted}', old_string: '{MARKER_B}', new_string: '{EDITED_B}' }}),\n\
              )"
         ),
     )
@@ -437,9 +427,10 @@ fn parallel_edits_to_one_file_all_apply() {
     );
 }
 
-/// Binds `path` to a file holding [`OPEN_ORIGINAL`] and returns the script's
-/// result with what the file holds afterwards. `policy` is Lua loaded next to
-/// the builtins, minus the `disabled` ones.
+/// Runs `code` against a file holding [`OPEN_ORIGINAL`] and returns the
+/// script's result with what the file holds afterwards. `code` reads the path
+/// from `const path`. `policy` is Lua loaded next to the builtins, minus the
+/// `disabled` ones.
 fn run_on_file(
     code: &str,
     policy: &str,
@@ -470,100 +461,101 @@ fn run_on_file(
     let out = exec_code(
         &reg,
         &shaped_ctx(&reg, shape),
-        &format!("path = '{quoted}'\n{code}"),
+        &format!("const path = {quoted:?};\n{code}"),
     );
     (out, std::fs::read_to_string(&path).unwrap())
 }
 
-#[test_case::test_case("text = open(path).read()\nwith open(path, 'w') as f:\n    f.write(text.upper())", "HELLO\n" ; "read_then_write")]
-#[test_case::test_case("with open(path, 'a') as f:\n    f.write('world\\n')\n    f.write('!')", "hello\nworld\n!" ; "append")]
-#[test_case::test_case("text = open(path, 'r', encoding='utf-8', errors='replace', buffering=1).read()\nwith open(path, 'w', encoding='UTF_8', errors='ignore') as f:\n    f.write(text.upper())", "HELLO\n" ; "open_with_encoding_and_errors_shim")]
-fn open_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
+#[test_case::test_case("const text = fs.readFileSync(path);\nfs.writeFileSync(path, text.toUpperCase());", "HELLO\n" ; "read_then_write")]
+#[test_case::test_case("fs.appendFileSync(path, 'world\\n');\nfs.appendFileSync(path, '!');", "hello\nworld\n!" ; "append")]
+#[test_case::test_case("const text = fs.readFileSync(path, 'utf-8');\nfs.writeFileSync(path, text.toUpperCase(), 'UTF-8');", "HELLO\n" ; "utf8_encoding_spellings")]
+fn fs_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
     let (out, content) = run_on_file(code, NO_POLICY, |_| {}, &[]);
-    out.expect("open must be served");
+    out.expect("fs must be served");
     assert_eq!(content, expected);
 }
 
 #[test]
-fn open_non_utf8_encoding_is_rejected_with_informative_error() {
-    let code = "open(path, 'r', encoding='gbk').read()";
+fn fs_non_utf8_encoding_is_rejected_with_informative_error() {
+    let code = "fs.readFileSync(path, 'gbk')";
     let (out, _) = run_on_file(code, NO_POLICY, |_| {}, &[]);
     let err = out.expect_err("non-utf8 encoding must be rejected");
-    assert!(
-        err.contains("Monty sandbox only supports UTF-8 encoding"),
-        "got: {err}"
-    );
+    assert!(err.contains(UTF8_ONLY), "got: {err}");
 }
 
 /// Validation drops the `append` flag a replacement tool does not declare, so
 /// going ahead would overwrite the file with only the new text.
 #[test]
-fn open_append_is_refused_when_the_write_tool_cannot_append() {
-    let code = "with open(path, 'a') as f:\n    f.write('world')";
+fn fs_append_is_refused_when_the_write_tool_cannot_append() {
+    let code = "fs.appendFileSync(path, 'world')";
     let (out, content) = run_on_file(code, WRITE_WITHOUT_APPEND, |_| {}, &["write"]);
     let err = out.expect_err("the append must be refused");
     assert!(err.contains(OPEN_APPEND_REFUSED), "got: {err}");
     assert_eq!(content, OPEN_ORIGINAL);
 }
 
-/// `open()` reads the file itself, so it cannot follow a hook that points the
-/// read somewhere else. Refusing is the only answer that never hands the
-/// script a file the hook steered it away from.
+/// `fs.readFileSync` reads the file itself, so it cannot follow a hook that
+/// points the read somewhere else. Refusing is the only answer that never
+/// hands the script a file the hook steered it away from.
 #[test_case::test_case(BLOCKING_READ_HOOK ; "blocking_hook")]
 #[test_case::test_case(REWRITING_READ_HOOK ; "rewriting_hook")]
 #[test_case::test_case(WILDCARD_INPUT_HOOK ; "wildcard_hook")]
-fn open_reads_are_refused_while_the_read_tool_is_hooked(policy: &str) {
+fn fs_reads_are_refused_while_the_read_tool_is_hooked(policy: &str) {
     let code = format!(
-        "try:\n    out = open(path).read()\nexcept OSError:\n    out = '{OPEN_REFUSED}'\nout"
+        "try {{ fs.readFileSync(path); }} catch (e) {{ console.log(String(e).includes({OPEN_REFUSED:?})); }}"
     );
     let (out, _) = run_on_file(&code, policy, |_| {}, &[]);
-    let out = out.expect("the refusal must reach the script as OSError");
-    assert!(out.contains(OPEN_REFUSED), "got: {out}");
+    let out = out.expect("the refusal must reach the script as an exception");
+    assert!(out.contains("true"), "got: {out}");
 }
 
-#[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB ; "write_tool_not_callable")]
-#[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()) ; "plan_mode_blocks_the_write_tool")]
-fn open_for_writing_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContext)) {
-    let (out, content) = run_on_file("open(path, 'w').write('x')", NO_POLICY, shape, &[]);
+#[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB, WRITE_REFUSED ; "write_tool_not_callable")]
+#[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()), PLAN_WRITE_RESTRICTED ; "plan_mode_blocks_the_write_tool")]
+fn fs_write_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContext), reason: &str) {
+    let (out, content) = run_on_file("fs.writeFileSync(path, 'x')", NO_POLICY, shape, &[]);
     let err = out.expect_err("the write must be refused");
-    assert!(err.contains(FILE_WRITE_FAILED), "got: {err}");
+    assert!(err.contains(reason), "got: {err}");
     assert_eq!(content, OPEN_ORIGINAL);
 }
 
-/// Loud on purpose, since `os.path.exists` would turn an `OSError` into False.
-#[test_case::test_case("os.path.exists(path)", LIST_HOOK, &[] ; "list_tool_hooked")]
-fn os_metadata_is_refused_where_the_list_tool_is(code: &str, policy: &str, disabled: &[&str]) {
+#[test_case::test_case("fs.existsSync(path)", LIST_HOOK, &[] ; "list_tool_hooked")]
+fn fs_inspect_is_refused_where_the_list_tool_is(code: &str, policy: &str, disabled: &[&str]) {
     let (out, _) = run_on_file(code, policy, |_| {}, disabled);
     let err = out.expect_err("the query must be refused");
-    assert!(err.contains(RUNTIME_ERROR), "got: {err}");
+    assert!(err.contains(INSPECT_REFUSED), "got: {err}");
 }
 
-/// Disabling `list_dir` hides the tool from LLM/code_execution, but keeps
-/// files.inspect capability in the sandbox.
-#[test_case::test_case("os.path.exists(path)" ; "exists_with_list_tool_disabled")]
-#[test_case::test_case("os.makedirs(path + '.d', exist_ok=True)" ; "mkdir_with_list_tool_disabled")]
-fn os_metadata_serves_even_when_list_dir_disabled(code: &str) {
+/// Disabling `list_dir` hides the tool from the model, but keeps `fs`
+/// inspection and mkdir in the sandbox.
+#[test_case::test_case("fs.existsSync(path)" ; "exists_with_list_tool_disabled")]
+#[test_case::test_case("fs.mkdirSync(path + '.d', { recursive: true })" ; "mkdir_with_list_tool_disabled")]
+fn fs_inspect_serves_even_when_list_dir_disabled(code: &str) {
     let (out, _) = run_on_file(code, NO_POLICY, |_| {}, &["list_dir"]);
     out.expect("metadata query must succeed even when list_dir is disabled");
 }
 
 #[test]
 fn list_dir_tool_not_callable_when_disabled() {
-    let (out, _) = run_on_file("await list_dir(path='.')", NO_POLICY, |_| {}, &["list_dir"]);
+    let (out, _) = run_on_file(
+        "await list_dir({ path: '.' })",
+        NO_POLICY,
+        |_| {},
+        &["list_dir"],
+    );
     let err = out.expect_err("disabled list_dir tool must not be callable");
     assert!(err.contains(NAME_ERROR), "got: {err}");
 }
 
-/// `build_mode` also proves metadata is served, as a refused `isdir` would raise.
+/// `build_mode` also proves inspect is served, as a refused `statSync` would raise.
 #[test_case::test_case(|_| {}, true ; "build_mode")]
 #[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()), false ; "plan_mode_blocks_the_write_tool")]
 #[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB, false ; "write_tool_not_callable")]
-fn os_makedirs_goes_where_the_write_tool_would(shape: fn(&mut ToolContext), made: bool) {
+fn fs_mkdir_follows_the_write_tool(shape: fn(&mut ToolContext), made: bool) {
     let code = format!(
-        "target = os.path.join(os.path.dirname(path), '{MADE_DIR}')\ntry:\n    os.makedirs(target)\nexcept OSError:\n    pass\nos.path.isdir(target)"
+        "const target = require('path').join(require('path').dirname(path), '{MADE_DIR}');\nlet made = false;\ntry {{ fs.mkdirSync(target, {{ recursive: true }}); made = fs.statSync(target).isDirectory(); }} catch (e) {{}}\nmade"
     );
     let (out, _) = run_on_file(&code, NO_POLICY, shape, &[]);
-    let out = out.expect("a refused mkdir raises OSError, which the script catches");
+    let out = out.expect("a refused mkdir throws, which the script catches");
     assert!(out.contains(&format!("return: {made}")), "got: {out}");
 }
 
@@ -571,17 +563,16 @@ fn os_makedirs_goes_where_the_write_tool_would(shape: fn(&mut ToolContext), made
 /// must stop the run instead of hiding as an `[ERROR]` entry.
 #[test]
 fn gather_lets_script_errors_through() {
-    let err = run_code("await gather(interp_echo(msg='hi'), 'not a call')")
+    let err = run_code("await gather(interp_echo({ msg: 'hi' }), 'not a call')")
         .expect_err("awaiting a non-call must raise");
     assert!(!err.contains(ERROR_PREFIX), "got: {err}");
 }
 
-/// `asyncio.gather` still cancels its siblings, so its error is the one place
-/// worth pointing at the wrapper. A bare await is fail-fast on purpose and
-/// must not nag.
+/// `Promise.all` fails the whole script, so its error is the one place worth
+/// pointing at `gather`. A bare await is fail-fast on purpose and must not nag.
 #[test_case::test_case("await interp_fail()", false ; "plain_await_stays_fail_fast")]
-#[test_case::test_case("await asyncio.gather(interp_echo(msg='hi'), interp_fail())", true ; "asyncio_gather_points_at_the_wrapper")]
-fn failed_call_error_names_the_tool_and_hints_only_for_asyncio_gather(code: &str, hint: bool) {
+#[test_case::test_case("await Promise.all([interp_echo({ msg: 'hi' }), interp_fail()])", true ; "promise_all_points_at_gather")]
+fn failed_call_error_names_the_tool_and_hints_only_for_promise_all(code: &str, hint: bool) {
     let err = run_code(code).expect_err("a failed call must raise");
     assert!(
         err.contains("interp_fail") && err.contains(FAIL_MSG),
@@ -590,55 +581,12 @@ fn failed_call_error_names_the_tool_and_hints_only_for_asyncio_gather(code: &str
     assert_eq!(err.contains(GATHER_HINT_SUBSTR), hint, "got: {err}");
 }
 
-#[test_case::test_case("import tools", TOOLS_MODULE_HINT_SUBSTR ; "import_tools")]
-#[test_case::test_case("await tools.interp_echo(msg='hi')", TOOLS_MODULE_HINT_SUBSTR ; "tools_attribute")]
-#[test_case::test_case("await asyncio.wait_for(interp_echo(msg='hi'), 1)", ASYNCIO_HINT_SUBSTR ; "missing_asyncio_api")]
-#[test_case::test_case("from asyncio import wait_for", ASYNCIO_HINT_SUBSTR ; "from_asyncio_import")]
-#[test_case::test_case("import html", MISSING_MODULE_HINT_SUBSTR ; "missing_stdlib_module")]
-#[test_case::test_case("asyncio.wait_for(\"No module named 'tools'\")", ASYNCIO_HINT_SUBSTR ; "source_preview_does_not_match")]
-#[test_case::test_case("d = {'a': 1}\nmax(d, key=d.get)", METHOD_VALUE_HINT_SUBSTR ; "bound_method_as_a_value")]
-#[test_case::test_case("list(map(str.upper, ['a']))", METHOD_VALUE_HINT_SUBSTR ; "method_taken_from_a_type")]
-#[test_case::test_case("x = 1; for i in [1]: print(i)", COMPOUND_STMT_HINT_SUBSTR ; "compound_statement_on_same_line")]
-#[test_case::test_case("interp_echo(msg='hi', 1)", POSITIONAL_ARG_HINT_SUBSTR ; "positional_arg_after_keyword")]
-fn a_known_sandbox_mistake_gets_its_hint(code: &str, hint: &str) {
-    let err = run_code(code).expect_err("the mistake must raise");
-    assert!(err.contains(hint), "got: {err}");
-    for other in [
-        TOOLS_MODULE_HINT_SUBSTR,
-        ASYNCIO_HINT_SUBSTR,
-        MISSING_MODULE_HINT_SUBSTR,
-        METHOD_VALUE_HINT_SUBSTR,
-        COMPOUND_STMT_HINT_SUBSTR,
-        POSITIONAL_ARG_HINT_SUBSTR,
-    ] {
-        assert_eq!(err.contains(other), other == hint, "got: {err}");
-    }
-}
-
-#[test_case::test_case("raise ValueError(\"boom\\nNameError: name 'tools' is not defined\")" ; "tools_name_error")]
-#[test_case::test_case("raise ValueError(\"boom\\nAttributeError: module 'asyncio' has no attribute 'timeout'\")" ; "asyncio_attribute_error")]
-fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
-    let err = run_code(code).expect_err("the script raises");
-    assert!(!err.contains(TOOLS_MODULE_HINT_SUBSTR), "got: {err}");
-    assert!(!err.contains(ASYNCIO_HINT_SUBSTR), "got: {err}");
-}
-
-#[test_case::test_case("class Row:\n    pass\nRow().missing" ; "attribute_of_a_script_class")]
-#[test_case::test_case("str.upper('a')" ; "method_that_is_called")]
-#[test_case::test_case("str.upper ('a')" ; "called_with_a_space_before_the_paren")]
-#[test_case::test_case("str.upper('a')\nstr.uppercase" ; "longer_name_with_the_same_start")]
-#[test_case::test_case("'a'.stdout" ; "field_that_does_not_exist")]
-#[test_case::test_case("d = {'name': 1}\nd.name" ; "json_key_read_as_a_field")]
-fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
-    let err = run_code(code).expect_err("the script raises");
-    assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
-}
-
 #[test]
-fn pathlib_is_preloaded() {
-    let out = run_code(&format!("print(pathlib.Path('dir/{PATHLIB_NAME}').name)"))
-        .expect("pathlib must work without an import");
-    assert!(out.contains(PATHLIB_NAME), "got: {out}");
+fn require_of_an_unknown_module_names_the_sandbox() {
+    let err =
+        run_code("require('openpyxl')").expect_err("an unknown module must fail in the sandbox");
+    assert!(err.contains(MODULE_UNAVAILABLE), "got: {err}");
+    assert!(err.contains("openpyxl"), "got: {err}");
 }
 
 /// The model counts lines in the code it wrote, so the preamble it never sees
@@ -646,13 +594,14 @@ fn pathlib_is_preloaded() {
 /// option instead of pasting it onto the code.
 #[test]
 fn traceback_lines_are_numbered_from_the_users_first_line() {
-    let err = run_code("x = 1\nprint(boom_undefined)").expect_err("undefined name must error");
-    assert!(err.contains("line 2, in <module>"), "got: {err}");
+    let err = run_code("const x = 1;\nconsole.log(boom_undefined)")
+        .expect_err("undefined name must error");
+    assert!(err.contains(USER_LINE), "got: {err}");
 }
 
 #[test]
 fn workflow_tool_not_callable_when_workflow_false() {
-    let err = run_code("await wf_task(prompt='x')")
+    let err = run_code("await wf_task({ prompt: 'x' })")
         .expect_err("workflow tool must not be in the fn-map when workflow=false");
     assert!(err.contains("wf_task"), "got: {err}");
 }
@@ -661,9 +610,10 @@ fn workflow_tool_not_callable_when_workflow_false() {
 /// audience/workflow reads, leaving workflow tools uncallable.
 #[test]
 fn workflow_tool_callable_when_workflow_true() {
-    let out = run_code_with("result = await wf_task(prompt='x')\nprint(result)", |ctx| {
-        ctx.workflow = true
-    })
+    let out = run_code_with(
+        "const result = await wf_task({ prompt: 'x' });\nconsole.log(result)",
+        |ctx| ctx.workflow = true,
+    )
     .expect("workflow tool must be callable when workflow=true");
     assert!(out.contains(&format!("{TASK_PREFIX}x")), "got: {out}");
 }
@@ -711,33 +661,21 @@ fn failed_mcp_call_hints_library_help(code: &str, qualified: &'static str, fn_na
     let err =
         run_code_with(code, with_mcp(qualified)).expect_err("the stub transport fails every call");
     assert!(err.contains(MCP_HINT_PREFIX), "got: {err}");
-    let expected_fn = format!("library_help(library_name=\"srv\", function_name=\"{fn_name}\")");
+    let expected_fn =
+        format!("library_help({{ library_name: \"srv\", function_name: \"{fn_name}\" }})");
     assert!(err.contains(&expected_fn), "got: {err}");
 }
 
 #[test]
 fn failed_mcp_import_hints_global_object() {
-    let err = run_code_with("import srv", with_mcp(MCP_TOOL_QUALIFIED))
-        .expect_err("import srv fails because srv is a global object, not a module");
+    let err = run_code_with("import srv from 'srv'", with_mcp(MCP_TOOL_QUALIFIED))
+        .expect_err("importing srv fails because srv is a global object, not a module");
     assert!(
         err.contains("Hint: 'srv' is an external library already injected as a global object"),
         "got: {err}"
     );
-    assert!(err.contains("DO NOT write `import srv`"), "got: {err}");
-}
-
-#[test]
-fn failed_unsupported_module_import_hints_host_shell() {
-    let err = run_code("import openpyxl")
-        .expect_err("importing openpyxl must fail in the minimal sandbox");
-    assert!(
-        err.contains("Hint: 'openpyxl' is not available in this minimal sandbox"),
-        "got: {err}"
-    );
-    assert!(
-        err.contains("execute a Python script via the `bash` tool"),
-        "got: {err}"
-    );
+    assert!(err.contains("DO NOT import or require"), "got: {err}");
+    assert!(!err.contains("DO NOT write `import srv`"), "got: {err}");
 }
 
 #[test]
@@ -768,7 +706,7 @@ fn library_help_returns_docstring_for_hyphenated_function() {
         }),
     )
     .expect("library_help should succeed");
-    assert!(out.contains("async def get_docs("), "got: {out}");
+    assert!(out.contains("async function get_docs("), "got: {out}");
 }
 
 #[test]
@@ -785,17 +723,17 @@ fn library_help_returns_docstring_for_function() {
         }),
     )
     .expect("library_help should succeed");
-    assert!(out.contains("async def create_issue("), "got: {out}");
+    assert!(out.contains("async function create_issue("), "got: {out}");
     assert!(out.contains("Parameters:"), "got: {out}");
 }
 
-#[test_case::test_case(serde_json::json!({"type": ["string", "null"]}), "str | None" ; "nullable_string")]
-#[test_case::test_case(serde_json::json!({"type": ["integer", "number"]}), "int | float" ; "numeric_union")]
-#[test_case::test_case(serde_json::json!({"type": ["array", "null"], "items": {"type": "string"}}), "list[str] | None" ; "nullable_array")]
-#[test_case::test_case(serde_json::json!({"type": "array", "items": {"type": ["string", "null"]}}), "list[str | None]" ; "nullable_array_items")]
-#[test_case::test_case(serde_json::json!({"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}), "list[list[int]]" ; "nested_array")]
-#[test_case::test_case(serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), "str | None" ; "any_of")]
-#[test_case::test_case(serde_json::json!({"oneOf": [{"type": "boolean"}, {"type": "integer"}]}), "bool | int" ; "one_of")]
+#[test_case::test_case(serde_json::json!({"type": ["string", "null"]}), "string | null" ; "nullable_string")]
+#[test_case::test_case(serde_json::json!({"type": ["integer", "number"]}), "number | number" ; "numeric_union")]
+#[test_case::test_case(serde_json::json!({"type": ["array", "null"], "items": {"type": "string"}}), "string[] | null" ; "nullable_array")]
+#[test_case::test_case(serde_json::json!({"type": "array", "items": {"type": ["string", "null"]}}), "string | null[]" ; "nullable_array_items")]
+#[test_case::test_case(serde_json::json!({"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}), "number[][]" ; "nested_array")]
+#[test_case::test_case(serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), "string | null" ; "any_of")]
+#[test_case::test_case(serde_json::json!({"oneOf": [{"type": "boolean"}, {"type": "integer"}]}), "boolean | number" ; "one_of")]
 #[test_case::test_case(serde_json::json!({}), "any" ; "unknown_type")]
 fn library_help_formats_schema_types(property: serde_json::Value, expected_type: &str) {
     let (reg, _host) = setup_global();
@@ -820,10 +758,10 @@ fn library_help_formats_schema_types(property: serde_json::Value, expected_type:
             }),
         )
         .expect("library_help should format schema types");
-        let default = if required { "" } else { " = None" };
+        let marker = if required { "code:" } else { "code?:" };
         let requirement = if required { "required" } else { "optional" };
         assert!(
-            out.contains(&format!("    code: {expected_type}{default},")),
+            out.contains(&format!("  {marker} {expected_type},")),
             "got: {out}"
         );
         assert!(
@@ -858,26 +796,26 @@ fn output_schema_session() -> maki_agent::mcp::McpSession {
 }
 
 #[test]
-fn mcp_output_schema_returns_dict_in_python_sandbox() {
+fn mcp_output_schema_returns_object() {
     let out = run_code_with(
         &format!(
-            "result = await {OUTPUT_SCHEMA_WIRE}({OUTPUT_SCHEMA_FIELD}='{OUTPUT_SCHEMA_VALUE}')\nprint(result['{OUTPUT_SCHEMA_FIELD}'])"
+            "const result = await {OUTPUT_SCHEMA_WIRE}({{ {OUTPUT_SCHEMA_FIELD}: '{OUTPUT_SCHEMA_VALUE}' }});\nconsole.log(result['{OUTPUT_SCHEMA_FIELD}'])"
         ),
         |ctx| ctx.mcp = Some(output_schema_session()),
     )
-    .expect("structured MCP result should decode to a dict");
+    .expect("structured MCP result should decode to an object");
     assert!(out.contains(OUTPUT_SCHEMA_VALUE), "got: {out}");
 }
 
 #[test]
-fn mcp_output_schema_module_call_returns_dict() {
+fn mcp_output_schema_module_call_returns_object() {
     let out = run_code_with(
         &format!(
-            "result = await srv.get_data({OUTPUT_SCHEMA_FIELD}='{OUTPUT_SCHEMA_VALUE}')\nprint(result['{OUTPUT_SCHEMA_FIELD}'])"
+            "const result = await srv.get_data({{ {OUTPUT_SCHEMA_FIELD}: '{OUTPUT_SCHEMA_VALUE}' }});\nconsole.log(result['{OUTPUT_SCHEMA_FIELD}'])"
         ),
         |ctx| ctx.mcp = Some(output_schema_session()),
     )
-    .expect("module-style structured MCP call should decode to a dict");
+    .expect("module-style structured MCP call should decode to an object");
     assert!(out.contains(OUTPUT_SCHEMA_VALUE), "got: {out}");
 }
 
@@ -885,7 +823,7 @@ fn mcp_output_schema_module_call_returns_dict() {
 fn mcp_without_output_schema_returns_string() {
     let out = run_code_with(
         &format!(
-            "result = await {OUTPUT_SCHEMA_WIRE}({OUTPUT_SCHEMA_FIELD}='{OUTPUT_SCHEMA_VALUE}')\nprint(result)"
+            "const result = await {OUTPUT_SCHEMA_WIRE}({{ {OUTPUT_SCHEMA_FIELD}: '{OUTPUT_SCHEMA_VALUE}' }});\nconsole.log(result)"
         ),
         |ctx| {
             ctx.mcp = Some(echo_session(&[(
@@ -915,16 +853,16 @@ fn library_help_renders_output_schema_returns() {
         serde_json::json!({ "library_name": "srv", "function_name": "get_data" }),
     )
     .expect("library_help should render the output schema");
-    assert!(out.contains("-> dict:"), "got: {out}");
+    assert!(out.contains("Promise<object>"), "got: {out}");
     assert!(out.contains(RETURNS_SECTION), "got: {out}");
     assert!(
-        out.contains(&format!("- {OUTPUT_SCHEMA_FIELD} (str): The payload")),
+        out.contains(&format!("- {OUTPUT_SCHEMA_FIELD} (string): The payload")),
         "got: {out}"
     );
 }
 
 #[test]
-fn library_help_without_output_schema_returns_str() {
+fn library_help_without_output_schema_returns_string() {
     let (reg, _host) = setup_global();
     let ctx = shaped_ctx(&reg, with_mcp("github.create_issue"));
     let out = run_tool(
@@ -934,7 +872,7 @@ fn library_help_without_output_schema_returns_str() {
         serde_json::json!({ "library_name": "github", "function_name": "create_issue" }),
     )
     .expect("library_help should succeed");
-    assert!(out.contains("-> str:"), "got: {out}");
+    assert!(out.contains("Promise<string>"), "got: {out}");
     assert!(!out.contains(RETURNS_SECTION), "got: {out}");
 }
 
@@ -1049,7 +987,7 @@ fn with_client_tool(audience: ToolAudience) -> impl FnOnce(&mut ToolContext) {
 #[test]
 fn client_tool_is_callable_when_it_admits_the_interpreter() {
     let out = run_code_with(
-        &format!("print(await {CLIENT_TOOL}())"),
+        &format!("console.log(await {CLIENT_TOOL}())"),
         with_client_tool(ToolAudience::MAIN | ToolAudience::INTERPRETER),
     )
     .expect("a client tool the interpreter may call must be callable");
@@ -1111,25 +1049,25 @@ fn start_preview_text(code: &str) -> String {
 
 #[test]
 fn start_preview_contains_numbered_script_lines() {
-    let text = start_preview_text("print('a')\nprint('b')");
-    assert!(text.contains("1 print('a')"), "got: {text}");
-    assert!(text.contains("2 print('b')"), "got: {text}");
+    let text = start_preview_text("console.log('a')\nconsole.log('b')");
+    assert!(text.contains("1 console.log('a')"), "got: {text}");
+    assert!(text.contains("2 console.log('b')"), "got: {text}");
 }
 
 #[test_case::test_case(MAX_SCRIPT_LINES, false ; "at_cap_shows_all_lines_without_notice")]
 #[test_case::test_case(MAX_SCRIPT_LINES + 1, true ; "over_cap_hides_excess_with_notice")]
 fn start_preview_caps_script_at_max_lines(total: usize, truncated: bool) {
     let code: String = (1..=total)
-        .map(|i| format!("print({i})"))
+        .map(|i| format!("console.log({i})"))
         .collect::<Vec<_>>()
         .join("\n");
     let text = start_preview_text(&code);
     assert!(
-        text.contains(&format!("print({MAX_SCRIPT_LINES})")),
+        text.contains(&format!("console.log({MAX_SCRIPT_LINES})")),
         "line at the cap must be visible"
     );
     assert!(
-        !text.contains(&format!("print({})", MAX_SCRIPT_LINES + 1)),
+        !text.contains(&format!("console.log({})", MAX_SCRIPT_LINES + 1)),
         "line beyond the cap must be hidden"
     );
     assert_eq!(
@@ -1166,7 +1104,7 @@ fn sandbox_calls_record_state_for_compact_children() {
     let (reg, _host) = setup();
     let inv = parse_code(
         &reg,
-        "ok, bad = await gather(interp_echo(msg='hi'), interp_fail())",
+        "const [ok, bad] = await gather(interp_echo({ msg: 'hi' }), interp_fail())",
     );
     let (ctx, _rx) = event_ctx(&reg);
     let result = runtime().block_on(inv.execute(&ctx));
@@ -1194,7 +1132,10 @@ fn sandbox_calls_record_state_for_compact_children() {
 #[test]
 fn sandbox_call_state_survives_a_script_error() {
     let (reg, _host) = setup();
-    let inv = parse_code(&reg, "await interp_echo(msg='hi')\nprint(boom_undefined)");
+    let inv = parse_code(
+        &reg,
+        "await interp_echo({ msg: 'hi' });\nconsole.log(boom_undefined)",
+    );
     let (ctx, _rx) = event_ctx(&reg);
     let result = runtime().block_on(inv.execute(&ctx));
     let state = result.error_state.expect("error state saved");
@@ -1208,20 +1149,23 @@ fn sandbox_call_state_survives_a_script_error() {
 #[test]
 fn handler_renders_script_when_start_never_ran() {
     let (reg, _host) = setup();
-    let inv = parse_code(&reg, "print('hi')");
+    let inv = parse_code(&reg, "console.log('hi')");
     let (ctx, mut rx) = event_ctx(&reg);
     runtime()
         .block_on(inv.execute(&ctx))
         .output
         .expect("execute ok");
     let text = final_body_text(&mut rx);
-    assert!(text.contains("1 print('hi')"), "script section: {text}");
+    assert!(
+        text.contains("1 console.log('hi')"),
+        "script section: {text}"
+    );
     assert!(text.contains("\nhi"), "interpreter output below: {text}");
 }
 
 /// A regression here shows phantom numbered lines, or crashes `start`, which
 /// silently swallows the preview since start errors are only logged.
-#[test_case::test_case("print('a')\n\n\n" ; "trailing_newlines")]
+#[test_case::test_case("console.log('a')\n\n\n" ; "trailing_newlines")]
 #[test_case::test_case("" ; "empty_code")]
 fn start_preview_renders_single_line(code: &str) {
     let text = start_preview_text(code);
@@ -1236,7 +1180,7 @@ fn start_preview_renders_single_line(code: &str) {
 #[test]
 fn handler_error_keeps_script_and_drops_waiting_notice() {
     let (reg, _host) = setup();
-    let inv = parse_code(&reg, "print(boom_undefined)");
+    let inv = parse_code(&reg, "console.log(boom_undefined)");
     let (ctx, mut rx) = event_ctx(&reg);
     let err = runtime()
         .block_on(inv.execute(&ctx))
@@ -1245,7 +1189,7 @@ fn handler_error_keeps_script_and_drops_waiting_notice() {
     let text = final_body_text(&mut rx);
 
     assert!(
-        text.contains("1 print(boom_undefined)"),
+        text.contains("1 console.log(boom_undefined)"),
         "script header must survive the error path: {text}"
     );
     let exception = err.trim_end().lines().last().unwrap();
@@ -1303,14 +1247,14 @@ fn restore_lines_with(code: &str, output: &str, is_error: bool, clicks: Vec<usiz
 }
 
 fn restore_lines(output: &str, is_error: bool) -> Vec<String> {
-    restore_lines_with("print('x')", output, is_error, Vec::new())
+    restore_lines_with("console.log('x')", output, is_error, Vec::new())
 }
 
 #[test_case::test_case("out1\nout2", false, &["out1", "out2"] ; "output_lines_below_divider")]
 #[test_case::test_case("boom", true, &["boom"] ; "error_output_below_divider")]
 #[test_case::test_case("(no output)", false, &["No output"] ; "no_output_marker_renders_label")]
 fn restore_body_is_script_divider_output(output: &str, is_error: bool, tail: &[&str]) {
-    let mut expected = vec!["1 print('x')".to_owned(), DIVIDER_LINE.to_owned()];
+    let mut expected = vec!["1 console.log('x')".to_owned(), DIVIDER_LINE.to_owned()];
     expected.extend(tail.iter().map(|s| (*s).to_owned()));
     assert_eq!(restore_lines(output, is_error), expected);
 }
@@ -1325,11 +1269,12 @@ fn restore_with_call_state_keeps_the_body() {
             { "tool": "interp_fail", "status": "error", "duration_ms": 3 },
         ]
     });
-    let lines = restore_lines_with_state("print('x')", "out1", false, Vec::new(), Some(state));
+    let lines =
+        restore_lines_with_state("console.log('x')", "out1", false, Vec::new(), Some(state));
     assert_eq!(
         lines,
         vec![
-            "1 print('x')".to_owned(),
+            "1 console.log('x')".to_owned(),
             DIVIDER_LINE.to_owned(),
             "out1".to_owned()
         ]
@@ -1342,13 +1287,13 @@ fn restore_with_call_state_keeps_the_body() {
 fn restore_expanded_shows_full_script_beyond_cap() {
     let over = MAX_SCRIPT_LINES + 1;
     let code: String = (1..=over)
-        .map(|i| format!("print({i})"))
+        .map(|i| format!("console.log({i})"))
         .collect::<Vec<_>>()
         .join("\n");
     let lines = restore_lines_with(&code, "out1", false, vec![0]);
     let text = lines.join("\n");
     assert!(
-        text.contains(&format!("print({over})")),
+        text.contains(&format!("console.log({over})")),
         "expanded restore must show lines beyond the cap"
     );
     assert!(
@@ -1394,17 +1339,17 @@ fn mcp_parameter_and_function_keywords_are_bidirectionally_converted() {
     });
 
     let code = r#"
-res = await engram.brain_supersede(
-    from_="source_doc",
-    to="dest_doc",
-    target_branch="feature",
-    user_id="user_42",
-    text_="already_has_underscore"
-)
-print("ENGRAM_RES:" + res)
+const res = await engram.brain_supersede({
+    from: "source_doc",
+    to: "dest_doc",
+    "target-branch": "feature",
+    user_id: "user_42",
+    text_: "already_has_underscore"
+});
+console.log("ENGRAM_RES:" + res);
 
-res2 = await srv.import_(from_="import_source")
-print("SRV_RES:" + res2)
+const res2 = await srv.import_({ from: "import_source" });
+console.log("SRV_RES:" + res2);
 "#;
     let out = exec_code(&reg, &ctx, code).expect("script must execute successfully");
 
@@ -1477,13 +1422,14 @@ fn library_help_formats_keyword_and_hyphen_signatures() {
         .expect("library_help must succeed");
 
         assert!(
-            help.contains("async def import_("),
+            help.contains("async function import_("),
             "signature must use import_, got: {help}"
         );
         assert!(
-            help.contains("from_: str"),
-            "parameter must be from_, got: {help}"
+            help.contains("from?: string"),
+            "parameter stays from, got: {help}"
         );
+        assert!(!help.contains("from_"), "got: {help}");
     }
 
     let engram_help = run_tool(
@@ -1497,53 +1443,34 @@ fn library_help_formats_keyword_and_hyphen_signatures() {
     )
     .expect("library_help must succeed");
 
-    assert!(engram_help.contains("from_: str,"));
-    assert!(engram_help.contains("target_branch: str = None,"));
-    assert!(engram_help.contains("- from_ (str, required): Source path"));
-    assert!(engram_help.contains("- target_branch (str, optional)"));
+    assert!(engram_help.contains("from: string,"));
+    assert!(engram_help.contains("target-branch?: string,"));
+    assert!(engram_help.contains("- from (string, required): Source path"));
+    assert!(engram_help.contains("- target-branch (string, optional)"));
 }
 
-const JS_UNKNOWN_ENGINE_ERR: &str = "plugins.code_execution.engine: unknown value";
+const UNKNOWN_OPTION_ERR: &str = "unknown option \"engine\" for plugins.code_execution";
 const JS_SANDBOX_HEADER: &str = "Execute JavaScript in an embedded QuickJS sandbox";
 const JS_IMPORT_HINT_SUBSTR: &str = "ES module `import` statements are not supported";
 const JS_OBJECT_KEY_HINT_SUBSTR: &str = "explicit `key: value` pairs for every argument";
 const JS_TRIPLE_QUOTE_HINT_SUBSTR: &str = "Python triple-quoted strings";
 
-fn setup_js_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let mut opts = serde_json::Map::new();
-    opts.insert("engine".into(), serde_json::json!("js"));
-    host.load_source_with_opts("code_execution", CODE_EXECUTION_SRC, opts)
-        .expect("code_execution with js engine should load");
-    host.load_source("library_help", LIBRARY_HELP_SRC)
-        .expect("library_help should load");
-    host.load_source("policy_fixtures", &fixture_plugin())
-        .expect("fixture plugin should load");
-    (reg, host)
-}
-
-fn setup_js() -> (Arc<ToolRegistry>, PluginHost) {
-    setup_js_with(Arc::new(ToolRegistry::new()))
-}
-
-#[test]
-fn js_engine_rejects_unknown_value() {
+#[test_case::test_case("js" ; "js")]
+#[test_case::test_case("ruby" ; "ruby")]
+fn engine_option_is_unknown(engine: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(reg).unwrap();
     let mut opts = serde_json::Map::new();
-    opts.insert("engine".into(), serde_json::json!("ruby"));
+    opts.insert("engine".into(), serde_json::json!(engine));
     let err = host
         .load_source_with_opts("code_execution", CODE_EXECUTION_SRC, opts)
-        .expect_err("unknown engine must fail plugin load");
-    assert!(
-        err.to_string().contains(JS_UNKNOWN_ENGINE_ERR),
-        "got: {err}"
-    );
+        .expect_err("an engine option must fail plugin load");
+    assert!(err.to_string().contains(UNKNOWN_OPTION_ERR), "got: {err}");
 }
 
 #[test]
-fn js_engine_describes_js_sandbox_and_signatures() {
-    let (reg, _host) = setup_js();
+fn describe_names_the_js_sandbox_and_signatures() {
+    let (reg, _host) = setup();
     let desc = describe(&reg, &ToolFilter::All, ToolAudience::MAIN, false);
     assert!(desc.contains(JS_SANDBOX_HEADER), "got: {desc}");
     assert!(
@@ -1557,8 +1484,8 @@ fn js_engine_describes_js_sandbox_and_signatures() {
 }
 
 #[test]
-fn js_engine_calls_tools_and_gathers_concurrently() {
-    let (reg, _host) = setup_js();
+fn calls_tools_and_gathers_concurrently() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |_| {});
 
     let out = run_tool(
@@ -1586,8 +1513,8 @@ fn js_engine_calls_tools_and_gathers_concurrently() {
 }
 
 #[test]
-fn js_engine_mcp_namespace_and_library_help() {
-    let (reg, _host) = setup_js();
+fn mcp_namespace_and_library_help() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |ctx| {
         ctx.mcp = Some(echo_session(&[(
             "engram.brain-supersede",
@@ -1638,8 +1565,8 @@ fn js_engine_mcp_namespace_and_library_help() {
 }
 
 #[test]
-fn js_engine_mcp_output_schema_returns_object() {
-    let (reg, _host) = setup_js();
+fn mcp_output_schema_module_returns_object() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |ctx| ctx.mcp = Some(output_schema_session()));
     let out = run_tool(
         &reg,
@@ -1666,12 +1593,10 @@ fn js_engine_mcp_output_schema_returns_object() {
 }
 
 #[test]
-fn js_engine_fs_routes_through_file_tools_and_respects_hooks() {
+fn fs_routes_through_file_tools_and_respects_hooks() {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let mut opts = serde_json::Map::new();
-    opts.insert("engine".into(), serde_json::json!("js"));
-    host.load_source_with_opts("code_execution", CODE_EXECUTION_SRC, opts)
+    host.load_source("code_execution", CODE_EXECUTION_SRC)
         .unwrap();
     host.load_source("read", include_str!("../../plugins/read/init.lua"))
         .unwrap();
@@ -1723,8 +1648,8 @@ fn js_engine_fs_routes_through_file_tools_and_respects_hooks() {
 }
 
 #[test]
-fn js_engine_error_hints_for_import_and_promise_all() {
-    let (reg, _host) = setup_js();
+fn error_hints_for_import_and_promise_all() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |_| {});
 
     let import_err = run_tool(
@@ -1793,12 +1718,12 @@ fn js_engine_error_hints_for_import_and_promise_all() {
     false
     ; "unrelated_block_syntax_error"
 )]
-fn js_engine_object_key_and_import_hint_precision(
+fn object_key_and_import_hint_precision(
     code: &str,
     expect_obj_hint: bool,
     expect_import_hint: bool,
 ) {
-    let (reg, _host) = setup_js();
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |_| {});
 
     let err = exec_code(&reg, &ctx, code).expect_err("invalid JS syntax must fail");
@@ -1816,8 +1741,8 @@ fn js_engine_object_key_and_import_hint_precision(
 
 #[test_case::test_case("const items = [['''','''']];" ; "single_triple_quotes")]
 #[test_case::test_case(r#"const s = """hello""";"# ; "double_triple_quotes")]
-fn js_engine_triple_quote_emits_hint(code: &str) {
-    let (reg, _host) = setup_js();
+fn triple_quote_emits_hint(code: &str) {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, |_| {});
 
     let err = exec_code(&reg, &ctx, code).expect_err("triple quotes in JS must fail");
@@ -1829,8 +1754,8 @@ fn js_engine_triple_quote_emits_hint(code: &str) {
 }
 
 #[test]
-fn js_engine_syntax_error_does_not_emit_mcp_call_hint() {
-    let (reg, _host) = setup_js();
+fn syntax_error_does_not_emit_mcp_call_hint() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
 
     let syntax_err = run_tool(
@@ -1881,8 +1806,8 @@ const JS_MISSING_GLOBAL_HINT_SUBSTR: &str = "is not available in this minimal Qu
     "ReferenceError: URL is not defined"
     ; "reference_error_url_with_mcp_call"
 )]
-fn js_non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
-    let (reg, _host) = setup_js();
+fn non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
 
     let err = exec_code(&reg, &ctx, code).expect_err("script must fail");
@@ -1898,8 +1823,8 @@ fn js_non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
 #[test_case::test_case("Buffer.from('hi');", "`Buffer`" ; "buffer")]
 #[test_case::test_case("await fetch('https://example.com');", "`fetch`" ; "fetch")]
 #[test_case::test_case("setTimeout(() => {}, 10);", "`setTimeout`" ; "set_timeout")]
-fn js_missing_web_global_emits_quickjs_hint(code: &str, expected_global: &str) {
-    let (reg, _host) = setup_js();
+fn missing_web_global_emits_quickjs_hint(code: &str, expected_global: &str) {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
 
     let err = exec_code(&reg, &ctx, code).expect_err("missing global must fail");
@@ -1926,8 +1851,8 @@ fn js_missing_web_global_emits_quickjs_hint(code: &str, expected_global: &str) {
     "library_help({ library_name: \"srv\", function_name: \"nonexistent\" })"
     ; "unknown_mcp_method_typeerror_with_top_level_return"
 )]
-fn js_mcp_errors_still_emit_targeted_mcp_hint(code: &str, expected_help: &str) {
-    let (reg, _host) = setup_js();
+fn mcp_errors_still_emit_targeted_mcp_hint(code: &str, expected_help: &str) {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
 
     let err = exec_code(&reg, &ctx, code).expect_err("MCP failure must fail");
@@ -1975,8 +1900,8 @@ const BROWSE_ERR_HOOK: &str = r#"maki.api.set_slot("tool.browse__execute.input",
     true
     ; "schema_invalid_params_still_hints"
 )]
-fn js_mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: bool) {
-    let (reg, host) = setup_js();
+fn mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: bool) {
+    let (reg, host) = setup();
     host.load_source("browse_err_hook", BROWSE_ERR_HOOK)
         .expect("browse error hook should load");
     let ctx = shaped_ctx(&reg, with_mcp(BROWSE_EXECUTE_TOOL));
@@ -1996,8 +1921,8 @@ fn js_mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: boo
 const JS_EXISTS_HINT_SUBSTR: &str = "Use `fs.existsSync(path)`";
 
 #[test]
-fn js_read_path_not_found_emits_exists_sync_hint() {
-    let (reg, host) = setup_js();
+fn read_path_not_found_emits_exists_sync_hint() {
+    let (reg, host) = setup();
     host.load_source("read", include_str!("../../plugins/read/init.lua"))
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -2013,8 +1938,8 @@ fn js_read_path_not_found_emits_exists_sync_hint() {
 }
 
 #[test]
-fn js_error_emits_at_most_one_hint_by_priority() {
-    let (reg, _host) = setup_js();
+fn error_emits_at_most_one_hint_by_priority() {
+    let (reg, _host) = setup();
     let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
 
     // Promise.all + missing object key: object-key syntax hint wins, GATHER_HINT is suppressed.
@@ -2071,16 +1996,16 @@ fn js_error_emits_at_most_one_hint_by_priority() {
 }
 
 #[test_case::test_case(
-    "await interp_fail()\nawait srv.fetch_issue()",
+    "await interp_fail();\nawait srv.fetch_issue({});",
     FAIL_MSG
-    ; "python_builtin_tool_failure_with_mcp_call"
+    ; "builtin_tool_failure_with_mcp_call"
 )]
 #[test_case::test_case(
-    "doc = 'srv.fetch_issue'\n_ = 1 + 'a'",
+    "const doc = 'srv.fetch_issue';\nnull.foo;",
     "TypeError"
-    ; "python_script_typeerror_with_mcp_text"
+    ; "script_typeerror_with_mcp_text"
 )]
-fn python_non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
+fn script_non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
     let err =
         run_code_with(code, with_mcp(MCP_TOOL_QUALIFIED)).expect_err("non-MCP error must fail");
     assert!(err.contains(expected_err), "got: {err}");
@@ -2102,7 +2027,7 @@ fn output_past_the_budget_names_the_log_and_the_read_offset() {
     let session = maki_storage::id::MakiId::generate();
     let call_id = "toolu_overflow".to_owned();
     let code = format!(
-        "for i in range({OUTPUT_LINES}): print('{LINE_TEXT}' + str(i).zfill(4))"
+        "for (let i = 0; i < {OUTPUT_LINES}; i++) console.log('{LINE_TEXT}' + String(i).padStart(4, '0'))"
     );
 
     let out = run_code_with(&code, |ctx| {
@@ -2127,7 +2052,11 @@ fn output_past_the_budget_names_the_log_and_the_read_offset() {
 
     let log = std::fs::read_to_string(log_path).expect("the log holds the whole output");
     let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines.len(), OUTPUT_LINES, "every printed line reaches the log");
+    assert_eq!(
+        lines.len(),
+        OUTPUT_LINES,
+        "every printed line reaches the log"
+    );
     let recovered = lines[offset - 1];
     assert!(
         !out.contains(recovered),

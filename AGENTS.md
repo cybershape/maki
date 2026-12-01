@@ -53,7 +53,7 @@ Rust workspace, key crates in root dir:
 - maki-ui: Uses ratatui for an interactive UI (elm like architecture)
 - maki-providers: Integration with LLM providers via APIs (e.g. Anthropic, Z.AI, xAI)
 - maki-agent: An async agent loop that runs on tokio
-- maki-interpreter: code_execution tool implementation using pydantic/monty (a minimal python sandbox)
+- maki-interpreter: code_execution tool implementation using QuickJS-NG (a JavaScript sandbox)
 - maki-storage: Persistent state across runs (e.g. sessions, auth)
 - maki-config: User config
 - maki-lua: Lua plugin system (API mirrored from neovim for plugin compatibility), built-in plugins in ./plugins dir

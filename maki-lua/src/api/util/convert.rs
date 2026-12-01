@@ -168,7 +168,7 @@ impl Luanil {
 /// fields, provider tables), where `if opts.limit then` must keep working.
 /// Use [`json_to_lua_exact`] for JSON a plugin may hand back to the host.
 ///
-/// Converts by hand rather than with mlua's `to_value`: monty turns on
+/// Converts by hand rather than with mlua's `to_value`: a dependency turns on
 /// serde_json's `arbitrary_precision` feature for the whole workspace, and with
 /// it a number serializes as a little tagged struct instead of a plain scalar,
 /// so plugins would get a Lua table where they asked for a number.
