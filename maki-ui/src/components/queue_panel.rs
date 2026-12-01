@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
 const ELLIPSIS: &str = "...";
 const QUEUE_LABEL: &str = " Queue ";
@@ -84,8 +84,7 @@ fn render(
         ])
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(if focus.is_some() {
             theme::current().queue_delete
