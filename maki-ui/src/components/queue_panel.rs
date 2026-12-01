@@ -30,6 +30,20 @@ pub fn height(queue_len: usize) -> u16 {
 }
 
 pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option<usize>) {
+    render(frame, area, entries, focus, true);
+}
+
+pub(crate) fn preview(frame: &mut Frame, area: Rect, entries: &[QueueEntry]) {
+    render(frame, area, entries, None, false);
+}
+
+fn render(
+    frame: &mut Frame,
+    area: Rect,
+    entries: &[QueueEntry],
+    focus: Option<usize>,
+    editable: bool,
+) {
     if entries.is_empty() {
         return;
     }
@@ -56,7 +70,9 @@ pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option
         QUEUE_LABEL
     };
 
-    let right_hint = if entries.first().is_some_and(|e| e.is_steer) {
+    let right_hint = if !editable {
+        Line::default()
+    } else if entries.first().is_some_and(|e| e.is_steer) {
         crate::components::hint_footer(&[
             (key::POP_QUEUE.label, "edit"),
             (key::QUEUE.label, "queue"),

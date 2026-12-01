@@ -43,6 +43,7 @@ mod event_loop;
 mod input;
 mod present;
 mod terminal;
+pub use terminal::TaskStatusReporter;
 mod terminal_image;
 
 use std::time::Instant;

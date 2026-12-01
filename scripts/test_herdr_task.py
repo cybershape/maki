@@ -46,20 +46,28 @@ def call(name, call_id, args):
                 ('function_call_arguments.delta', {'delta': json.dumps(args)})])
 
 
-def rpc(env, method, params):
+def request(stream, index, method, params):
+    message = {'jsonrpc': '2.0', 'id': index, 'method': method, 'params': params}
+    stream.write(json.dumps(message).encode() + b'\n')
+    stream.flush()
+    reply = json.loads(stream.readline())
+    require(reply.get('id') == index and 'result' in reply, reply)
+    return reply['result']
+
+
+@contextmanager
+def core_stream(env, timeout=5):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(5)
+        conn.settimeout(timeout)
         conn.connect(env['HC_SOCKET'])
         with conn.makefile('rwb') as stream:
-            for index, (request_method, request_params) in enumerate([
-                ('hello', {'generation': 1, 'framed': False}), (method, params)
-            ], start=1):
-                request = {'jsonrpc': '2.0', 'id': index, 'method': request_method, 'params': request_params}
-                stream.write(json.dumps(request).encode() + b'\n')
-                stream.flush()
-                reply = json.loads(stream.readline())
-                require(reply.get('id') == index and 'result' in reply, reply)
-    return reply['result']
+            request(stream, 1, 'hello', {'generation': 1, 'framed': False})
+            yield stream
+
+
+def rpc(env, method, params):
+    with core_stream(env) as stream:
+        return request(stream, 2, method, params)
 
 
 class Scenario:
@@ -113,6 +121,7 @@ class Scenario:
             terminals = [t for t in snapshot if t['state'] == 'live' and t['argv'][:2] == [str(self.binary), '--herdr-task']
                          and rpc(self.env, 'doc.get', {'name': t['argv'][2] + '-q'})['value']['input']['name'] == name]
             require(len(terminals) == 1, f'{name} worker missing or duplicated: {snapshot}')
+        require(not {'write', 'edit'} & tools, ('research child received write access', tools))
         if name == 'Fault':
             if 'call_fault_result' in results:
                 return None
@@ -122,14 +131,18 @@ class Scenario:
             if 'call_shape_result' in results:
                 require('Output recorded.' in results['call_shape_result'], results['call_shape_result'])
                 return text('schema call complete')
+            if self.children.count(name) == 1:
+                return text('fixture initial reply without a structured result')
+            require(any('structured_output' in prompt and 'Child marker' not in prompt for prompt in prompts),
+                    'missing structured-output follow-up')
             return call('structured_output', 'call_shape_result', {'answer': 42})
         return text(TEXT)
 
     def verify(self, parent):
         require(parent['result'] == DONE and not parent['is_error'], parent)
-        require(self.children == ['Text', 'Shape', 'Shape', 'Fault', 'Fault'], self.children)
-        require(parent['num_turns'] == 5 and parent['total_cost_usd'] == 9 * TURN_USD, parent)
-        require(parent['usage']['input_tokens'] == 9 * 12 and parent['usage']['output_tokens'] == 9 * 5, parent)
+        require(self.children == ['Text', 'Shape', 'Shape', 'Shape', 'Fault', 'Fault'], self.children)
+        require(parent['num_turns'] == 5 and parent['total_cost_usd'] == 10 * TURN_USD, parent)
+        require(parent['usage']['input_tokens'] == 10 * 12 and parent['usage']['output_tokens'] == 10 * 5, parent)
         outputs = {k: v.split('\n\n', 1)[-1] if v.startswith('[Could not start in the background') else v
                    for k, v in self.outputs.items()}
         require(outputs['Text'] == TEXT, outputs['Text'])
@@ -148,7 +161,7 @@ class Scenario:
             name = request['input']['name']
             names.append(name)
             session, call_id = request['session_id'].encode(), request['call_id'].encode()
-            digest = hashlib.sha256(len(session).to_bytes(8) + session + call_id).hexdigest()[:26]
+            digest = hashlib.sha256(len(session).to_bytes(8, 'big') + session + call_id).hexdigest()[:26]
             require(base == digest and request['session_id'] == parent['session_id'], (base, request['session_id']))
             require(name in expected and request['delegation'], request['input'])
             result = rpc(self.env, 'doc.get', {'name': base + '-r'})['value']

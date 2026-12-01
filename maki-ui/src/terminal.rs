@@ -26,6 +26,7 @@ use crossterm::event::{
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use maki_agent::TaskEnd;
 use maki_config::NotificationMethod;
 use maki_lua::{CursorShape, CursorStyle};
 use ratatui_image::picker::ProtocolType;
@@ -61,7 +62,9 @@ static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
 
-pub(crate) struct TerminalGuard;
+pub(crate) struct TerminalGuard {
+    clear_status_on_drop: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalMux {
@@ -356,6 +359,52 @@ impl ProgramState {
     }
 }
 
+pub struct TaskStatusReporter {
+    title: String,
+    reporter: ProgramStatusReporter,
+}
+
+impl TaskStatusReporter {
+    pub fn new(name: &str, description: &str) -> Self {
+        let mut status = Self {
+            title: format!("{name}: {description}"),
+            reporter: ProgramStatusReporter::new(),
+        };
+        status.permission_pending(false);
+        status
+    }
+
+    pub fn permission_pending(&mut self, pending: bool) {
+        self.report(if pending {
+            ProgramState::Blocked(BlockedKind::Permission)
+        } else {
+            ProgramState::Working
+        });
+    }
+
+    pub fn finish(mut self, outcome: TaskEnd) {
+        self.report(match outcome {
+            TaskEnd::Finished => ProgramState::Done,
+            TaskEnd::Failed | TaskEnd::Lost => ProgramState::Error,
+            TaskEnd::Cancelled => ProgramState::Idle,
+        });
+    }
+
+    fn report(&mut self, state: ProgramState) {
+        if let Err(error) = self.reporter.report(state, &self.title) {
+            tracing::debug!(%error, ?state, "failed to report task status");
+        }
+    }
+}
+
+impl Drop for TaskStatusReporter {
+    fn drop(&mut self) {
+        if let Err(error) = self.reporter.clear() {
+            tracing::debug!(%error, "failed to clear task status");
+        }
+    }
+}
+
 struct ProgramStatusReport {
     state: ProgramState,
     title: String,
@@ -594,17 +643,31 @@ impl TerminalGuard {
         enable_focus_change();
         push_keyboard_enhancement();
         stderr::mute(max_log_bytes);
-        Ok((Self, terminal))
+        Ok((
+            Self {
+                clear_status_on_drop: true,
+            },
+            terminal,
+        ))
+    }
+
+    pub(crate) fn init_for_task(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
+        let (mut guard, terminal) = Self::init(max_log_bytes)?;
+        // The worker reports its outcome after leaving the UI and clears its own record.
+        guard.clear_status_on_drop = false;
+        Ok((guard, terminal))
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
-        crate::program_status::emit_program_status(
-            &crate::program_status::ProgramStatusReport::clear(None),
-        )
-        .ok();
+        if self.clear_status_on_drop {
+            crate::program_status::emit_program_status(
+                &crate::program_status::ProgramStatusReport::clear(None),
+            )
+            .ok();
+        }
         pop_terminal_modes();
         stderr::unmute();
         ratatui::restore();

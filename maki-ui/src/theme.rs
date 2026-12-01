@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, Guard};
 use maki_agent::SpanColor;
+use maki_config::ThemePair;
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
 use ratatui::style::{Color, Modifier, Style};
@@ -296,6 +297,11 @@ pub fn set(theme: Theme) {
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn apply_configured(pair: &ThemePair) -> Result<(), String> {
+    let name = pair.name(appearance::background() == Some(appearance::Background::Light));
+    load_by_name(name).map(set)
 }
 
 pub fn load_by_name(name: &str) -> Result<Theme, String> {

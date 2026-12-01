@@ -220,7 +220,7 @@ impl Chat {
         self.pending_turn_usage = Some(usage);
     }
 
-    pub(crate) fn set_restore_channel(&mut self, event_tx: Option<maki_agent::EventSender>) {
+    pub fn set_restore_channel(&mut self, event_tx: Option<maki_agent::EventSender>) {
         self.messages_panel.set_restore_channel(event_tx);
     }
 

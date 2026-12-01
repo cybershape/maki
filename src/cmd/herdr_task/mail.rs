@@ -101,6 +101,7 @@ impl Mail {
         &mut self,
         control: &SessionControl,
         opts: RequestOptions,
+        mode: &AgentMode,
     ) -> Result<bool> {
         let mut changed = !self.ready;
         self.ready = true;
@@ -126,7 +127,7 @@ impl Mail {
                     };
                     let mut message = AgentInput::from_defaults(
                         input.text,
-                        AgentMode::Build,
+                        mode.clone(),
                         input.images,
                         Default::default(),
                         source,
@@ -214,24 +215,25 @@ pub(super) async fn next(core: &Core, key: &str, version: u64) -> Result<Documen
 mod tests {
     use super::Mail;
     use maki_agent::herdr::Document;
-    use maki_agent::{Cutter, EndReason, SessionControl};
+    use maki_agent::{AgentMode, Cutter, EndReason, SessionControl};
     use maki_providers::Message;
     use serde_json::json;
 
-    #[test]
-    fn repeated_delivery_after_ack_removes_only_acknowledged_reports() {
+    #[tokio::test]
+    async fn repeated_delivery_after_ack_removes_only_acknowledged_reports() {
         const NAME: &str = "Lynx";
         const PREFIX: &str = "[Report from Lynx]\n";
         const GUIDANCE: &str = "read the log";
         let mut mail = Mail::new("task", "session".into(), NAME.into());
         let event = json!({"seq":1,"kind":"interrupt","text":GUIDANCE,"source":"tui"});
         let control = SessionControl::default();
+        let mode = AgentMode::Plan("plan.md".into());
         mail.receive(Document {
             value: json!({"ack":0,"events":[event]}),
             version: 1,
         })
         .unwrap();
-        assert!(mail.deliver(&control, Default::default()).unwrap());
+        assert!(mail.deliver(&control, Default::default(), &mode).unwrap());
         assert_eq!(control.texts(), [GUIDANCE]);
         let notices =
             ["first", "second"].map(|text| Message::observation(format!("{PREFIX}{text}")));
@@ -243,8 +245,9 @@ mod tests {
             })
             .unwrap()
         );
-        assert!(mail.deliver(&control, Default::default()).unwrap());
+        assert!(mail.deliver(&control, Default::default(), &mode).unwrap());
         assert_eq!(control.texts(), [GUIDANCE]);
+        assert_eq!(control.next_delivery().await.0.mode, mode);
         assert_eq!(mail.ack, 2);
         assert_eq!(control.ended(), Some(EndReason::Stopped(Cutter::Parent)));
         assert_eq!(mail.reports.len(), 1);

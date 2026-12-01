@@ -5,10 +5,13 @@ use super::keybindings::key;
 use super::modal::Modal;
 use super::scrollbar::render_vertical_scrollbar;
 use super::tool_display::resolve_span_style;
+use super::tool_group::extract_batch_child_output;
 use super::{
     CompactDetail, GroupThinkingEntry, GroupToolEntry, ModalScroll, Overlay, ToolStatus,
     hint_footer,
 };
+use super::{DisplayRole, GroupEntry};
+use crate::chat::Chat;
 use crate::highlight;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -60,6 +63,69 @@ pub struct CompactDetailModal {
 }
 
 impl CompactDetailModal {
+    pub(crate) fn open_target(&mut self, chat: &mut Chat, target: CompactTarget) {
+        let Some(msg) = chat
+            .messages()
+            .iter()
+            .rfind(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if g.id == target.group_id))
+        else {
+            return;
+        };
+        let DisplayRole::ToolGroup(group) = &msg.role else {
+            return;
+        };
+
+        let mut items = Vec::new();
+        let mut selected_idx = 0;
+
+        for (e_idx, entry) in group.entries.iter().enumerate() {
+            match entry {
+                GroupEntry::Tool(tool) => {
+                    let tool_idx = items.len();
+                    if e_idx == target.entry && target.child.is_none() {
+                        selected_idx = tool_idx;
+                    }
+                    items.push(Shown::Tool(tool.clone()));
+
+                    for (c_idx, child) in tool.children.iter().enumerate() {
+                        let child_target_idx = items.len();
+                        if e_idx == target.entry && target.child == Some(c_idx) {
+                            selected_idx = child_target_idx;
+                        }
+                        let mut child_entry = child.clone();
+                        if child_entry.detail.is_none()
+                            && let Some(parent_detail) = &tool.detail
+                        {
+                            let child_output = parent_detail.output.as_ref().and_then(|out| {
+                                extract_batch_child_output(&out.as_display_text(), c_idx)
+                            });
+                            if let Some(out_str) = child_output {
+                                child_entry.detail = Some(CompactDetail {
+                                    raw_input: child_entry.raw_input.clone(),
+                                    output: Some(Arc::new(ToolOutput::Plain(out_str.into()))),
+                                    ..CompactDetail::default()
+                                });
+                            }
+                        }
+                        items.push(Shown::Tool(Box::new(child_entry)));
+                    }
+                }
+                GroupEntry::Thinking(thinking) => {
+                    let thinking_idx = items.len();
+                    if e_idx == target.entry && target.child.is_none() {
+                        selected_idx = thinking_idx;
+                    }
+                    items.push(Shown::Thinking(thinking.clone()));
+                }
+            }
+        }
+
+        if !items.is_empty() {
+            chat.set_hovered_compact(None);
+            self.open_group(items, selected_idx);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             items: Vec::new(),

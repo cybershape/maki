@@ -10,7 +10,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::{BackgroundFor, FileAccess, ToolInvocation, ToolLive, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CancelToken, Cutter, EndReason, EventSender, McpSession,
-    ModelSlot, RunLedger, SessionControl, SessionMailbox, ToolFilter, ToolOutputLines, agent, mcp,
+    ModelSlot, RunLedger, SessionControl, SessionMailbox, TaskEnd, ToolFilter, ToolOutputLines,
+    agent, mcp,
 };
 use maki_config::project::{self, TrustMode};
 use maki_config::{Effect, PermissionRule, ProjectConfig, ToolKey};
@@ -19,7 +20,8 @@ use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
 use maki_providers::{Model, RequestOptions, Timeouts, provider};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredThinking;
-use maki_ui::TaskTerminalEvent;
+use maki_ui::chat::Chat;
+use maki_ui::{TaskStatusReporter, TaskTerminalEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -116,8 +118,10 @@ async fn execute(
     core: &Core,
     base: &str,
     value: Value,
+    request: Request,
     ledger: Arc<RunLedger>,
-) -> Result<(&'static str, String)> {
+    status: &mut TaskStatusReporter,
+) -> Result<(TaskEnd, String)> {
     let Request {
         session_id,
         call_id,
@@ -126,7 +130,7 @@ async fn execute(
         prompt,
         input,
         delegation,
-    } = serde_json::from_value(value.clone()).context("invalid delegated task")?;
+    } = request;
     let id: SessionRef = session_id.parse()?;
     let mode = delegation.mode()?;
     let opts = RequestOptions {
@@ -182,6 +186,13 @@ async fn execute(
     } else {
         None
     };
+    let mut chat = Chat::new(
+        id.id(),
+        Some(&call_id),
+        format!("{} · {} · {}", input.name, input.description, model_spec),
+        config.ui.clone(),
+        host.event_handle(),
+    );
     let mailbox = SessionMailbox::register(id.id());
     let seed = mailbox.publish_seed(AgentSeed::new(
         id,
@@ -214,6 +225,7 @@ async fn execute(
     ctx.tool_filter = Arc::new(allowed);
     ctx.tool_use_id = Some(call_id.clone());
     ctx.event_tx = EventSender::new(events, 1);
+    chat.set_restore_channel(Some(ctx.event_tx.clone()));
     ctx.prompt_slots = Arc::new(
         host.event_handle()
             .collect_prompt_slots(Some(&session_id))
@@ -221,9 +233,15 @@ async fn execute(
     );
     // The child session creates its own answer channel when the host can ask.
     ctx.user_response_rx = can_ask.then(|| Arc::new(Mutex::new(unbounded_channel().1)));
-    let title = format!("{} · {} · {}", input.name, input.description, model_spec);
     let (screen, ui_events) = unbounded_channel();
-    let ui = maki_ui::interact_with_task(&title, &prompt, ui_events, config.storage.max_log_bytes);
+    let ui = maki_ui::interact_with_task(
+        chat,
+        &prompt,
+        ui_events,
+        config.storage.max_log_bytes,
+        &config.ui,
+        status,
+    );
     let inbox_key = format!("{base}-i");
     let snapshot = core.get(&inbox_key).await.map_err(|e| eyre!(e))?;
     let invocation = invocation(&host, &value)?;
@@ -242,8 +260,8 @@ async fn execute(
             biased;
             Some(update) = updates.recv() => {
                 if let ToolLive::Task(id, session) = update && id == call_id {
-                    if mail.deliver(&session, opts)? { mail.publish(core).await?; }
-                    let _ = screen.send(TaskTerminalEvent::Ready(Arc::clone(&session), opts));
+                    if mail.deliver(&session, opts, &ctx.mode)? { mail.publish(core).await?; }
+                    let _ = screen.send(TaskTerminalEvent::Ready(Arc::clone(&session), opts, ctx.mode.clone()));
                     control = Some(session);
                 }
             },
@@ -258,7 +276,7 @@ async fn execute(
             },
             doc = &mut incoming => {
                 let pruned = mail.receive(doc?)?;
-                if let Some(control) = &control && (mail.deliver(control, opts)? || pruned) {
+                if let Some(control) = &control && (mail.deliver(control, opts, &ctx.mode)? || pruned) {
                     mail.publish(core).await?;
                 }
                 incoming.set(mail::next(core, &inbox_key, mail.input_version));
@@ -270,9 +288,9 @@ async fn execute(
                 if mail.reports(mailbox.drain(), &prefix) { mail.publish(core).await?; }
                 if local_stop || mail.stopped {
                     let output = if partial.is_empty() { "Stopped by user".into() } else { format!("Stopped by user. Partial output:\n{partial}") };
-                    break Ok(("cancelled", output));
+                    break Ok((TaskEnd::Cancelled, output));
                 }
-                break out.output.map(|output| ("finished", output.as_text())).map_err(|e| eyre!(e));
+                break out.output.map(|output| (TaskEnd::Finished, output.as_text())).map_err(|e| eyre!(e));
             },
         }
     };
@@ -302,15 +320,30 @@ pub(super) async fn run(base: &str) -> Result<()> {
         .await
         .map_err(|e| eyre!(e))?;
     let ledger = Arc::new(RunLedger::default());
-    let (end, output) = match core.read_request(base, value).await {
-        Ok(spec) => execute(&core, base, spec, Arc::clone(&ledger))
-            .await
-            .unwrap_or_else(|e| ("failed", format!("{e:#}"))),
-        Err(error) => ("failed", error),
-    };
-    core.publish_result(base, &call_id, end, &output, ledger.totals())
-        .await
-        .map_err(|e| eyre!(e))?;
+    let mut status = None;
+    let result: Result<(TaskEnd, String)> = async {
+        let spec = core.read_request(base, value).await.map_err(|e| eyre!(e))?;
+        let request: Request =
+            serde_json::from_value(spec.clone()).context("invalid delegated task")?;
+        let reporter = status.insert(TaskStatusReporter::new(
+            &request.input.name,
+            &request.input.description,
+        ));
+        execute(&core, base, spec, request, Arc::clone(&ledger), reporter).await
+    }
+    .await;
+    let (end, output) = result.unwrap_or_else(|error| (TaskEnd::Failed, format!("{error:#}")));
+    let published = core
+        .publish_result(base, &call_id, end, &output, ledger.totals())
+        .await;
+    if let Some(status) = status {
+        status.finish(if published.is_ok() {
+            end
+        } else {
+            TaskEnd::Failed
+        });
+    }
+    published.map_err(|e| eyre!(e))?;
     println!(
         "{}",
         output.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")

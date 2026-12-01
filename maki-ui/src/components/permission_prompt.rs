@@ -132,6 +132,7 @@ pub enum ProjectAnswers {
     /// suggest it, because anywhere else that yes runs the repository's code.
     SessionUntilTrusted,
     SessionOnly,
+    OnceOnly,
 }
 
 impl ProjectAnswers {
@@ -276,6 +277,10 @@ impl PermissionPrompt {
         if !self.is_open() {
             return None;
         }
+        let once_only = self
+            .queue
+            .front()
+            .is_some_and(|r| r.project_answers == ProjectAnswers::OnceOnly);
         let (state, buffer) = (&mut self.state, &mut self.buffer);
         if is_ctrl(&key) && key.code == KeyCode::Char('c') {
             return Some(PermissionAnswer::Deny);
@@ -330,6 +335,7 @@ impl PermissionPrompt {
                 *state = PromptState::DenyEditing;
                 None
             }
+            _ if once_only => None,
             KeyCode::Char('a') => {
                 *state = PromptState::ConfirmAllowAlwaysProject;
                 None
@@ -445,7 +451,7 @@ impl PermissionPrompt {
 
         let saved = *project_answers == ProjectAnswers::Saved;
         let notices: &[&'static str] = match project_answers {
-            ProjectAnswers::Saved => &[],
+            ProjectAnswers::Saved | ProjectAnswers::OnceOnly => &[],
             ProjectAnswers::SessionUntilTrusted => &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE],
             ProjectAnswers::SessionOnly => &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER],
         };
@@ -485,7 +491,9 @@ impl PermissionPrompt {
                 lines.push(hint_line(DENY_GUIDANCE_HINTS));
             }
             PromptState::Normal => {
-                let rows: &[&[(&str, &str)]] = if saved {
+                let rows: &[&[(&str, &str)]] = if *project_answers == ProjectAnswers::OnceOnly {
+                    &[&[("y", "Allow once"), ("n", "Deny")]]
+                } else if saved {
                     &[HINT_ALLOW_ROW, HINT_DENY_ROW]
                 } else {
                     &[HINT_ALLOW_ROW_UNTRUSTED, HINT_DENY_ROW_UNTRUSTED]

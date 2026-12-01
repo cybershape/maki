@@ -45,6 +45,7 @@ use tokio::task::spawn_blocking;
 use tracing::info;
 
 use super::herdr::Worker;
+use crate::HERDR_CHILD_PLUGIN;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
 use crate::api::ui::buf::BufHandle;
@@ -286,6 +287,7 @@ fn parse_scope(scope: Option<String>, task: u64) -> LuaResult<Option<u64>> {
 /// for `maki.agent.list()`.
 #[derive(Clone)]
 enum Upstream {
+    TaskTerminal(EventSender),
     Parent {
         tx: EventSender,
         adoption: Option<Adoption>,
@@ -380,7 +382,7 @@ pub(crate) fn adopt_session(
 impl Upstream {
     fn send(&self, envelope: Envelope) {
         match self {
-            Self::Parent { tx, .. } => {
+            Self::Parent { tx, .. } | Self::TaskTerminal(tx) => {
                 let _ = tx.send_envelope(envelope);
             }
             Self::Chat {
@@ -429,7 +431,7 @@ impl Upstream {
     /// carry its run. The tab is not bound to a run at all.
     fn send_event(&self, event: AgentEvent, subagent: Option<SubagentInfo>) {
         let run_id = match self {
-            Self::Parent { tx, .. } => tx.run_id(),
+            Self::Parent { tx, .. } | Self::TaskTerminal(tx) => tx.run_id(),
             Self::Chat { .. } => 0,
         };
         self.send(Envelope {
@@ -504,7 +506,8 @@ async fn relay_session_events(
             }
             continue;
         }
-        let to_chat = matches!(upstream, Upstream::Chat { .. });
+        let to_terminal = matches!(upstream, Upstream::TaskTerminal(_));
+        let to_chat = matches!(upstream, Upstream::Chat { .. }) || to_terminal;
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
@@ -526,9 +529,10 @@ async fn relay_session_events(
                 }
             }
             AgentEvent::Error { .. } if !to_chat => continue,
-            AgentEvent::ToolOutput { .. }
-            | AgentEvent::ToolPending { .. }
-            | AgentEvent::SubagentHistory { .. } => continue,
+            AgentEvent::ToolOutput { .. } | AgentEvent::ToolPending { .. } if !to_terminal => {
+                continue;
+            }
+            AgentEvent::SubagentHistory { .. } => continue,
             _ => {}
         }
         envelope.subagent = subagent_info.get().cloned();
@@ -1394,6 +1398,7 @@ async fn session(
             registry: registry.clone(),
             id: ui_id.clone(),
         },
+        None if plugin.as_ref() == HERDR_CHILD_PLUGIN => Upstream::TaskTerminal(parent_tx),
         None => Upstream::Parent {
             tx: parent_tx,
             adoption: adoption.clone(),
@@ -3361,6 +3366,36 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn task_terminal_receives_live_tool_output_and_run_end() {
+        const OUTPUT: &str = "first line of tool output";
+        let (guard, events) = event_stream();
+        let source = guard.sender(RUN_ID);
+        source
+            .send(AgentEvent::ToolOutput {
+                id: PARENT_ID.into(),
+                content: OUTPUT.into(),
+            })
+            .unwrap();
+        for event in run_end() {
+            source.send(event).unwrap();
+        }
+        drop(guard);
+        let (tx, mut rx) = unbounded_channel();
+        relay_session_events(
+            events,
+            Upstream::TaskTerminal(EventSender::new(tx, RUN_ID)),
+            subagent_info(),
+            unbounded_channel().0,
+            None,
+        )
+        .await;
+        let forwarded = iter::from_fn(|| rx.try_recv().ok())
+            .map(|envelope| envelope.event)
+            .collect::<Vec<_>>();
+        assert_eq!(event_names(&forwarded), ["tool_output", "error", "done"]);
     }
 
     fn parent_upstream() -> (Upstream, UnboundedReceiver<Envelope>) {

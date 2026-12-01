@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Core, Document, hex, key, retry_rpc};
-use crate::{RunLedger, RunTotals};
+use crate::{RunLedger, RunTotals, TaskEnd};
 
 const DOCUMENT_BYTES: usize = 1024 * 1024;
 const CHUNK_BYTES: usize = DOCUMENT_BYTES / 8;
@@ -64,7 +64,7 @@ impl Core {
         &self,
         base: &str,
         call_id: &str,
-        end: &str,
+        end: TaskEnd,
         output: &str,
         totals: RunTotals,
     ) -> Result<(), String> {

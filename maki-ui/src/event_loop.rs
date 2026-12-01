@@ -81,7 +81,7 @@ use crate::app::{
     App, Attention, Msg, Notification, QueuedMessage, SubmitOutcome, normalize_preview,
     session_has_content, turn_response,
 };
-use crate::appearance::{self, Background};
+use crate::appearance;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
@@ -1025,14 +1025,11 @@ impl<'t> EventLoop<'t> {
         // could bake the syntax palette from the old theme. It is not
         // persisted, so the user's saved pick survives.
         if let Some(ref pair) = ui_config.theme {
-            let background = appearance::background();
-            if pair.follows_background() && background.is_none() {
+            if pair.follows_background() && appearance::background().is_none() {
                 startup_warnings.push(RESTART_FOR_BACKGROUND.to_owned());
             }
-            let name = pair.name(background == Some(Background::Light));
-            match crate::theme::load_by_name(name) {
-                Ok(theme) => crate::theme::set(theme),
-                Err(e) => startup_warnings.push(format!("config ui.theme: {e}")),
+            if let Err(error) = crate::theme::apply_configured(pair) {
+                startup_warnings.push(format!("config ui.theme: {error}"));
             }
         }
 
