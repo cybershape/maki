@@ -10,18 +10,29 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `86dcaac7fbe8503999213bd15a8d4d68594c85c9`
-  - **Commit date**: `Sun Nov 29 18:15:05 2026 +0100`
-  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `test(plugins): the method hint's no-hint cases use real method names`
+  - **Commit SHA**: `c56ad4379e9f95f29d5640e7ec395fb89e345484`
+  - **Commit date**: `Mon Nov 30 21:14:04 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `Tell the model a background result wakes it`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `86dcaac7`.
+> `upstream/main` has been synchronized through commit `c56ad437`.
 >
-> The four commits after `3d2c5e61` (`51fadc46`, `91ad1181`, `f4f1ebba`, `86dcaac7`) only add the code_execution hint for passing a built-in method as a value. They were applied by hand, not by `git merge`: this fork already has its own compound-statement and positional-argument hints in the same tables, and those stay. No upstream commit was skipped. Fork behavior (tool rename, Responses-only providers, JS sandbox, task panel, math renderer, and the rest of section 3) is unchanged.
+> The 18 commits after `86dcaac7` were cherry-picked one by one, not merged as a branch. Ten applied cleanly: `64da530d` (open links through `webbrowser` so `$BROWSER` is honored; the deleted OpenAI and xAI auth files stay deleted), `aa522618` (`memory` `append`), `766f19a9`, `21972d22`, `ea5d43a1`, `e7713663`, `6cc81ac8`, `2f613353`, `2764b764`, and `c56ad437`.
+>
+> Five kinds of commits were skipped (8 commits) because taking them would change this fork or resurrect code it removed:
+>
+> - `133692e0`, `89a7346e`, `b2c0aff3`: only touch the deleted Mistral provider-replay golden (`maki-lua/tests/provider_replay/golden.rs`, `maki-lua/tests/goldens/mistral/usage.json`).
+> - `909619fb`: only changes the deleted Google provider (`maki-providers/src/providers/google.rs`).
+> - `5cace256`: lists OpenCode Go models, but only by editing the deleted `catalog.rs` and `opencode.rs` plus the providers doc page. Those providers stay removed.
+> - `7c625b5a`: `/usage` groups rows by provider and stores them under `usage_by_spec`. The storage half merges, but the modal and `view.rs` conflict with this fork's `show_cost` gating, so the whole commit was left out. `/usage` still shows one per-model table and hides cost when `show_cost` is false.
+> - `bf1cde57`: a saved model excluded by the model policy falls back with no warning. This fork still warns, and it also keeps per-project model memory, which that commit does not know about.
+> - `652ea4cd`: refuses `isolated_home` outside nextest. This fork's helper keys off `MAKI_ISOLATED_TEST_HOME` instead, and the two guards do not combine without changing how tests isolate their home.
+>
+> Fork behavior (tool rename, Responses-only providers, JS sandbox, task panel, math renderer, `show_cost`, per-project model memory, and the rest of section 3) is unchanged.
 
 ---
 
@@ -289,6 +300,27 @@ The current branch includes the following commits since fork point `70348ec0a50b
 | `d19c386a` | `fix(providers): stop SSE parsing on terminal Responses events without waiting for EOF` | Stop SSE parsing on terminal Responses events without waiting for EOF |
 | `3e239a5a` | `docs(plugins): remind parent main loop not to sleep waiting for task` | Remind parent main loop not to sleep waiting for task |
 | `9da63a1f` | `Merge remote-tracking branch 'upstream/main'` | Merge upstream through `3d2c5e61`, including `memory` frontmatter handling (`take_frontmatter` / `read` / `write` tags), while preserving all core fork customizations |
+| `797ede05` | `docs: update upstream tracking record to 3d2c5e61` | Update the upstream tracking record to `3d2c5e61` |
+| `0f613ccf` | `fix(plugins): tighten JS import hint and add object-key/triple-quote hints` | Tighten the JS import hint and add object-key and triple-quote hints |
+| `0f90ac10` | `fix(tools): refine MCP runtime, grep regex, stale-read, and read-exists hints` | Refine MCP runtime, grep regex, stale-read, and read-exists hints |
+| `0545e921` | `refactor(plugins): consolidate tool hints, descriptions, and batch adaptation` | Consolidate tool hints, descriptions, and batch adaptation |
+| `a5685963` | `feat(task): make tasks panel persistent, force background tasks, and remove /workflow` | Make the tasks panel persistent, force background tasks, and remove `/workflow` |
+| `7279de5e` | `feat(ui,task): refine tasks, inbox, and queue panels` | Refine the tasks, inbox, and queue panels |
+| `d3192031` | `fix(providers): stop a stream that never delivers and resend once` | Stop a stream that never delivers and resend once |
+| `0fe05e83` | `fix(plugins): hint when a built-in method is passed as a value` | Apply upstream `51fadc46`, `91ad1181`, `f4f1ebba`, and `86dcaac7` by hand, keeping the fork's compound-statement and positional-argument hints |
+| `db674724` | `fix(task): a late message to a finished subagent is not an error` | A late message to a finished subagent is not an error |
+| `c19ba83d` | `fix(tools): keep truncated output in a log and name the read offset` | Keep truncated tool output in a log and name the read offset |
+| `53a55d58` | `feat(ui): carry activity text in the OSC 7501 title and stop sending msg` | Carry activity text in the OSC 7501 title and stop sending `msg` |
+| `030c805a` | `fix(ui): honor BROWSER at every URL open` | Upstream `64da530d`: open links through `webbrowser` so `$BROWSER` is honored; deleted OpenAI and xAI auth files stay deleted |
+| `507badf6` | `feat(memory): let a note grow by delta with append` | Upstream `aa522618`: `memory` `append` adds `content` to a note |
+| `8c05a756` | `fix(skill): maki-plugin-dev points to the MCP docs for mcp.toml` | Upstream `766f19a9` |
+| `2d3bcb55` | `fix(bash): the file tool note says the command still ran` | Upstream `21972d22` |
+| `486165f5` | `chore(deps): update github actions` | Upstream `ea5d43a1` |
+| `23838f9f` | `chore(deps): update ruff and ty` | Upstream `e7713663` |
+| `aa3875d0` | `chore(scripts): use the renamed ty rule import-not-found` | Upstream `6cc81ac8` |
+| `171ad665` | `fix(ui): keep a space between a flash and the path it squeezes` | Upstream `2f613353` |
+| `6f70386c` | `fix(ui): explain why ctrl+z cannot suspend without a job control shell` | Upstream `2764b764` |
+| `0ed0a5ba` | `Tell the model a background result wakes it` | Upstream `c56ad437` |
 
 ---
 
