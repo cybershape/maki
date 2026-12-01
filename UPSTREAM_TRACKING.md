@@ -10,29 +10,32 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `c56ad4379e9f95f29d5640e7ec395fb89e345484`
-  - **Commit date**: `Mon Nov 30 21:14:04 2026 +0200`
-  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `Tell the model a background result wakes it`
+  - **Commit SHA**: `5737daa9abe08a298d1e16ad1fd039e8be225dcf`
+  - **Commit date**: `Tue Dec 1 19:33:59 2026 +0100`
+  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
+  - **Commit message**: `build(deps): bump htmd to 0.7 and let it write tables unpadded`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `c56ad437`.
+> `upstream/main` has been synchronized through commit `5737daa9`.
 >
-> The 18 commits after `86dcaac7` were cherry-picked one by one, not merged as a branch. Ten applied cleanly: `64da530d` (open links through `webbrowser` so `$BROWSER` is honored; the deleted OpenAI and xAI auth files stay deleted), `aa522618` (`memory` `append`), `766f19a9`, `21972d22`, `ea5d43a1`, `e7713663`, `6cc81ac8`, `2f613353`, `2764b764`, and `c56ad437`.
+> The 19 commits after `c56ad437` were cherry-picked one by one, not merged as a branch. Thirteen applied: `4579a9de`, `f5473e57`, `7595d83d`, `63eb2488`, `031bfc69`, `d6fe503c`, `515a7ab1`, `e38cfba6`, `f1c56007` (plugin-host half only), `106c4c11`, `4537e7a5`, `b26287bd`, and `5737daa9`.
 >
-> Five kinds of commits were skipped (8 commits) because taking them would change this fork or resurrect code it removed:
+> Two of those were trimmed where the upstream side would have changed this fork:
 >
-> - `133692e0`, `89a7346e`, `b2c0aff3`: only touch the deleted Mistral provider-replay golden (`maki-lua/tests/provider_replay/golden.rs`, `maki-lua/tests/goldens/mistral/usage.json`).
-> - `909619fb`: only changes the deleted Google provider (`maki-providers/src/providers/google.rs`).
-> - `5cace256`: lists OpenCode Go models, but only by editing the deleted `catalog.rs` and `opencode.rs` plus the providers doc page. Those providers stay removed.
-> - `7c625b5a`: `/usage` groups rows by provider and stores them under `usage_by_spec`. The storage half merges, but the modal and `view.rs` conflict with this fork's `show_cost` gating, so the whole commit was left out. `/usage` still shows one per-model table and hides cost when `show_cost` is false.
-> - `bf1cde57`: a saved model excluded by the model policy falls back with no warning. This fork still warns, and it also keeps per-project model memory, which that commit does not know about.
-> - `652ea4cd`: refuses `isolated_home` outside nextest. This fork's helper keys off `MAKI_ISOLATED_TEST_HOME` instead, and the two guards do not combine without changing how tests isolate their home.
+> - `7595d83d`: webfetch saves a long page, but `read` of the calling session's plugin data dir stays the whole directory. Upstream narrowed that allow to `bash/` and `webfetch/` only.
+> - `f1c56007`: the bash `cd` hint test canonicalizes the tempdir. The permissions test already builds its tempdir on the canonical path, so that half was left as it was.
 >
-> Fork behavior (tool rename, Responses-only providers, JS sandbox, task panel, math renderer, `show_cost`, per-project model memory, and the rest of section 3) is unchanged.
+> Six commits were skipped because taking them would resurrect code this fork removed, or rewrite behavior it keeps:
+>
+> - `fad7b063`: only edits the deleted TensorX provider (`plugins/tensorx/`) and its goldens.
+> - `065a7532`: MCP tool results can carry images, but it conflicts with this fork's `toolcall_reason` injection and `call_tool` return type. The whole commit was left out. MCP results stay text.
+> - `0103d68d`: sits on top of `065a7532` and only edits `maki-agent/src/mcp/transport.rs`, which that skipped commit already rewrote.
+> - `d327120f`, `1e196545`, `3ff2a6c1`: insta layout and request-body snapshots. The UI snapshots pin popups this fork has resized, and the provider snapshots cover the deleted Anthropic, Google, and OpenAI-compat codecs plus a `responses.rs` path this fork no longer has. Pending-snapshot ignore rules from `b26287bd` are in; the snapshot tests themselves are not.
+>
+> Fork behavior (tool rename, Responses-only providers, JS sandbox, task panel, math renderer, `show_cost`, per-project model memory, session-wide read allow, and the rest of section 3) is unchanged.
 
 ---
 
@@ -321,6 +324,19 @@ The current branch includes the following commits since fork point `70348ec0a50b
 | `171ad665` | `fix(ui): keep a space between a flash and the path it squeezes` | Upstream `2f613353` |
 | `6f70386c` | `fix(ui): explain why ctrl+z cannot suspend without a job control shell` | Upstream `2764b764` |
 | `0ed0a5ba` | `Tell the model a background result wakes it` | Upstream `c56ad437` |
+| `0c1de4d2` | `feat(plugins): webfetch keeps only the main element` | Upstream `4579a9de` |
+| `842e3c7e` | `test(lua): skip the markdown compile in the content restore test` | Upstream `f5473e57` |
+| `0c08dea3` | `feat(plugins): webfetch saves a long page and replies with its outline` | Upstream `7595d83d`. Session data dir stays readable as a whole |
+| `6f25e139` | `fix(plugins): webfetch names a saved page by its call id` | Upstream `63eb2488` |
+| `4b93d568` | `fix(plugins): webfetch cuts a saved line without spaces between characters` | Upstream `031bfc69` |
+| `25f4caf1` | `fix(plugins): webfetch wraps a long line without copying its rest` | Upstream `d6fe503c` |
+| `24edafde` | `feat(plugins): webfetch keeps pages up to 32 KB inline` | Upstream `515a7ab1` |
+| `be764e43` | `feat(plugins): webfetch outline keeps the heading levels that fit and names grep` | Upstream `e38cfba6` |
+| `9e7ac729` | `test: pass where the tempdir sits behind a symlink, as on macOS` | Upstream `f1c56007`, plugin-host half only |
+| `9d40ce1a` | `refactor(ui): centre the modal with Rect::centered` | Upstream `106c4c11` |
+| `a8e9c8ee` | `refactor(ui): use Block::bordered and HorizontalAlignment` | Upstream `4537e7a5` |
+| `5834ae52` | `chore: ignore pending insta snapshots and document accepting them` | Upstream `b26287bd` |
+| `41921402` | `build(deps): bump htmd to 0.7 and let it write tables unpadded` | Upstream `5737daa9` |
 
 ---
 
