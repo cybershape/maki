@@ -2830,6 +2830,7 @@ dependencies = [
  "htmd",
  "image",
  "include_dir",
+ "insta",
  "jiff 0.2.46",
  "jsonschema",
  "maki-agent",
