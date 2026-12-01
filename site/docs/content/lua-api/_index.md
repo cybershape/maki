@@ -1676,6 +1676,23 @@ end
 
 ---
 
+### `maki.agent.delegation()` {#maki-agent-delegation}
+
+```lua
+maki.agent.delegation({ctx}, {opts})
+```
+
+Resolve the effective settings and permission bounds for a delegated task.
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Parent agent context.
+- `{opts}` (`table`) Session options with resolved model_spec and audience.
+
+**Returns:** (`table?`, `string?`) Delegated settings or an error.
+
+---
+
 ### `maki.agent.callable_tools()` {#maki-agent-callable_tools}
 
 ```lua

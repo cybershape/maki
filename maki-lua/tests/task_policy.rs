@@ -21,6 +21,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
+const HERDR_PARENT_SRC: &str = include_str!("../../plugins/task/herdr_parent.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -148,6 +149,32 @@ maki.agent.resolve_model = function(ctx, opts)
   end
   return { spec = "test/model", combo = true, thinking = "@COMBO_EFFORT@" }
 end
+
+maki.agent.delegation = function()
+  return maki.json.decode('{"thinking":"high","fast":false,"tools":[],"permission_rules":[]}')
+end
+local docs = {}
+maki.herdr = {
+  key = function(session, call) return session .. "-" .. call end,
+  publish_request = function(base, request)
+    local key = base .. "-q"
+    assert(not docs[key])
+    docs[key] = request
+    recorder.request = request
+    return 1
+  end,
+  run = function(sess, base, cwd, prompt)
+    local request = assert(docs[base .. "-q"])
+    assert(sess:id() == request.call_id and prompt == request.prompt and cwd == request.cwd)
+    local name = request.input.name
+    if name:match("^parked") then park(name) end
+    if name == "no_result" then return nil, "terminal exited without publishing a result" end
+    local call = name == "mismatch" and "other" or request.call_id
+    local status = name == "child_error" and "failed" or name == "cut" and "cancelled" or "finished"
+    local output = name == "cut" and "@CANCELLED_ERR@" or "@PLAIN_TEXT@"
+    return { version = 1, value = { call_id = call, ["end"] = status, llm_output = output } }
+  end,
+}
 
 maki.agent.system_prompt = function(ctx, opts)
   return "sys"
@@ -312,6 +339,7 @@ maki.api.register_tool({
   audiences = { "main" },
   handler = function(input, ctx)
     local snap = {
+      request = recorder.request,
       sessions = recorder.sessions,
       closed = recorder.closed,
       prompt_count = #recorder.prompts,
@@ -369,6 +397,11 @@ fn load_task_host_with_opts(
 local builtin_require = require
 local runner
 local function require(name)
+  if name == "herdr_parent" then
+    return (function()
+{HERDR_PARENT_SRC}
+    end)()
+  end
   if name == "runner" then
     if runner == nil then
       runner = (function()
@@ -385,6 +418,44 @@ end
     host.load_source_with_opts("task_policy", &source, opts)
         .unwrap();
     (reg, host)
+}
+
+#[test]
+fn herdr_move_during_tool_setup_changes_the_first_prompt() {
+    const CHILD: &str = include_str!("../../plugins/task/herdr_child.lua");
+    const SCRIPT: &str = r#"
+local background = false
+local report = "task_message"
+maki.worker_backgrounded = function() return background end
+maki.agent.tools = function(_, opts) return opts.only end
+maki.agent.system_prompt = function(_, opts)
+  if not background then assert(#opts.tools == 0) end
+  background = true
+  return "fixture system"
+end
+maki.agent.session = function()
+  return {
+    prompt = function(_, message, setup)
+      assert(message == "fixture prompt")
+      assert(#setup.tools == 1 and setup.tools[1] == report)
+      return { text = message }
+    end,
+    close = function() end,
+  }
+end
+"#;
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let source =
+        format!("local Runner = (function()\n{TASK_RUNNER_SRC}\nend)()\n{SCRIPT}\n{CHILD}");
+    host.load_source("fixture_child", &source).unwrap();
+    const PROMPT: &str = "fixture prompt";
+    let spec = json!({ "input": { "name": "Lynx" }, "background": false, "prompt": PROMPT,
+        "model_spec": "test/model", "delegation": { "tools": ["task_message"] } });
+    assert_eq!(
+        exec_tool(&reg, "herdr_task_child", json!({ "spec": spec })).unwrap(),
+        PROMPT
+    );
 }
 
 fn strip_no_model_call_note(s: String) -> String {
@@ -959,9 +1030,11 @@ fn reply_text(done: ToolDoneEvent) -> String {
     text
 }
 
-#[test]
-fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
+#[test_case::test_case("builtin" ; "builtin")]
+#[test_case::test_case("herdr-core" ; "herdr_core")]
+fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly(backend: &str) {
     let mut opts = serde_json::Map::new();
+    opts.insert("backend".into(), json!(backend));
     opts.insert("max_concurrent".into(), json!(1));
     let (reg, mut host) = load_task_host_with_opts(opts);
     let mut ui = host.take_ui_action_rx().unwrap();
@@ -1008,6 +1081,74 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         done_text(&next_task_done(&mut ui)),
         (PLAIN_TEXT.to_owned(), false)
     );
+}
+
+#[test_case::test_case("mismatch", "invalid result for task" ; "mismatched_call_id")]
+#[test_case::test_case("cut", CANCELLED_ERR ; "cancelled_result")]
+#[test_case::test_case("child_error", PLAIN_TEXT ; "reported_error")]
+#[test_case::test_case("no_result", "terminal exited without publishing a result" ; "terminal_exited")]
+fn herdr_errors_fail_dependencies_without_launching_them(scenario: &str, reason: &str) {
+    let opts = serde_json::Map::from_iter([("backend".into(), json!("herdr-core"))]);
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.session_id = Some(Chat::live().id.into());
+    let error = exec_tool_with_ctx(&reg, TASK_TOOL, task_input(scenario, None), &ctx).unwrap_err();
+    assert!(
+        error.contains(FOREGROUND_NOTE_TAIL) && error.contains(reason),
+        "{error}"
+    );
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["after"] = json!([scenario]);
+    let error = exec_tool_with_ctx(&reg, TASK_TOOL, input, &ctx).unwrap_err();
+    assert!(
+        error.contains(scenario) && error.contains(reason),
+        "{error}"
+    );
+    let snap = probe(&reg);
+    assert_eq!(snap["request"]["input"]["name"], scenario);
+    assert_eq!(snap["request"]["background"], false);
+    assert_eq!(snap["released"], 1);
+}
+
+#[test]
+fn herdr_receives_completed_dependencies_and_the_parent_delegation() {
+    let opts = serde_json::Map::from_iter([("backend".into(), json!("herdr-core"))]);
+    let (reg, mut host) = load_task_host_with_opts(opts);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let first = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(SCENARIO_PARKED, None),
+    );
+    assert!(first.finish().backgrounded);
+    wait(&reg, json!({"parked": SCENARIO_PARKED}));
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["after"] = json!([SCENARIO_PARKED]);
+    let mut second = ModelCall::start(&reg, &chat, &run, SECOND_CALL_ID, input);
+    assert!(second.finish().backgrounded);
+    let buf = wait_live_buf(&mut second.events, SECOND_CALL_ID);
+    assert!(buf_text(&buf).contains(SCENARIO_PARKED));
+    assert_eq!(probe(&reg)["request"]["input"]["name"], SCENARIO_PARKED);
+    release(&reg, SCENARIO_PARKED);
+    for _ in 0..2 {
+        assert_eq!(
+            done_text(&next_task_done(&mut ui)),
+            (PLAIN_TEXT.to_owned(), false)
+        );
+    }
+    let snap = probe(&reg);
+    let request = &snap["request"];
+    let prompt = request["prompt"].as_str().unwrap();
+    assert!(prompt.contains(PLAIN_TEXT) && prompt.ends_with(TASK_PROMPT));
+    assert_eq!(request["delegation"]["tools"], json!([]));
+    assert_eq!(request["delegation"]["permission_rules"], json!([]));
+    assert_eq!(request["background"], true);
+    assert_eq!(snap["prompt_count"], 0);
+    assert_eq!(snap["closed"], 2);
 }
 
 /// A codename a live task holds is refused with the taken names listed, so

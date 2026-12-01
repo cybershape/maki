@@ -1396,7 +1396,7 @@ fn stale_edit_requires_unique_exact_match(
     let ctx = stub_ctx(&AgentMode::Build);
     fs::write(&path, old).unwrap();
     File::open(&path).unwrap().set_modified(UNIX_EPOCH).unwrap();
-    ctx.file_access.record_read(&FileKey::new(&path));
+    ctx.file_access.record_read(&FileKey::new(&path)).unwrap();
     fs::write(&path, current).unwrap();
     let result = exec(
         &reg,
@@ -1662,15 +1662,19 @@ impl MovableBatch {
 /// The receipt carries what already finished, in the batch's own section
 /// format, then lists the movable children still running. The late child's
 /// result is the whole final reply.
-#[test]
-fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children() {
+#[test_case("late", "late" ; "single_line")]
+#[test_case("late\r\nchild", "late child" ; "multiline_child_header")]
+fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children(
+    late: &str,
+    header: &str,
+) {
     let (mut batch, call) = MovableBatch::start(json!([
         { "tool": OK_TOOL, "parameters": { "tag": "a" } },
         { "tool": HOOKED_TOOL, "parameters": { "tag": "early" } },
-        { "tool": HOOKED_TOOL, "parameters": { "tag": "late" } },
+        { "tool": HOOKED_TOOL, "parameters": { "tag": late } },
     ]));
     batch.wait_parked("early");
-    batch.wait_parked("late");
+    batch.wait_parked(late);
     batch.release("early");
     assert_indicators(&batch.body, SUCCESS_STYLE, 2, PAINT_TIMEOUT);
 
@@ -1680,7 +1684,7 @@ fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children()
     assert!(result.backgrounded);
     let receipt = result.output.as_text();
     let inline = format!(
-        "{}{}{MOVED_HEADER}\n- {HOOKED_TOOL}: late",
+        "{}{}{MOVED_HEADER}\n- {HOOKED_TOOL}: {header}",
         section(OK_TOOL, "ok:a"),
         section(HOOKED_TOOL, "hooked:early"),
     );
@@ -1690,14 +1694,14 @@ fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children()
     assert!(suffix.starts_with("\n\n"), "{suffix}");
     assert!(suffix.contains(MOVED_BY_USER), "{suffix}");
 
-    batch.release("late");
+    batch.release(late);
     let done = batch.task_done();
     assert!(!done.is_error);
     assert_eq!(
         done.output.as_text(),
         format!(
             "{}{}",
-            section(HOOKED_TOOL, "hooked:late"),
+            section(HOOKED_TOOL, &format!("hooked:{late}")),
             summary_all_ok(1)
         )
     );

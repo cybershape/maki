@@ -6,6 +6,7 @@ pub(crate) mod base64;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
+mod herdr;
 pub(crate) mod image;
 pub(crate) mod interpreter;
 pub(crate) mod json;
@@ -85,6 +86,15 @@ pub(crate) fn create_maki_global(
     action::add_action_methods(&api, lua, Arc::clone(&plugin), reach.clone())?;
     slot::add_slot_methods(&api, lua, Arc::clone(&plugin), permissions.clone())?;
     maki.set("api", api)?;
+    if owner.authority == DeclAuthority::Bundled {
+        match &*plugin {
+            "task" => maki.set("herdr", herdr::create_table(lua, permissions)?)?,
+            crate::HERDR_CHILD_PLUGIN => {
+                maki.set("worker_backgrounded", herdr::worker_backgrounded(lua)?)?
+            }
+            _ => {}
+        }
+    }
     maki.set("env", env::create_env_table(lua, permissions)?)?;
     maki.set(
         "fs",

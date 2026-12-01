@@ -269,6 +269,10 @@ impl SessionClaim {
         self.0.id
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.0.dir.join(DATA_DIR).join(self.id().to_string())
+    }
+
     /// Writes `session` the cheapest sound way: an append while the cursor this
     /// claim keeps still describes the file, a full rewrite otherwise.
     pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>

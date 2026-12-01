@@ -195,7 +195,7 @@ impl Writer {
         for (id, entry) in batch {
             match entry {
                 Entry::Save(session, claim) => {
-                    let result = claim.persist(&*session);
+                    let result = maki_agent::herdr::persist_session(&claim, &session);
                     if result.is_err() {
                         // `checkpoint` never resends an unchanged revision, so
                         // a dropped snapshot would miss disk for good.

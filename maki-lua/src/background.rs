@@ -16,7 +16,7 @@ use maki_agent::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use maki_agent::{
     Activity, AgentEvent, AgentInput, AgentSeed, BackgroundNotice, Cutter, Delivery, EndReason,
     Envelope, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskLabel, ToolDoneEvent,
-    result_notice,
+    ToolOutput, result_notice,
 };
 use maki_storage::id::MakiId;
 use mlua::Lua;
@@ -211,6 +211,10 @@ impl BackgroundTask {
         }
     }
 
+    fn cancelled(&self) -> bool {
+        self.session_end() == Some(TaskEnd::Cancelled)
+    }
+
     fn session_end(&self) -> Option<TaskEnd> {
         if self.stopped.is_some() {
             return Some(TaskEnd::Cancelled);
@@ -231,7 +235,7 @@ impl BackgroundTask {
             &self.label(tool),
             &self.info.id,
             done.is_error,
-            self.stopped.is_some(),
+            self.cancelled(),
             output,
         )
     }
@@ -293,7 +297,38 @@ impl MovedEnd {
 
     /// A lost call never sends a final result, so nothing else would end its
     /// tab. Only the one that settles the receipt tells it, so it hears once.
-    pub(crate) fn land(mut self, done: Option<ToolDoneEvent>) {
+    pub(crate) fn land(self, done: Option<ToolDoneEvent>) {
+        let partial = self
+            .registry
+            .locked()
+            .iter()
+            .find(|task| task.info.id == self.id && task.cancelled())
+            .and_then(|task| task.control.as_ref()?.take_worker_stop());
+        if let Some(partial) = partial {
+            tokio::spawn(async move {
+                let mut done = done;
+                if let Ok(text) = partial.await {
+                    let output = ToolOutput::Plain(text.into());
+                    if let Some(event) = &mut done {
+                        event.output = Arc::new(output);
+                        event.is_error = true;
+                    } else {
+                        done = Some(ToolDoneEvent::new(
+                            self.id.clone(),
+                            Arc::from("task"),
+                            output,
+                            true,
+                        ));
+                    }
+                }
+                self.finish(done);
+            });
+        } else {
+            self.finish(done);
+        }
+    }
+
+    fn finish(mut self, done: Option<ToolDoneEvent>) {
         self.landed = true;
         let ui = self.ui.take();
         let Some(done) = done else {
@@ -697,7 +732,7 @@ impl BackgroundTasks {
         ui: Option<UnboundedSender<UiAction>>,
     ) {
         let end = |task: &BackgroundTask| {
-            if task.stopped.is_some() {
+            if task.cancelled() {
                 TaskEnd::Cancelled
             } else if done.is_error {
                 TaskEnd::Failed
@@ -721,7 +756,7 @@ impl BackgroundTasks {
                     Some(BackgroundNotice {
                         text,
                         display: Some(&display),
-                        wake: task.stopped.is_none(),
+                        wake: !task.cancelled(),
                         end,
                         markdown: done.output.is_markdown(),
                     }),
@@ -731,7 +766,7 @@ impl BackgroundTasks {
         if let Some(ui) = ui {
             // A killed process usually exits with an error, so the tab hears
             // of the stop first and ends cancelled, not failed.
-            if task.stopped.is_some() {
+            if task.cancelled() {
                 let _ = ui.send(UiAction::PluginTaskEnded {
                     session: task.session,
                     id: id.to_owned(),
@@ -1327,6 +1362,45 @@ pub(crate) mod tests {
         assert!(!registry.contains(CALL_ID));
     }
 
+    #[test]
+    fn stop_in_worker_terminal_settles_cancelled_without_waking_parent() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _) = registry_with_call(session);
+        let control = Arc::new(SessionControl::default());
+        control.end(EndReason::Stopped(Cutter::User));
+        registry.update(CALL_ID, |task| task.control = Some(control));
+        registry.deliver(CALL_ID, done(OUTPUT, true), None);
+        assert!(mailbox.claim_wake().is_empty());
+        assert_eq!(mailbox.task_end(CALL_ID, false), Some(TaskEnd::Cancelled));
+        assert!(
+            mailbox.drain()[0]
+                .first_text_content()
+                .unwrap()
+                .ends_with(OUTPUT)
+        );
+    }
+
+    #[test_case(true ; "cancel_placeholder")]
+    #[test_case(false ; "lost_lua_future")]
+    #[tokio::test]
+    async fn model_stop_waits_for_the_worker_partial(placeholder: bool) {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _) = registry_with_call(session);
+        let control = Arc::new(SessionControl::default());
+        let partial = control.worker_stop_channel();
+        registry.update(CALL_ID, |task| task.control = Some(control));
+        let (reply, _, _) = registry.begin_model_stop(Some(session), CALL_ID).unwrap();
+        let end = MovedEnd::new(registry.clone(), CALL_ID.to_owned(), None);
+        end.land(placeholder.then(|| done(FAILED, true)));
+        assert!(registry.contains(CALL_ID));
+        partial.send(OUTPUT.to_owned()).unwrap();
+        assert_eq!(reply.unwrap().await.unwrap(), OUTPUT);
+        assert!(mailbox.drain().is_empty());
+        assert!(!registry.contains(CALL_ID));
+    }
+
     #[tokio::test]
     async fn model_stop_that_times_out_gets_the_late_output_as_a_quiet_notice() {
         let session = MakiId::generate();
@@ -1637,9 +1711,7 @@ pub(crate) mod tests {
         let (registry, [_, ended]) = registry_with_nested(chat);
         ended.end(EndReason::Closed);
 
-        let want = format!(
-            "{NO_RUNNING_SUBAGENT} {id}; {RUNNING_LIST} {NESTED_ID} ({NESTED_ID})"
-        );
+        let want = format!("{NO_RUNNING_SUBAGENT} {id}; {RUNNING_LIST} {NESTED_ID} ({NESTED_ID})");
         let missed = match lookup {
             Lookup::Messages => registry.subagent(Some(chat), id).map(|_| ()).err(),
             Lookup::Send => registry

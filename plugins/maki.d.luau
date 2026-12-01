@@ -13,6 +13,7 @@ declare maki: {
     resolve_model: @checked (ctx: any, opts: any) -> (any, string?),
     system_prompt: @checked (ctx: any, opts: any) -> (string?, string?),
     tools: @checked (ctx: any, opts: any) -> (any, string?),
+    delegation: @checked (ctx: any, opts: any) -> (any, string?),
     callable_tools: @checked (ctx: any) -> (any, string?),
     mcp_libraries: @checked (ctx: any) -> (any, string?),
     call_tool: @checked (ctx: any, name: string, input: any, opts: any) -> (string?, string?, string?),

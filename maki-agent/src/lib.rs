@@ -12,6 +12,7 @@ pub use file_index::{
     invalidate_for, on_walk_end, resolved_index,
 };
 pub mod headless;
+pub mod herdr;
 pub mod live_session;
 pub mod mcp;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
@@ -42,6 +43,7 @@ pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutpu
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
+mod parent_mode;
 pub mod permissions;
 pub mod prompt;
 pub mod template;

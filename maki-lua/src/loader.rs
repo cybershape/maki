@@ -45,6 +45,13 @@ use crate::runtime::{
 use maki_agent::prompt::ResolvedPrompts;
 use maki_storage::id::MakiId;
 
+pub const HERDR_CHILD_PLUGIN: &str = "herdr_task_child";
+const HERDR_CHILD_SOURCE: &str = concat!(
+    "local Runner = (function()\n",
+    include_str!("../../plugins/task/runner.lua"),
+    "\nend)()\n",
+    include_str!("../../plugins/task/herdr_child.lua")
+);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The runtime a host built outside `main`'s gets, which is every test.
 /// `main` enters its own multi-thread runtime first, so this one is never
@@ -656,6 +663,17 @@ impl PluginHost {
     /// `init.lua` path, each of which derives its grant from a manifest.
     pub fn load_source(&self, name: &str, source: &str) -> Result<(), PluginError> {
         self.load_source_with_opts(name, source, serde_json::Map::new())
+    }
+
+    pub fn load_herdr_child(&self) -> Result<(), PluginError> {
+        self.send_load(
+            Arc::from(HERDR_CHILD_PLUGIN),
+            vec![LoadChunk::new(HERDR_CHILD_PLUGIN, HERDR_CHILD_SOURCE)],
+            LoadContext {
+                authority: DeclAuthority::Bundled,
+                ..LoadContext::plain(None, PluginPermissions::trusted())
+            },
+        )
     }
 
     pub fn load_source_with_opts(

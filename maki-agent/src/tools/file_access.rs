@@ -1,13 +1,20 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use maki_storage::id::MakiId;
+use maki_storage::paths::sessions_data_dir;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{debug, warn};
 
+const FILE_ACCESS_DIR: &str = "file-access";
 const STALE_READ_MSG: &str = "file changed since last read";
 const STALE_READ_GUIDANCE: &str = "re-read using read tool before editing (formatters/codegen run in bash like gofmt/vp fmt modify files on disk; index does not refresh read state)";
 
@@ -39,7 +46,7 @@ impl FileKey {
 }
 
 type FileLock = Arc<AsyncMutex<()>>;
-pub type FileGuard = OwnedMutexGuard<()>;
+pub type FileGuard = (OwnedMutexGuard<()>, Option<File>);
 type FileLocks = Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>;
 
 /// What one agent read and when, plus the per-file write locks that make one
@@ -49,12 +56,15 @@ type FileLocks = Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>;
 pub struct FileAccess {
     seen: Mutex<HashMap<FileKey, Seen>>,
     locks: Arc<FileLocks>,
+    // Core writers lock siblings of this directory. Task descendants reuse the
+    // directory itself for read records, while independent agents get a new one.
+    shared_history: Option<PathBuf>,
 }
 
 /// A file as the agent last saw it. The mtime is the cheap answer. The digest
 /// settles the case where only the mtime moved: formatters, git hooks and
 /// stash round trips rewrite files without changing them.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     mtime: SystemTime,
     digest: Option<ContentDigest>,
@@ -89,7 +99,46 @@ impl Seen {
     }
 }
 
+fn locked_file(dir: &Path, name: &str) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn file_name(key: &FileKey) -> String {
+    let digest = Sha256::digest(key.as_path().as_os_str().as_encoded_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
 impl FileAccess {
+    pub(crate) fn for_session(session: MakiId, core_tasks: bool) -> Arc<Self> {
+        if core_tasks && let Ok(root) = sessions_data_dir() {
+            return Self::delegated(
+                root.join(session.to_string())
+                    .join(FILE_ACCESS_DIR)
+                    .join(MakiId::generate().to_string()),
+            );
+        }
+        Self::fresh()
+    }
+
+    pub fn delegated(history: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            shared_history: Some(history),
+            ..Self::default()
+        })
+    }
+
+    pub fn shared_history(&self) -> Option<&Path> {
+        self.shared_history.as_deref()
+    }
+
     pub fn fresh() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -103,6 +152,9 @@ impl FileAccess {
         Arc::new(Self {
             seen: Mutex::default(),
             locks: Arc::clone(&self.locks),
+            shared_history: self
+                .shared_history()
+                .map(|dir| dir.with_file_name(MakiId::generate().to_string())),
         })
     }
 
@@ -119,15 +171,25 @@ impl FileAccess {
     ///
     /// One path only. A tool mutating several would need a globally sorted
     /// acquire order to avoid lock-order inversion, and none exists yet.
-    pub async fn acquire(&self, key: &FileKey) -> FileGuard {
+    pub async fn acquire(&self, key: &FileKey) -> io::Result<FileGuard> {
         let lock = self.lock_for(key);
-        match Arc::clone(&lock).try_lock_owned() {
+        let guard = match Arc::clone(&lock).try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => {
                 debug!(path = %key.as_path().display(), "waiting for the file lock");
                 lock.lock_owned().await
             }
-        }
+        };
+        let Some(history) = self.shared_history() else {
+            return Ok((guard, None));
+        };
+        let dir = history
+            .parent()
+            .ok_or_else(|| io::Error::other("missing file lock directory"))?
+            .to_owned();
+        let name = file_name(key);
+        let file = tokio::task::spawn_blocking(move || locked_file(&dir, &name)).await??;
+        Ok((guard, Some(file)))
     }
 
     /// The guard and every waiter own an `Arc` clone, so an entry lives
@@ -145,28 +207,58 @@ impl FileAccess {
         })
     }
 
-    pub fn record_read(&self, key: &FileKey) {
+    fn history_file(&self, key: &FileKey) -> io::Result<Option<File>> {
+        self.shared_history()
+            .map(|dir| locked_file(dir, &file_name(key)))
+            .transpose()
+    }
+
+    pub fn record_read(&self, key: &FileKey) -> io::Result<()> {
+        let history = self.history_file(key)?;
         match Seen::now(key.as_path()) {
             Some(seen) => {
-                self.seen.lock().unwrap().insert(key.clone(), seen);
+                if let Some(mut file) = history {
+                    let data = serde_json::to_vec(&seen)?;
+                    file.write_all(&data)?;
+                    file.set_len(data.len() as u64)?;
+                } else {
+                    self.seen.lock().unwrap().insert(key.clone(), seen);
+                }
             }
             None => warn!(
                 path = %key.as_path().display(),
                 "record_read: could not get mtime, file will not be tracked"
             ),
         }
+        Ok(())
     }
 
     pub fn check_before_edit(&self, key: &FileKey) -> Result<(), String> {
-        let Some(recorded) = self.seen.lock().unwrap().get(key).cloned() else {
+        let mut history = self.history_file(key).map_err(|e| e.to_string())?;
+        let recorded = if let Some(file) = &mut history {
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            if data.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_slice(&data).map_err(|e| e.to_string())?)
+            }
+        } else {
+            self.seen.lock().unwrap().get(key).cloned()
+        };
+        let Some(recorded) = recorded else {
             return Ok(());
         };
         let Some(current) = get_mtime(key.as_path()) else {
             // A sibling may have read a recreated file since the copy above,
             // and its record must survive.
-            let mut seen = self.seen.lock().unwrap();
-            if seen.get(key) == Some(&recorded) {
-                seen.remove(key);
+            if let Some(file) = history {
+                file.set_len(0).map_err(|e| e.to_string())?;
+            } else {
+                let mut seen = self.seen.lock().unwrap();
+                if seen.get(key) == Some(&recorded) {
+                    seen.remove(key);
+                }
             }
             return Ok(());
         };
@@ -185,7 +277,10 @@ impl FileAccess {
 /// rather than again for every map.
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::env;
+    use std::fs::TryLockError;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
 
     use futures::FutureExt;
     use test_case::test_case;
@@ -201,33 +296,33 @@ mod tests {
     /// may be refused, since anything else would block an edit for no reason.
     /// A rewrite that leaves the content as it was is not a change.
     #[test_case(|_, _, _| {} => true ; "never_read")]
-    #[test_case(|access, key, _| access.record_read(key) => true ; "read_and_untouched")]
+    #[test_case(|access, key, _| access.record_read(key).unwrap() => true ; "read_and_untouched")]
     #[test_case(|access, key, path| {
-        access.record_read(key);
+        access.record_read(key).unwrap();
         foreign_edit(path);
     } => false ; "changed_after_the_read")]
     #[test_case(|access, key, path| {
-        access.record_read(key);
+        access.record_read(key).unwrap();
         future_mtime(path);
     } => true ; "rewritten_with_the_same_content")]
     #[test_case(|access, key, path| {
-        access.record_read(key);
+        access.record_read(key).unwrap();
         File::create(path).unwrap().set_len(DIGEST_MAX_BYTES + 1).unwrap();
-        access.record_read(key);
+        access.record_read(key).unwrap();
         future_mtime(path);
     } => false ; "too_big_to_compare_falls_back_to_mtime")]
     #[test_case(|access, key, path| {
-        access.record_read(key);
+        access.record_read(key).unwrap();
         foreign_edit(path);
-        access.record_read(key);
+        access.record_read(key).unwrap();
     } => true ; "changed_then_read_again")]
     #[test_case(|access, key, path| {
-        access.record_read(key);
+        access.record_read(key).unwrap();
         fs::remove_file(path).unwrap();
     } => true ; "deleted_after_the_read")]
     #[test_case(|access, key, path| {
         fs::remove_file(path).unwrap();
-        access.record_read(key);
+        access.record_read(key).unwrap();
     } => true ; "read_of_a_file_that_is_gone")]
     fn edit_is_allowed_unless_the_file_moved_under_us(
         meanwhile: fn(&FileAccess, &FileKey, &Path),
@@ -256,7 +351,7 @@ mod tests {
         let other = FileKey::new(&dir.path().join("other.rs"));
 
         let access = FileAccess::default();
-        let held = access.acquire(&path).await;
+        let held = access.acquire(&path).await.unwrap();
         assert!(
             access.acquire(&path).now_or_never().is_none(),
             "the same file must not be lockable twice"
@@ -269,13 +364,80 @@ mod tests {
         assert!(access.acquire(&path).now_or_never().is_some());
     }
 
+    const WORKER: &str = "tools::file_access::tests::delegated_edit_worker";
+    const HISTORY: &str = "history";
+    const READY: &str = "FILE_ACCESS_BLOCKED";
+
+    #[tokio::test]
+    #[ignore = "subprocess of delegated_edits_share_locks_and_read_history"]
+    async fn delegated_edit_worker() {
+        let cwd = env::current_dir().unwrap();
+        let key = FileKey::new(&cwd.join(FILE));
+        let worker = FileAccess::delegated(cwd.join(HISTORY));
+        assert!(
+            worker
+                .check_before_edit(&key)
+                .unwrap_err()
+                .contains(STALE_READ_MSG)
+        );
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(cwd.join(file_name(&key)))
+            .unwrap();
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        println!("{READY}");
+        let _guard = worker.acquire(&key).await.unwrap();
+        worker.check_before_edit(&key).unwrap();
+        let content = fs::read_to_string(key.as_path()).unwrap();
+        fs::write(key.as_path(), format!("{content} worker")).unwrap();
+        worker.record_read(&key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegated_edits_share_locks_and_read_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = FileKey::new(&dir.path().join(FILE));
+        let parent = FileAccess::delegated(dir.path().join(HISTORY));
+        let held = parent.acquire(&key).await.unwrap();
+        fs::write(key.as_path(), CONTENT).unwrap();
+        parent.record_read(&key).unwrap();
+        foreign_edit(key.as_path());
+        parent.sharing_locks().record_read(&key).unwrap();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", WORKER, "--ignored", "--nocapture"])
+                .current_dir(dir.path())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let mut lines = BufReader::new(stdout).lines();
+            assert!(lines.any(|line| line.unwrap().contains(READY)));
+            workers.push((child, lines));
+        }
+        let content = fs::read_to_string(key.as_path()).unwrap();
+        fs::write(key.as_path(), format!("{content} parent")).unwrap();
+        parent.record_read(&key).unwrap();
+        drop(held);
+        for (mut child, _stdout) in workers {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(
+            fs::read_to_string(key.as_path()).unwrap(),
+            format!("{content} parent worker worker")
+        );
+        parent.check_before_edit(&key).unwrap();
+    }
+
     #[tokio::test]
     async fn dead_locks_do_not_accumulate() {
         let dir = tempfile::TempDir::new().unwrap();
         let access = FileAccess::default();
         for i in 0..=LOCK_PRUNE_AT {
             let key = FileKey::new(&dir.path().join(format!("{i}.rs")));
-            drop(access.acquire(&key).await);
+            drop(access.acquire(&key).await.unwrap());
         }
         assert!(access.locks.lock().unwrap().len() <= LOCK_PRUNE_AT);
     }

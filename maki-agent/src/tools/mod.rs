@@ -44,11 +44,12 @@ use tokio::sync::Mutex;
 use crate::agent::{CallInstructions, LoadedInstructions, default_instruction_files};
 use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
-use crate::live_session::SessionMailbox;
+use crate::live_session::{AgentSeed, SessionMailbox};
 use crate::mcp::McpSession;
+use crate::parent_mode;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
-use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf};
+use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SessionControl, SharedBuf};
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_providers::Model;
 use maki_providers::RequestOptions;
@@ -468,7 +469,7 @@ pub enum ToolLive {
     /// The child registered (`true`) or lost (`false`) a background hook.
     Movable(bool),
     /// The child runs as this subagent task, which `/tasks` lists on its own.
-    Task(String),
+    Task(String, Arc<SessionControl>),
 }
 
 /// The chat whose plan mode blocks this work's writes, see
@@ -479,6 +480,11 @@ pub enum BackgroundFor {
     #[default]
     None,
     Chat(MakiId),
+    /// A task delegated to another process observes its original chat.
+    Remote {
+        chat: MakiId,
+        parent_mode: PathBuf,
+    },
     /// Foreground until the call moves, then the chat it moved to.
     Call(Arc<CallScope>),
 }
@@ -487,9 +493,18 @@ impl BackgroundFor {
     pub fn chat(&self) -> Option<MakiId> {
         match self {
             Self::None => None,
-            Self::Chat(chat) => Some(*chat),
+            Self::Chat(chat) | Self::Remote { chat, .. } => Some(*chat),
             Self::Call(scope) => scope.home().map(|home| home.chat),
         }
+    }
+
+    pub(crate) fn write_block(&self, target: &FileKey) -> Option<(MakiId, String)> {
+        let chat = self.chat()?;
+        let reason = match self {
+            Self::Remote { parent_mode, .. } => parent_mode::write_block(chat, parent_mode, target),
+            _ => AgentSeed::background_write_block(chat),
+        }?;
+        Some((chat, reason))
     }
 }
 

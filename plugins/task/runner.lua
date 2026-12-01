@@ -32,12 +32,18 @@ local INVALID_INPUT_PREFIX =
 local Runner = {}
 
 local opts = maki.api.register_options({
+  backend = { default = "builtin", desc = "Subagent execution backend: builtin or herdr-core." },
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
   allow_model = {
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
   },
 })
+
+if opts.backend ~= "builtin" and opts.backend ~= "herdr-core" then
+  error("plugins.task.backend must be 'builtin' or 'herdr-core'")
+end
+Runner.backend = opts.backend
 
 local schema = {
   type = "object",
@@ -107,7 +113,7 @@ local function bounded_errors(errors)
   return table.concat(out, "\n")
 end
 
-function Runner.prepare(input, ctx)
+function Runner.prepare(input, ctx, spec)
   local subagent_type = input.subagent_type or "research"
   if subagent_type ~= "research" and subagent_type ~= "general" then
     return nil, "unknown subagent type: " .. subagent_type
@@ -131,16 +137,24 @@ function Runner.prepare(input, ctx)
   end
 
   local explicit_spec = opts.allow_model and input.model or nil
-  local model, model_err = maki.agent.resolve_model(ctx, {
-    spec = explicit_spec,
-  })
-  if model_err then
-    return nil, model_err
+  local model
+  if spec then
+    model = { spec = spec.model_spec }
+  else
+    local model_err
+    model, model_err = maki.agent.resolve_model(ctx, { spec = explicit_spec })
+    if model_err then
+      return nil, model_err
+    end
   end
   -- A combo effort is the user's pick on the combo, so it outranks the
   -- parent's thinking cap; an explicit spec or thinking input stays capped.
   local combo_thinking = not explicit_spec and model.combo and model.thinking or nil
+  local delegation = spec and spec.delegation
   local thinking = input.thinking or combo_thinking
+  if delegation then
+    thinking = delegation.thinking
+  end
 
   local audience = subagent_type == "research" and "research_sub" or "general_sub"
   local prompt_id = subagent_type == "research" and "research" or "general"
@@ -173,9 +187,11 @@ function Runner.prepare(input, ctx)
       name = input.name,
       description = input.description,
       thinking = thinking,
-      thinking_unclamped = not input.thinking and combo_thinking ~= nil,
+      thinking_unclamped = delegation ~= nil or (not input.thinking and combo_thinking ~= nil),
+      fast = delegation and delegation.fast,
     },
-    message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
+    allowed_tools = delegation and delegation.tools,
+    message = input.prompt,
     prompt_id = prompt_id,
     capture = capture,
     -- The user may have built the combo long ago and logged out of its
@@ -184,12 +200,22 @@ function Runner.prepare(input, ctx)
   }
 end
 
-function Runner.run(sess, prepared, ctx)
+function Runner.run(sess, prepared, ctx, backgrounded)
+  backgrounded = backgrounded or function()
+    return ctx:backgrounded()
+  end
   local background, tool_defs, system
   repeat
-    background = ctx:backgrounded()
+    background = backgrounded()
     local tool_opts = { audience = prepared.options.audience, spec = prepared.options.model_spec, mcp = true }
-    if not background then
+    if prepared.allowed_tools then
+      tool_opts.only = {}
+      for _, name in ipairs(prepared.allowed_tools) do
+        if background or name ~= TASK_MESSAGE_TOOL then
+          table.insert(tool_opts.only, name)
+        end
+      end
+    elseif not background then
       tool_opts.except = { TASK_MESSAGE_TOOL }
     end
     local err
@@ -205,10 +231,11 @@ function Runner.run(sess, prepared, ctx)
     if err then
       return { llm_output = err, is_error = true }
     end
-  until background or not ctx:backgrounded()
+  until background or not backgrounded()
 
   local capture = prepared.capture
-  local result, err = sess:prompt(prepared.message .. (background and "" or SYNC_NOTE), {
+  local message = prepared.message .. (capture and STRUCTURED_OUTPUT_PROMPT_SUFFIX or "")
+  local result, err = sess:prompt(message .. (background and "" or SYNC_NOTE), {
     system = system,
     tools = tool_defs,
   })

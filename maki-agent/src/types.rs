@@ -1238,7 +1238,7 @@ pub struct TurnCompleteEvent {
 }
 
 /// What one run spent, itself and everything it spawned.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RunTotals {
     pub usage: TokenUsage,
     pub cost: Option<f64>,

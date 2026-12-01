@@ -404,4 +404,44 @@ case("the job count is taken from the job list on every event", function()
   maki.fn.joblist = real_joblist
 end)
 
+case("a_delegated_foreground_run_uses_the_parent_model_and_tool_list", function()
+  local runner = require("runner")
+  local input = { name = "Scout", description = "inspect", prompt = "find the answer", thinking = "high" }
+  local spec = {
+    model_spec = "test/exact",
+    background = false,
+    delegation = { thinking = "low", fast = false, tools = { "read", "task_message" } },
+  }
+  local prepared = assert(runner.prepare(input, {}, spec))
+  eq(prepared.options.model_spec, spec.model_spec)
+  eq(prepared.options.thinking, spec.delegation.thinking)
+  eq(prepared.options.fast, false)
+  local original_tools, original_system = maki.agent.tools, maki.agent.system_prompt
+  local allowed
+  maki.agent.tools = function(_, opts)
+    allowed = opts.only
+    return {}
+  end
+  maki.agent.system_prompt = function()
+    return "system"
+  end
+  local out = runner.run(
+    {
+      prompt = function(_, message)
+        assert(message:find(input.prompt, 1, true) and message:find("synchronously", 1, true))
+        return { text = "answer" }
+      end,
+    },
+    prepared,
+    {
+      backgrounded = function()
+        return false
+      end,
+    }
+  )
+  maki.agent.tools, maki.agent.system_prompt = original_tools, original_system
+  eq(table.concat(allowed, ","), "read")
+  eq(out.llm_output, "answer")
+end)
+
 th.report()

@@ -40,6 +40,11 @@ impl Drop for ExitOnPanic {
 async fn main() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
+    #[cfg(unix)]
+    if let Err(error) = maki_agent::herdr::apply_launch_env().await {
+        eprintln!("Core worker environment: {error}");
+        std::process::exit(1);
+    }
     let result = cmd::dispatch(Cli::parse()).await;
     // Detached export tasks die with the process; drain them here, before
     // the `exit` below skips every destructor.

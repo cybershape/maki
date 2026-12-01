@@ -1,4 +1,8 @@
+mod batch;
+
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
@@ -13,10 +17,14 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::agent::default_instruction_files;
 use crate::cancel::CancelToken;
+use crate::herdr::{Core, WorkerMarker};
 use crate::mcp::McpSession;
+use crate::parent_mode::ParentMode;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
-use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
+use crate::tools::{
+    BackgroundFor, FileAccess, FileKey, ToolContext, ToolRegistry, interpreter_ctx,
+};
 use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, ToolOutputLines};
 
 pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
@@ -71,6 +79,9 @@ struct Mailbox {
     /// Compaction a plugin queued. Notice drains leave it alone.
     compact: Option<CompactRequest>,
     outstanding: Vec<String>,
+    /// A launch may precede the move. Only a delivered answer (true) needs to
+    /// survive the gap between a preamble taking it and a checkpoint saving it.
+    worker_receipts: HashMap<String, bool>,
     task_ends: VecDeque<(String, String, TaskEnd)>,
     /// No run reads it again, so it takes no new receipts.
     closed: bool,
@@ -191,6 +202,9 @@ impl Mailbox {
     /// Answers `id` with a quiet notice that its result is lost. It stays
     /// unsettled until a run drains it, so quitting before that keeps it.
     fn push_lost(&mut self, id: &str, label: &TaskLabel) {
+        if let Some(delivered) = self.worker_receipts.get_mut(id) {
+            *delivered = true;
+        }
         self.push(lost_notice(id, label), false);
     }
 
@@ -358,7 +372,14 @@ pub struct AgentSeed {
     /// background work never thinks harder than the user asked. We keep a bool
     /// and not the mode on purpose. Handed to a background run, the mode would
     /// bring the plan prompt along, plus a free pass to write the plan file.
-    chat_settings: Mutex<(RequestOptions, bool)>,
+    chat_settings: Mutex<ChatSettings>,
+}
+
+#[derive(Default)]
+struct ChatSettings {
+    opts: RequestOptions,
+    planning: bool,
+    shared: Option<ParentMode>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -554,6 +575,18 @@ impl SessionMailbox {
         })
     }
 
+    pub(crate) fn take_quiet_settlements(&self) -> Vec<Message> {
+        self.change(|state| {
+            if state.wake {
+                return Vec::new();
+            }
+            let (settlements, pending): (Vec<_>, Vec<_>) =
+                state.pending.drain(..).partition(|m| m.settles().is_some());
+            state.pending = pending.into();
+            settlements
+        })
+    }
+
     pub fn claim_wake(&self) -> Vec<Message> {
         self.change(|state| if state.wake { state.take() } else { Vec::new() })
     }
@@ -584,11 +617,16 @@ impl SessionMailbox {
                 return;
             }
             if let Some(notice) = notice {
+                if let Some(delivered) = state.worker_receipts.get_mut(id) {
+                    *delivered = true;
+                }
                 let answer = TaskAnswer::Settles(settled(id, notice.end));
                 state.push(
                     answering(answer, notice.text, notice.display, notice.markdown),
                     notice.wake,
                 );
+            } else {
+                state.worker_receipts.remove(id);
             }
         });
     }
@@ -615,6 +653,7 @@ impl SessionMailbox {
     pub fn forget(&self, id: &str) {
         self.change(|state| {
             state.untrack(id);
+            state.worker_receipts.remove(id);
             state.task_ends.retain(|(known, _, _)| known != id);
             state
                 .pending
@@ -626,6 +665,28 @@ impl SessionMailbox {
     /// Every receipt whose answer is not in a run's history yet.
     pub fn unsettled(&self) -> Vec<String> {
         lock(&self.live.mailbox).unsettled().cloned().collect()
+    }
+
+    pub(crate) fn retain_worker_receipt(&self, id: &str) {
+        lock(&self.live.mailbox)
+            .worker_receipts
+            .entry(id.to_owned())
+            .or_insert(false);
+    }
+
+    pub(crate) fn saved_worker_receipt(&self, id: &str) {
+        lock(&self.live.mailbox).worker_receipts.remove(id);
+    }
+
+    pub fn checkpoint_receipts(&self) -> Vec<String> {
+        let state = lock(&self.live.mailbox);
+        let mut ids: Vec<_> = state.unsettled().cloned().collect();
+        for (id, delivered) in &state.worker_receipts {
+            if *delivered && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// How the answer still queued for `id` says its task ended. `None` while
@@ -694,6 +755,14 @@ impl SessionMailbox {
     /// goes away first answers with the tool name, so no task waits on a dead
     /// host.
     pub fn restore_lost(&self, ids: &[String], history: &[Message]) {
+        self.restore_receipts(ids, history, None);
+    }
+
+    pub fn restore_background(&self, ids: &[String], history: &[Message], data_dir: &Path) {
+        self.restore_receipts(ids, history, Some(data_dir));
+    }
+
+    fn restore_receipts(&self, ids: &[String], history: &[Message], data_dir: Option<&Path>) {
         let names = history
             .iter()
             .flat_map(Message::tool_uses)
@@ -706,6 +775,8 @@ impl SessionMailbox {
             .filter_map(Message::settles)
             .map(|settled| settled.task.as_str())
             .collect();
+        let mut workers = Vec::new();
+        let mut batches = Vec::new();
         let late = self.change(|state| {
             for settled in history.iter().filter_map(Message::settles) {
                 state.remember_task_end(&settled.task, name(settled.task.as_str()), settled.end);
@@ -713,9 +784,30 @@ impl SessionMailbox {
             let mut late = Vec::new();
             for id in ids {
                 if completed.contains(id.as_str())
+                    || state.worker_receipts.get(id) == Some(&true)
                     || state.unsettled().any(|unsettled| unsettled == id)
                 {
                     continue;
+                }
+                if let Some(dir) = data_dir {
+                    if let Some(batch) =
+                        batch::Recovery::from_history(dir, self.session_id, id, history)
+                    {
+                        state.outstanding.push(id.clone());
+                        state.worker_receipts.insert(id.clone(), false);
+                        batches.push((id.clone(), batch));
+                        continue;
+                    }
+                    match WorkerMarker::read(dir, self.session_id, id) {
+                        Ok(Some(marker)) if marker.top_level() => {
+                            state.outstanding.push(id.clone());
+                            state.worker_receipts.insert(id.clone(), false);
+                            workers.push((id.clone(), marker, name(id.as_str()).to_owned()));
+                            continue;
+                        }
+                        Err(error) => tracing::warn!(id, %error, "cannot read Herdr worker marker"),
+                        _ => (),
+                    }
                 }
                 state.remember_task_end(id, name(id.as_str()), TaskEnd::Lost);
                 let (label, header) = TaskLabel::of_receipt(history, id);
@@ -726,6 +818,36 @@ impl SessionMailbox {
             }
             late
         });
+        for (id, batch) in batches {
+            tokio::spawn(batch.run(self.clone(), id));
+        }
+        for (id, marker, name) in workers {
+            let mailbox = self.clone();
+            tokio::spawn(async move {
+                let (end, output) = marker
+                    .result(&Core::discover(), mailbox.session_id)
+                    .await
+                    .unwrap_or_else(|error| (TaskEnd::Failed, format!("herdr-core: {error}")));
+                let (text, display, _) = result_notice(
+                    &TaskLabel::new(LOST_TOOL, Some(&name)),
+                    &id,
+                    end != TaskEnd::Finished,
+                    end == TaskEnd::Cancelled,
+                    &output,
+                );
+                mailbox.remember_task_end(&id, &id, &name, end);
+                mailbox.settle(
+                    &id,
+                    Some(BackgroundNotice {
+                        text,
+                        display: Some(&display),
+                        wake: true,
+                        end,
+                        markdown: end == TaskEnd::Finished,
+                    }),
+                );
+            });
+        }
         for (id, tool, header) in late {
             let mailbox = self.clone();
             tokio::spawn(async move {
@@ -791,7 +913,12 @@ impl SessionMailbox {
     pub fn publish_seed(&self, mut seed: AgentSeed) -> Arc<AgentSeed> {
         let mut published = lock(&self.live.seed);
         if let Some(previous) = published.upgrade() {
-            *lock(&seed.chat_settings) = *lock(&previous.chat_settings);
+            let mut old = lock(&previous.chat_settings);
+            seed.chat_settings = Mutex::new(ChatSettings {
+                opts: old.opts,
+                planning: old.planning,
+                shared: old.shared.take(),
+            });
             seed.file_access = previous.file_access.sharing_locks();
         }
         let seed = Arc::new(seed);
@@ -834,6 +961,7 @@ impl AgentSeed {
         model_policy: Arc<ModelPolicy>,
     ) -> Self {
         Self {
+            file_access: FileAccess::for_session(session_id.id(), config.core_tasks),
             session_id,
             model_slot,
             config,
@@ -841,7 +969,6 @@ impl AgentSeed {
             permissions,
             mcp,
             timeouts,
-            file_access: FileAccess::fresh(),
             model_policy,
             chat_settings: Mutex::default(),
             instruction_files: ArcSwap::from_pointee(default_instruction_files()),
@@ -856,11 +983,41 @@ impl AgentSeed {
     }
 
     pub fn set_chat_settings(&self, opts: RequestOptions, mode: &AgentMode) {
-        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
+        let mut settings = lock(&self.chat_settings);
+        settings.opts = opts;
+        let planning = mode.plan_path().is_some();
+        if planning != settings.planning {
+            if let Some(shared) = &settings.shared
+                && let Err(error) = shared.switch(planning)
+            {
+                tracing::warn!(%error, "could not publish parent mode; revoking delegated writes");
+                settings.shared = None;
+            }
+            settings.planning = planning;
+        }
     }
 
     pub fn chat_opts(&self) -> RequestOptions {
-        lock(&self.chat_settings).0
+        lock(&self.chat_settings).opts
+    }
+
+    /// Lazily publish the live mode for a task running in another process.
+    pub fn share_parent_mode(chat: MakiId) -> io::Result<Option<PathBuf>> {
+        let Some(live) = lock(&LIVE_SESSIONS).get(&chat).and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+        // Serialize creation with publish_seed, which moves the publisher on a rewind.
+        let published = lock(&live.seed);
+        let Some(seed) = published.upgrade() else {
+            return Ok(None);
+        };
+        let mut settings = lock(&seed.chat_settings);
+        let planning = settings.planning;
+        let shared = match &mut settings.shared {
+            Some(shared) => shared,
+            slot @ None => slot.insert(ParentMode::new(planning)?),
+        };
+        Ok(Some(FileKey::new(shared.path()).as_path().to_owned()))
     }
 
     /// Why background work for `chat` may not change a file right now.
@@ -873,8 +1030,9 @@ impl AgentSeed {
         let Some(seed) = Self::live(chat) else {
             return Some(MailboxError::Session(chat).to_string());
         };
-        let (_, planning) = *lock(&seed.chat_settings);
-        planning.then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
+        lock(&seed.chat_settings)
+            .planning
+            .then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
     }
 
     /// No chat shows this work, so its events go to a channel nobody reads.
@@ -1590,6 +1748,7 @@ mod tests {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         assert!(AgentSeed::live(id).is_none());
+        assert!(AgentSeed::share_parent_mode(id).unwrap().is_none());
 
         let owned = mailbox.publish_seed(stub_seed(id));
         assert!(Arc::ptr_eq(&AgentSeed::live(id).unwrap(), &owned));
@@ -1607,7 +1766,9 @@ mod tests {
         let old = mailbox.publish_seed(stub_seed(id));
         old.set_chat_settings(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()));
 
+        let path = AgentSeed::share_parent_mode(id).unwrap().unwrap();
         let new = mailbox.publish_seed(stub_seed(id));
+        assert_eq!(AgentSeed::share_parent_mode(id).unwrap(), Some(path));
         drop(old);
 
         let live = AgentSeed::live(id).unwrap();
@@ -1672,14 +1833,14 @@ mod tests {
         let old = mailbox.publish_seed(stub_seed(id));
         let background = old.tool_context(CancelToken::none());
 
-        old.file_access.record_read(&key);
+        old.file_access.record_read(&key).unwrap();
         foreign_edit(&path);
-        background.file_access.record_read(&key);
+        background.file_access.record_read(&key).unwrap();
         assert!(old.file_access.check_before_edit(&key).is_err());
 
         let respawned = mailbox.publish_seed(stub_seed(id));
         drop(old);
-        let _held = respawned.file_access.acquire(&key).await;
+        let _held = respawned.file_access.acquire(&key).await.unwrap();
         assert!(
             background
                 .file_access

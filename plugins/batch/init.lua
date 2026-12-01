@@ -768,7 +768,7 @@ function Batch:hand_over()
   end
   local items = {}
   for i, c in ipairs(running) do
-    local header = header_text(c)
+    local header = header_text(c):gsub("[\r\n]+", " ")
     items[i] = string.format(MOVED_ITEM_FMT, tool_label(c))
       .. (header ~= "" and string.format(MOVED_ITEM_HEADER_FMT, header) or "")
   end

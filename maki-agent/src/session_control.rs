@@ -19,7 +19,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use maki_providers::TaskEnd;
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use crate::{
@@ -93,12 +93,13 @@ impl Turn {
 }
 
 struct ControlState {
-    inbox: VecDeque<AgentInput>,
+    inbox: VecDeque<(AgentInput, Delivery)>,
     activity: Activity,
     /// Only what [`SessionControl::end`] wrote down. Read through
     /// [`SessionControl::end_reason`], which also sees a cancel from above.
     ended: Option<EndReason>,
     result: Option<Result<String, String>>,
+    worker_stop: Option<oneshot::Receiver<String>>,
     turn: Turn,
 }
 
@@ -126,6 +127,7 @@ impl SessionControl {
                 activity: Activity::Idle,
                 ended: None,
                 result: None,
+                worker_stop: None,
                 turn: Turn::under(&cancel),
             }),
             pushed: Notify::new(),
@@ -143,7 +145,7 @@ impl SessionControl {
             return Err(reason);
         }
         let cutter = Cutter::of(input.source);
-        state.inbox.push_back(input);
+        state.inbox.push_back((input, delivery));
         if delivery == Delivery::Interrupt && state.activity == Activity::Running {
             state.turn.cut_by.get_or_insert(cutter);
             state.turn.trigger.handle().fire();
@@ -174,6 +176,17 @@ impl SessionControl {
     /// answered, say on a bad structured result.
     pub fn report(&self, result: Result<String, String>) {
         self.lock().result = Some(result);
+    }
+
+    /// Lets the moved call settle with the worker's partial output even when Lua has unwound.
+    pub fn worker_stop_channel(&self) -> oneshot::Sender<String> {
+        let (tx, rx) = oneshot::channel();
+        self.lock().worker_stop = Some(rx);
+        tx
+    }
+
+    pub fn take_worker_stop(&self) -> Option<oneshot::Receiver<String>> {
+        self.lock().worker_stop.take()
     }
 
     pub fn result(&self) -> Option<Result<String, String>> {
@@ -217,7 +230,7 @@ impl SessionControl {
         let inputs = mem::take(&mut self.lock().inbox);
         inputs
             .into_iter()
-            .map(|input| {
+            .map(|(input, _)| {
                 let _ = event_tx.send(AgentEvent::QueueItemConsumed {
                     text: input.message.clone(),
                     images: input.images.clone(),
@@ -228,7 +241,7 @@ impl SessionControl {
     }
 
     pub fn remove(&self, index: usize) -> Option<AgentInput> {
-        self.lock().inbox.remove(index)
+        self.lock().inbox.remove(index).map(|(input, _)| input)
     }
 
     pub fn len(&self) -> usize {
@@ -243,7 +256,7 @@ impl SessionControl {
         self.lock()
             .inbox
             .iter()
-            .map(|input| input.message.clone())
+            .map(|(input, _)| input.message.clone())
             .collect()
     }
 
@@ -258,8 +271,19 @@ impl SessionControl {
         state.turn.trigger.token()
     }
 
-    pub(crate) fn set_activity(&self, activity: Activity) {
+    pub fn set_activity(&self, activity: Activity) {
         self.lock().activity = activity;
+    }
+
+    /// The external worker consumes the same ordered inbox as an in-process run.
+    pub async fn next_delivery(&self) -> (AgentInput, Delivery) {
+        loop {
+            let notified = self.pushed.notified();
+            if let Some(input) = self.lock().inbox.pop_front() {
+                return input;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) async fn wait_nonempty(&self) {
@@ -292,7 +316,7 @@ impl InterruptSource for SessionControl {
         if state.turn.trigger.is_cancelled() {
             return None;
         }
-        let inputs: Vec<_> = state.inbox.drain(..).collect();
+        let inputs: Vec<_> = state.inbox.drain(..).map(|(input, _)| input).collect();
         (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
     }
 

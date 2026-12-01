@@ -1,0 +1,319 @@
+mod mail;
+
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use color_eyre::Result;
+use color_eyre::eyre::{Context, OptionExt, bail, eyre};
+use maki_agent::permissions::PermissionManager;
+use maki_agent::tools::{BackgroundFor, FileAccess, ToolInvocation, ToolLive, ToolRegistry};
+use maki_agent::{
+    AgentEvent, AgentMode, AgentSeed, CancelToken, Cutter, EndReason, EventSender, McpSession,
+    ModelSlot, RunLedger, SessionControl, SessionMailbox, ToolFilter, ToolOutputLines, agent, mcp,
+};
+use maki_config::project::{self, TrustMode};
+use maki_config::{Effect, PermissionRule, ProjectConfig, ToolKey};
+use maki_lua::herdr::{self, Core};
+use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
+use maki_providers::{Model, RequestOptions, Timeouts, provider};
+use maki_storage::id::SessionRef;
+use maki_storage::sessions::StoredThinking;
+use maki_ui::TaskTerminalEvent;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::unbounded_channel;
+
+#[derive(Deserialize)]
+struct Request {
+    session_id: String,
+    call_id: String,
+    cwd: PathBuf,
+    model_spec: String,
+    prompt: String,
+    input: TaskInput,
+    delegation: Delegation,
+}
+
+#[derive(Deserialize)]
+struct TaskInput {
+    name: String,
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct Delegation {
+    file_history: PathBuf,
+    stale_read_check: bool,
+    max_turns: Option<u32>,
+    mode: Mode,
+    plan_path: Option<PathBuf>,
+    parent_mode: Option<PathBuf>,
+    tools: Vec<String>,
+    mcp: bool,
+    thinking: String,
+    fast: bool,
+    yolo: bool,
+    can_ask: bool,
+    permission_rules: Vec<Rule>,
+    project_trusted: bool,
+    no_plugins: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Plan,
+    Build,
+}
+
+#[derive(Deserialize)]
+struct Rule {
+    tool: String,
+    scope: Option<String>,
+    effect: Effect,
+}
+
+impl Delegation {
+    fn mode(&self) -> Result<AgentMode> {
+        match (&self.mode, &self.plan_path) {
+            (Mode::Plan, Some(path)) => Ok(AgentMode::Plan(path.clone())),
+            (Mode::Build, None) => Ok(AgentMode::Build),
+            _ => bail!("invalid delegated plan path"),
+        }
+    }
+
+    fn rules(self) -> Result<Vec<PermissionRule>> {
+        self.permission_rules
+            .into_iter()
+            .map(|rule| {
+                Ok(PermissionRule {
+                    tool: ToolKey::parse(&rule.tool)?,
+                    scope: rule.scope,
+                    effect: rule.effect,
+                })
+            })
+            .collect()
+    }
+}
+
+fn invocation(host: &PluginHost, spec: &Value) -> Result<Box<dyn ToolInvocation>> {
+    let registry = ToolRegistry::global();
+    host.load_herdr_child()?;
+    let child = registry
+        .get(HERDR_CHILD_PLUGIN)
+        .filter(|entry| entry.source.plugin.as_ref() == HERDR_CHILD_PLUGIN)
+        .ok_or_eyre("child runner was not registered")?;
+    registry.clear_plugin(HERDR_CHILD_PLUGIN);
+    child
+        .tool
+        .parse(&json!({"spec": spec}))
+        .map_err(|e| eyre!("invalid task request: {e}"))
+}
+
+async fn execute(
+    core: &Core,
+    base: &str,
+    value: Value,
+    ledger: Arc<RunLedger>,
+) -> Result<(&'static str, String)> {
+    let Request {
+        session_id,
+        call_id,
+        cwd: delegated_cwd,
+        model_spec,
+        prompt,
+        input,
+        delegation,
+    } = serde_json::from_value(value.clone()).context("invalid delegated task")?;
+    let id: SessionRef = session_id.parse()?;
+    let mode = delegation.mode()?;
+    let opts = RequestOptions {
+        thinking: StoredThinking::parse_setting(&delegation.thinking)?.into(),
+        fast: delegation.fast,
+    };
+    let cwd = env::current_dir()?;
+    if !delegated_cwd.is_absolute() || cwd.canonicalize()? != delegated_cwd.canonicalize()? {
+        bail!("working directory differs from the delegated project");
+    }
+    let project = if delegation.project_trusted {
+        project::resolve_noninteractive(&cwd, TrustMode::Session).project_config
+    } else {
+        ProjectConfig::discover(&cwd)
+    };
+    let (host, config) =
+        super::cli_stack_for_project(delegation.no_plugins, false, &project, Vec::new()).await?;
+    let permissions = Arc::new(PermissionManager::new(
+        config.permissions,
+        cwd.clone(),
+        project.clone(),
+        host.plugin_rules(),
+    ));
+    let policy = Arc::new(config.provider.model_policy.clone());
+    let timeouts = Timeouts::from(&config.provider);
+    let mut model = Model::from_spec_with_policy(&model_spec, &policy).await?;
+    let provider = provider::from_model_async(&mut model, timeouts).await?;
+    let file_access = FileAccess::delegated(delegation.file_history.clone());
+    let mut agent_config = config.agent;
+    agent_config.stale_read_check = delegation.stale_read_check;
+    agent_config.max_turns = delegation.max_turns;
+    let allowed = ToolFilter::Only(delegation.tools.clone());
+    agent_config.disabled_tools.extend(
+        ToolRegistry::global()
+            .names()
+            .iter()
+            .filter(|name| !allowed.matches(name))
+            .map(ToString::to_string),
+    );
+    let background_for = match delegation.parent_mode.clone() {
+        Some(parent_mode) => BackgroundFor::Remote {
+            chat: id.id(),
+            parent_mode,
+        },
+        None => BackgroundFor::Chat(id.id()),
+    };
+    let can_ask = delegation.can_ask;
+    let has_mcp = delegation.mcp;
+    permissions.set_session_yolo(Some(delegation.yolo));
+    permissions.load_session_rules(delegation.rules()?);
+    let mcp = if has_mcp {
+        mcp::start_connected(&cwd, project).await.0
+    } else {
+        None
+    };
+    let mailbox = SessionMailbox::register(id.id());
+    let seed = mailbox.publish_seed(AgentSeed::new(
+        id,
+        Arc::new(
+            Arc::new(ModelSlot {
+                provider: Arc::from(provider),
+                model,
+            })
+            .into(),
+        ),
+        agent_config,
+        ToolOutputLines::default(),
+        permissions,
+        mcp.clone().map(|handle| McpSession::new(handle, &[])),
+        timeouts,
+        policy,
+    ));
+    seed.set_chat_settings(opts, &mode);
+    let instructions = agent::load_instructions(&cwd.to_string_lossy(), &seed.config.instructions);
+    seed.instruction_files.store(instructions.files);
+    let (trigger, token) = CancelToken::new();
+    let (events, mut rx) = unbounded_channel();
+    let (live, mut updates) = unbounded_channel();
+    let mut ctx = seed.tool_context(token);
+    ctx.ledger = ledger;
+    ctx.file_access = file_access;
+    ctx.background_for = background_for;
+    ctx.live_sink = Some(live);
+    ctx.mode = mode;
+    ctx.tool_filter = Arc::new(allowed);
+    ctx.tool_use_id = Some(call_id.clone());
+    ctx.event_tx = EventSender::new(events, 1);
+    ctx.prompt_slots = Arc::new(
+        host.event_handle()
+            .collect_prompt_slots(Some(&session_id))
+            .await,
+    );
+    // The child session creates its own answer channel when the host can ask.
+    ctx.user_response_rx = can_ask.then(|| Arc::new(Mutex::new(unbounded_channel().1)));
+    let title = format!("{} · {} · {}", input.name, input.description, model_spec);
+    let (screen, ui_events) = unbounded_channel();
+    let ui = maki_ui::interact_with_task(&title, &prompt, ui_events, config.storage.max_log_bytes);
+    let inbox_key = format!("{base}-i");
+    let snapshot = core.get(&inbox_key).await.map_err(|e| eyre!(e))?;
+    let invocation = invocation(&host, &value)?;
+    let run = invocation.execute(&ctx);
+    let mut mail = mail::Mail::new(base, session_id, call_id.clone());
+    mail.receive(snapshot)?;
+    mailbox.track(&call_id);
+    let prefix = format!("[Report from {}]\n", input.name);
+    let mut control: Option<Arc<SessionControl>> = None;
+    let mut local_stop = false;
+    let mut partial = String::new();
+    let incoming = mail::next(core, &inbox_key, mail.input_version);
+    tokio::pin!(ui, run, incoming);
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(update) = updates.recv() => {
+                if let ToolLive::Task(id, session) = update && id == call_id {
+                    if mail.deliver(&session, opts)? { mail.publish(core).await?; }
+                    let _ = screen.send(TaskTerminalEvent::Ready(Arc::clone(&session), opts));
+                    control = Some(session);
+                }
+            },
+            Some(event) = rx.recv() => {
+                if let AgentEvent::TextDelta { text } = &event.event { partial.push_str(text); }
+                let _ = screen.send(TaskTerminalEvent::Agent(Box::new(event)));
+            },
+            status = &mut ui, if !local_stop => {
+                status?;
+                local_stop = true;
+                if let Some(control) = &control { control.end(EndReason::Stopped(Cutter::User)); } else { trigger.handle().fire(); }
+            },
+            doc = &mut incoming => {
+                let pruned = mail.receive(doc?)?;
+                if let Some(control) = &control && (mail.deliver(control, opts)? || pruned) {
+                    mail.publish(core).await?;
+                }
+                incoming.set(mail::next(core, &inbox_key, mail.input_version));
+            },
+            Some(reports) = mailbox.next_wake() => {
+                if mail.reports(reports, &prefix) { mail.publish(core).await?; }
+            },
+            out = &mut run => {
+                if mail.reports(mailbox.drain(), &prefix) { mail.publish(core).await?; }
+                if local_stop || mail.stopped {
+                    let output = if partial.is_empty() { "Stopped by user".into() } else { format!("Stopped by user. Partial output:\n{partial}") };
+                    break Ok(("cancelled", output));
+                }
+                break out.output.map(|output| ("finished", output.as_text())).map_err(|e| eyre!(e));
+            },
+        }
+    };
+    if let Some(mcp) = mcp {
+        mcp.shutdown().await;
+    }
+    result
+}
+
+pub(super) async fn run(base: &str) -> Result<()> {
+    let core = Core::discover();
+    let request = core.get(&format!("{base}-q")).await.map_err(|e| eyre!(e))?;
+    let mut value = request.value;
+    let session_id = value["session_id"]
+        .as_str()
+        .ok_or_eyre("missing session_id")?;
+    let call_id = value["call_id"].as_str().ok_or_eyre("missing call_id")?;
+    if herdr::key(session_id, call_id) != base {
+        bail!("task key does not match request");
+    }
+    let call_id = call_id.to_owned();
+    if value.get("claimed").is_some() {
+        bail!("task already claimed");
+    }
+    value["claimed"] = Value::Bool(true);
+    core.set(&format!("{base}-q"), request.version, &value)
+        .await
+        .map_err(|e| eyre!(e))?;
+    let ledger = Arc::new(RunLedger::default());
+    let (end, output) = match core.read_request(base, value).await {
+        Ok(spec) => execute(&core, base, spec, Arc::clone(&ledger))
+            .await
+            .unwrap_or_else(|e| ("failed", format!("{e:#}"))),
+        Err(error) => ("failed", error),
+    };
+    core.publish_result(base, &call_id, end, &output, ledger.totals())
+        .await
+        .map_err(|e| eyre!(e))?;
+    println!(
+        "{}",
+        output.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")
+    );
+    Ok(())
+}

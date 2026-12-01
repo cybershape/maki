@@ -258,6 +258,15 @@ impl SessionTrack {
         }
     }
 
+    /// A quiet settlement can arrive after the last turn saved. Keep its
+    /// partial output in the transcript without starting another model turn.
+    pub(crate) fn save_quiet_settlements(&mut self) {
+        for notice in self.store.mailbox.take_quiet_settlements() {
+            self.history.push(notice);
+        }
+        self.settle();
+    }
+
     /// Puts what the session spent on it, and writes it when that or the
     /// transcript moved since the last write. A turn that changed nothing
     /// writes nothing: a write would move `updated_at`, which reorders
@@ -398,15 +407,21 @@ impl SessionStore {
             Arc::make_mut(&mut self.session).token_usage = usage;
             return Ok(());
         }
+        let mut pending_background = self.mailbox.checkpoint_receipts();
+        if !pending_background.is_empty() {
+            for settled in snapshot.messages.iter().filter_map(Message::settles) {
+                pending_background.retain(|id| id != &settled.task);
+            }
+        }
         let meta = SessionMeta {
             context_size,
-            pending_background: self.mailbox.unsettled(),
+            pending_background,
             ..self.session.meta.clone()
         };
         StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
             m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
         });
-        self.claim.persist(&self.session)
+        crate::herdr::persist_session(&self.claim, &self.session)
     }
 }
 

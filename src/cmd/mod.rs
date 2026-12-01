@@ -1,4 +1,5 @@
 mod acp;
+mod herdr_task;
 mod migrate;
 mod session;
 mod subcmd;
@@ -12,7 +13,7 @@ use color_eyre::eyre::Context;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
-use maki_config::{Config, load_env_files, load_permissions};
+use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -155,16 +156,24 @@ async fn cli_stack(
     no_jit: bool,
     trust_mode: TrustMode,
 ) -> Result<(PluginHost, Config)> {
-    // First, as in `cmd::tui::run`, so anything that resolves a model sees the
-    // models the TUI would.
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    maki_providers::model_registry::load(&storage).map_err(|e| color_eyre::eyre::eyre!(e))?;
-    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
+    let cwd = env::current_dir()?;
     // The `trust.paths` policy deliberately stops at the session entry points
     // (`cmd::tui`, `maki-acp`): a one-shot utility would record a grant the
     // user never saw, for a session it never runs.
     let trust = project::resolve_noninteractive(&cwd, trust_mode);
-    load_env_files(&trust.project_config);
+    let notices = trust.notices();
+    cli_stack_for_project(no_plugins, no_jit, &trust.project_config, notices).await
+}
+
+async fn cli_stack_for_project(
+    no_plugins: bool,
+    no_jit: bool,
+    project: &ProjectConfig,
+    notices: Vec<String>,
+) -> Result<(PluginHost, Config)> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    maki_providers::model_registry::load(&storage).map_err(|e| color_eyre::eyre::eyre!(e))?;
+    load_env_files(project);
 
     let mut host = PluginHost::start(
         Arc::clone(ToolRegistry::global_arc()),
@@ -181,24 +190,21 @@ async fn cli_stack(
             // `notices`, not `warning`: these commands never ask, so the
             // skipped path and how to undo it are the only sign the project
             // config did nothing.
-            warnings.extend(trust.notices());
+            warnings.extend(notices);
             let raw = host
-                .load_init_files(
-                    InitFiles::resolve(&trust.project_config, no_plugins),
-                    warnings,
-                )
+                .load_init_files(InitFiles::resolve(project, no_plugins), warnings)
                 .context("load init.lua files")?;
             let mut config = raw
                 .unwrap_or_default()
                 .into_config(&names(host)?)
                 .context("invalid config")?;
-            config.permissions = load_permissions(&trust.project_config);
+            config.permissions = load_permissions(project);
             config.validate()?;
             Ok(config)
         },
     )
     .await?;
-    setup::init_logging(&config.storage, trust.project_config.config_root());
+    setup::init_logging(&config.storage, project.config_root());
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
     report_warnings(warnings);
@@ -207,7 +213,11 @@ async fn cli_stack(
 
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
+    maki_lua::herdr::set_no_plugins(cli.no_plugins);
     cli.check_run_path_flags()?;
+    if let Some(base) = cli.herdr_task.take() {
+        return herdr_task::run(&base).await;
+    }
     // First, so anything moved out of `~/.maki` lands before this start writes
     // a file of its own. `migrate xdg` is the same move asked for by hand.
     let legacy_notice = match cli.command {

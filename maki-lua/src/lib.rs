@@ -5,6 +5,7 @@ pub mod chunks;
 pub mod docs;
 pub mod docs_render;
 mod error;
+pub use maki_agent::herdr;
 mod hook;
 mod jobs;
 pub mod key;
@@ -46,7 +47,8 @@ pub use jobs::set_shell_preference;
 pub use key::{Key, PASTE, RESERVED_KEYS, is_reserved};
 pub use key_lint::KEY_WARNING;
 pub use loader::{
-    EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
+    EventHandle, HERDR_CHILD_PLUGIN, InitFiles, PERMISSION_NAME_WARNING, PluginHost,
+    SKIPPED_PLUGIN_WARNING,
 };
 pub use maki_agent::SessionEndReason;
 pub use pack::{

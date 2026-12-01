@@ -29,8 +29,7 @@ use crate::tools::{
     ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
 };
 use crate::{
-    AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
-    ToolStartEvent,
+    AgentError, AgentEvent, CallRecord, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use maki_config::ToolKey;
 use maki_storage::id::SessionRef;
@@ -1020,7 +1019,14 @@ async fn run_native_tool(
     // both pass before either writes.
     let _guard = match &mutated {
         Some(key) => {
-            let guard = ctx.file_access.acquire(key).await;
+            let guard = match ctx.file_access.acquire(key).await {
+                Ok(guard) => guard,
+                Err(e) => return done_error(format!("lock {}: {e}", key.as_path().display())),
+            };
+            // The chat can enter plan mode while approval or the file lock is pending.
+            if let Some((_, reason)) = ctx.background_for.write_block(key) {
+                return done_error(reason);
+            }
             if ctx.config.stale_read_check
                 && invocation.stale_read_check()
                 && let Err(message) = ctx.file_access.check_before_edit(key)
@@ -1042,8 +1048,12 @@ async fn run_native_tool(
     if result.output.is_ok()
         && result.moved.is_none()
         && let Some(key) = &mutated
+        && let Err(e) = ctx.file_access.record_read(key)
     {
-        ctx.file_access.record_read(key);
+        return done_error(format!(
+            "updated {} but failed to record write: {e}",
+            key.as_path().display()
+        ));
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1128,9 +1138,7 @@ fn emit_raw_start(
 
 /// Why a file-mutating tool is stopped before its permission check, if it is.
 fn mutation_block(ctx: &ToolContext, name: &str, key: &FileKey) -> Option<String> {
-    if let Some(chat) = ctx.background_for.chat()
-        && let Some(reason) = AgentSeed::background_write_block(chat)
-    {
+    if let Some((chat, reason)) = ctx.background_for.write_block(key) {
         warn!(
             tool = %name,
             %chat,
@@ -1582,7 +1590,7 @@ mod tests {
     use crate::agent::history::History;
     use crate::call_scope::{MovedTrigger, TaskHome};
     use crate::cancel::CancelToken;
-    use crate::live_session::{BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
+    use crate::live_session::{AgentSeed, BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::permissions::{
@@ -2639,6 +2647,31 @@ mod tests {
         .await;
 
         assert_eq!(done.output.as_text(), expected);
+    }
+
+    #[tokio::test]
+    async fn delegated_write_rechecks_after_waiting_for_a_file() {
+        let chat = MakiId::generate();
+        let mailbox = SessionMailbox::register(chat);
+        let seed = mailbox.publish_seed(stub_seed(chat));
+        let mut ctx = build_ctx();
+        ctx.registry = registered(Arc::new(HookMock(None)));
+        ctx.background_for = BackgroundFor::Remote {
+            chat,
+            parent_mode: AgentSeed::share_parent_mode(chat).unwrap().unwrap(),
+        };
+        let guard = ctx
+            .file_access
+            .acquire(&FileKey::new(Path::new(PLAN_PATH)))
+            .await
+            .unwrap();
+        let input = call_input(PLAN_PATH);
+        let mut done = pin!(dispatch_nested(&ctx, HOOK_TOOL_NAME, &input));
+        assert!(done.as_mut().now_or_never().is_none());
+        seed.set_chat_settings(Default::default(), &planning());
+        drop(guard);
+        let done = done.await;
+        assert_eq!(done.output.as_text(), BACKGROUND_PLAN_WRITE_DENIED);
     }
 
     /// A plugin keys its state on these, so a stage firing under another
@@ -3858,7 +3891,7 @@ mod tests {
         let key = FileKey::new(&path);
 
         let ctx = stub_ctx(&AgentMode::Build);
-        ctx.file_access.record_read(&key);
+        ctx.file_access.record_read(&key).unwrap();
         fs::write(&path, "modified").unwrap();
         future_mtime(&path);
 

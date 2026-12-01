@@ -44,6 +44,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::spawn_blocking;
 use tracing::info;
 
+use super::herdr::Worker;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
 use crate::api::ui::buf::BufHandle;
@@ -55,6 +56,8 @@ use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, K
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
 
+const CORE_BUDGET_NOTICE: &str =
+    "--max-budget-usd uses the builtin task runner so all subagents share the session budget";
 const INTERRUPT_OPT: &str = "interrupt";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
@@ -144,6 +147,28 @@ fn session_opts(
         fast: fast.unwrap_or(parent.fast),
     }
     .clamped(model)
+}
+
+fn parse_session_thinking(
+    value: Option<LuaValue>,
+) -> LuaResult<Result<Option<ThinkingConfig>, String>> {
+    let Some(value) = value else {
+        return Ok(Ok(None));
+    };
+    let setting = match value {
+        LuaValue::String(s) => s.to_str()?.to_owned(),
+        LuaValue::Integer(n) => n.to_string(),
+        LuaValue::Number(n) => n.to_string(),
+        other => {
+            return Ok(Err(format!(
+                "thinking must be string or number, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    Ok(StoredThinking::parse_setting(&setting)
+        .map(|stored| Some(ThinkingConfig::from(stored)))
+        .map_err(|e| format!("invalid thinking: {e}")))
 }
 
 /// The ctx-less form borrows a live chat session's settings by id. We copy
@@ -797,6 +822,85 @@ async fn tools(
     Ok((Some(json_to_lua(&lua, &defs)?), None))
 }
 
+/// Resolve the effective settings and permission bounds for a delegated task.
+/// @param ctx LuaCtx Parent agent context.
+/// @param opts table Session options with resolved model_spec and audience.
+/// @return (table?, string?) Delegated settings or an error.
+#[lua_fn]
+async fn delegation(
+    lua: Lua,
+    #[ctx] perms: PluginPermissions,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Table,
+) -> LuaResult<Pair<LuaValue>> {
+    require(&lua, &perms, Permission::SessionSettings)?;
+    let agent = try_pair!(dispatch_ctx(&ctx, "delegation")).clone();
+    if agent.config.max_budget_usd.is_some() {
+        eprintln!("{CORE_BUDGET_NOTICE}");
+        let settings = lua.create_table()?;
+        settings.set("shared_budget", true)?;
+        return Ok((Some(LuaValue::Table(settings)), None));
+    }
+    let spec: String = opts.get("model_spec")?;
+    let model = if agent.model.spec() == spec {
+        Model::clone(&agent.model)
+    } else {
+        try_pair!(Model::from_spec_with_policy(&spec, &agent.model_policy).await)
+    };
+    let request = session_opts(
+        try_pair!(parse_session_thinking(opts.opt("thinking")?)?),
+        opts.opt_bool("thinking_unclamped").unwrap_or(false),
+        opts.opt_bool("fast"),
+        agent.opts,
+        &model,
+    );
+    let tool_opts = lua.create_table()?;
+    tool_opts.set("audience", opts.get::<String>("audience")?)?;
+    tool_opts.set("spec", spec)?;
+    let mcp = opts.opt_bool("mcp").unwrap_or(false) && agent.mcp.is_some();
+    tool_opts.set("mcp", mcp)?;
+    let (defs, err) = tools(lua.clone(), LuaEither::Left(ctx), Some(tool_opts)).await?;
+    let Some(LuaValue::Table(defs)) = defs else {
+        return Ok(err_pair(err.unwrap_or_else(|| TOOLS_ARRAY_ERR.to_owned())));
+    };
+    let mut names = Vec::new();
+    for def in defs.sequence_values::<Table>() {
+        let name: String = def?.get("name")?;
+        if agent.tool_filter.matches(&name) {
+            names.push(name);
+        }
+    }
+    let parent_mode = match &agent.background_for {
+        BackgroundFor::Remote { parent_mode, .. } => Some(parent_mode.clone()),
+        owner => match owner.chat() {
+            Some(chat) => {
+                let Some(path) = try_pair!(AgentSeed::share_parent_mode(chat)) else {
+                    return Ok(err_pair(not_live(chat)));
+                };
+                Some(path)
+            }
+            None => match &agent.session_id {
+                Some(id) => try_pair!(AgentSeed::share_parent_mode(id.id())),
+                None => None,
+            },
+        },
+    };
+    let settings = serde_json::json!({
+        "file_history": try_pair!(agent.file_access.shared_history().ok_or("missing Core file-access state directory")),
+        "stale_read_check": agent.config.stale_read_check,
+        "parent_mode": parent_mode,
+        "thinking": request.thinking.to_string(), "fast": request.fast, "tools": names,
+        "mode": if agent.mode.plan_path().is_some() { "plan" } else { "build" },
+        "plan_path": agent.mode.plan_path(), "mcp": mcp, "can_ask": agent.user_response_rx.is_some() && agent.task_id.is_none(),
+        "permission_rules": agent.permissions.session_rules_snapshot(),
+        "project_trusted": agent.permissions.project_is_trusted(),
+        "no_plugins": crate::herdr::no_plugins(),
+        "max_turns": agent.config.max_turns,
+        "yolo": agent.permissions.is_yolo(),
+    });
+    Ok((Some(json_to_lua(&lua, &settings)?), None))
+}
+
 /// Every tool name this context can dispatch: registry tools, MCP tools
 /// (deferred ones included), host tools (ACP client tools, a subagent's
 /// `structured_output`) and `tool_search`. Reach for it when you expose tools
@@ -1236,29 +1340,7 @@ async fn session(
         }
     }
 
-    // Numbers take the same route as strings: `parse_setting` already spells
-    // out every accepted word and budget, so there is one grammar and one
-    // error message instead of a second one per Lua number type.
-    let requested_thinking = match thinking_val {
-        None => None,
-        Some(value) => {
-            let setting = match &value {
-                LuaValue::String(s) => s.to_str()?.to_owned(),
-                LuaValue::Integer(n) => n.to_string(),
-                LuaValue::Number(n) => n.to_string(),
-                other => {
-                    return Ok(err_pair(format!(
-                        "thinking must be string or number, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
-            match StoredThinking::parse_setting(&setting) {
-                Ok(stored) => Some(ThinkingConfig::from(stored)),
-                Err(e) => return Ok(err_pair(format!("invalid thinking: {e}"))),
-            }
-        }
-    };
+    let requested_thinking = try_pair!(parse_session_thinking(thinking_val)?);
     let opts = session_opts(
         requested_thinking,
         thinking_unclamped,
@@ -1318,11 +1400,6 @@ async fn session(
         },
     };
 
-    if owner.is_none()
-        && let Some(sink) = &agent_ctx.live_sink
-    {
-        let _ = sink.send(ToolLive::Task(ui_id.clone()));
-    }
     tokio::spawn(relay_session_events(
         sub_events,
         upstream.clone(),
@@ -1336,6 +1413,11 @@ async fn session(
     // draining the map at run end must leave a moved one running. A handle
     // under an id that is already cancelled fires at once.
     let control = Arc::new(SessionControl::new(&agent_ctx.cancel));
+    if owner.is_none()
+        && let Some(sink) = &agent_ctx.live_sink
+    {
+        let _ = sink.send(ToolLive::Task(ui_id.clone(), Arc::clone(&control)));
+    }
     // Several sessions can share one `ui_id`, so keep the slot and retire
     // only ours on close instead of clearing the whole key.
     let cancel_slot = agent_ctx
@@ -1611,7 +1693,7 @@ lua_table! {
     /// })
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        resolve_model, system_prompt, tools, callable_tools, mcp_libraries, call_tool,
+        resolve_model, system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool,
         session(plugin, perms), list,
     ]
 }
@@ -1650,7 +1732,7 @@ impl LiveCallbacks<'_> {
                 None
             }
             ToolLive::Movable(movable) => call_opt(&self.on_movable, movable).await,
-            ToolLive::Task(id) => call_opt(&self.on_task, id).await,
+            ToolLive::Task(id, _) => call_opt(&self.on_task, id).await,
         };
         if let Some(Err(e)) = res {
             tracing::warn!(tool = self.tool, error = %e, "call_tool callback failed");
@@ -1920,12 +2002,64 @@ impl TurnHost for PromptHost<'_> {
     }
 }
 
-struct LuaSession {
+pub(super) struct LuaSession {
     permissions: PluginPermissions,
     inner: Arc<AsyncMutex<SessionState>>,
     /// Kept outside the lock, which a running prompt holds for the whole run,
     /// so `send` and `close` still reach the session.
     cancellation: Arc<SessionCancellation>,
+}
+
+impl LuaSession {
+    pub(super) fn worker(&self, base: &str, prompt: String) -> Result<Worker, String> {
+        let s = self
+            .inner
+            .try_lock()
+            .map_err(|_| "session already running")?;
+        let session = s
+            .params
+            .session_id
+            .as_ref()
+            .ok_or("missing parent session id")?;
+        let call = &self.cancellation.ui_id;
+        if crate::herdr::key(&session.id().to_string(), call) != base {
+            return Err("worker key does not match the session and call".into());
+        }
+        if let Some(reason) = self.cancellation.control.ended() {
+            return Err(reason.to_string());
+        }
+        let info = SubagentInfo {
+            parent_tool_use_id: call.clone(),
+            name: s.name.clone(),
+            description: s.description.clone(),
+            prompt: Some(prompt),
+            model: Some(s.params.model.spec()),
+            opts: Some(s.opts),
+            answer_tx: None,
+            control: Arc::clone(&self.cancellation.control),
+            parent_call: self.cancellation.parent_call(),
+        };
+        s.subagent_info
+            .set(info)
+            .map_err(|_| "session already started")?;
+        self.cancellation.control.set_activity(Activity::Running);
+        let _ = s.sub_event_tx.send(AgentEvent::QueueDrained);
+        Ok(Worker {
+            session: session.id(),
+            call: call.clone(),
+            receipt: self
+                .cancellation
+                .adoption
+                .as_ref()
+                .map(|a| a.call.id().to_owned()),
+            name: s.name.clone(),
+            background: s.params.background_for.clone(),
+            control: Arc::clone(&self.cancellation.control),
+            events: s.sub_event_tx.clone(),
+            ledger: Arc::clone(&s.params.ledger),
+            stopped: self.cancellation.control.worker_stop_channel(),
+        })
+    }
 }
 
 struct SessionCancellation {

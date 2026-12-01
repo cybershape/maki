@@ -6596,6 +6596,7 @@ mod tests {
 
     /// Every type Lua can own whose `Drop` gives something back.
     enum LuaOwned {
+        HerdrLaunch,
         WaitLease,
         DepthGuard,
         TaskScope,
@@ -6621,6 +6622,7 @@ mod tests {
         lua.gc_collect().unwrap();
     }
 
+    #[test_case(LuaOwned::HerdrLaunch ; "herdr_launch")]
     #[test_case(LuaOwned::WaitLease ; "wait_lease")]
     #[test_case(LuaOwned::DepthGuard ; "depth_guard")]
     #[test_case(LuaOwned::TaskScope ; "task_scope")]
@@ -6631,6 +6633,11 @@ mod tests {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
         match owned {
+            LuaOwned::HerdrLaunch => {
+                let (launch, abandoned) = CancelToken::new();
+                drop_in_collector(&lua, launch);
+                assert!(abandoned.is_cancelled());
+            }
             LuaOwned::WaitLease => {
                 let owner = JobOwner::Plugin(Arc::from(TEST_PLUGIN));
                 let id = with_jobs(&lua, |store| store.start(JobSpec::new(owner, SLEEPING_JOB)))

@@ -390,6 +390,9 @@ local function handler(input, ctx)
       waiting:set_lines({})
     end
 
+    if Runner.backend == "herdr-core" then
+      return require("herdr_parent").run(sess, prepared, input, ctx, Runner.run)
+    end
     return Runner.run(sess, prepared, ctx)
   end)
 

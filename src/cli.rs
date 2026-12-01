@@ -87,6 +87,9 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    #[arg(long, hide = true, exclusive = true, value_name = "BASE")]
+    pub herdr_task: Option<String>,
+
     /// Non-interactive mode. Runs the prompt and exits. Compatible with Claude Code's --print flag
     #[arg(short, long)]
     pub print: bool,

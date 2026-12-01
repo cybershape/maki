@@ -68,12 +68,14 @@ impl BackgroundMode {
     }
 }
 
-/// Registered before the first run, so the receipts a stored session left
-/// unsettled come back as lost notices that run reads.
-fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
+fn open_mailbox(resumed: &Resumed, claim: &SessionClaim) -> SessionMailbox {
     let mailbox = SessionMailbox::register(resumed.id.id());
     if let Some(session) = &resumed.session {
-        mailbox.restore_lost(&session.meta.pending_background, session.messages());
+        mailbox.restore_background(
+            &session.meta.pending_background,
+            &resumed.history,
+            &claim.data_dir(),
+        );
     }
     mailbox
 }
@@ -527,7 +529,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
 
     let session_ref = params.resumed.id.clone();
-    let mailbox = open_mailbox(&params.resumed);
+    let mailbox = open_mailbox(&params.resumed, &params.claim);
 
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let mut permissions_config = params.permissions_config;
@@ -575,9 +577,10 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 Arc::clone(&params.model_policy),
             )
         });
-        let file_access = seed
-            .as_ref()
-            .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
+        let file_access = seed.as_ref().map_or_else(
+            || FileAccess::for_session(session_ref_clone.id(), params.config.core_tasks),
+            |seed| Arc::clone(&seed.file_access),
+        );
         let mut inputs = Inputs {
             host: input_rx,
             modes: mode_rx,
@@ -730,6 +733,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             run_id += 1;
         }
         inputs.warn_if_stopped();
+        if !inputs.stop.is_cancelled() {
+            track.save_quiet_settlements();
+        }
         Some(track)
     }));
 
@@ -1732,15 +1738,90 @@ mod tests {
         assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
     }
 
-    #[test]
-    fn open_mailbox_restores_the_receipts_a_stored_session_left() {
+    #[tokio::test]
+    async fn idle_exit_persists_quiet_cancellation_without_a_woken_turn() {
+        const SLUG: &str = "quiet-exit";
+        const PARTIAL: &str = "partial output before cancellation";
+        plugin::begin_load();
+        let _listed = register_listed(SLUG, lists_window);
+        plugin::commit_load();
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) = spawn_listing_session(
+            &tmp,
+            plugin_model(SLUG),
+            BackgroundMode::KeepAlive(LONG_WAIT),
+        )
+        .await;
+        let id = handle.session_id.id();
+        let mailbox = SessionMailbox::open(id).unwrap();
+        mailbox.track(TASK_ID);
+        handle
+            .input_tx
+            .send(prompt_in(AgentMode::Build).into())
+            .unwrap();
+        assert_eq!(next_done(&mut events).await, DoneReason::MaxTurns);
+        mailbox.settle(
+            TASK_ID,
+            Some(BackgroundNotice {
+                text: PARTIAL.into(),
+                display: None,
+                wake: false,
+                end: TaskEnd::Cancelled,
+                markdown: false,
+            }),
+        );
+        drop(handle.input_tx);
+        assert!(endings_until_closed(&mut events).await.is_empty());
+        drop(await_shutdown(handle.task).await);
+        drop(mailbox);
+
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let stored = StoredSession::load(id, &dir).unwrap();
+        assert!(stored.meta.pending_background.is_empty());
+        let settlements: Vec<_> = stored
+            .messages()
+            .iter()
+            .filter(|m| m.settles().is_some())
+            .collect();
+        let [notice] = settlements.as_slice() else {
+            panic!("expected one settlement")
+        };
+        let settled = notice.settles().unwrap();
+        assert_eq!(settled.task, TASK_ID);
+        assert_eq!(settled.end, TaskEnd::Cancelled);
+        assert_eq!(notice.first_text_content(), Some(PARTIAL));
+        let claim = SessionClaim::acquire(id, &dir).unwrap();
+        let resumed = open_mailbox(&Resumed::stored(SessionRef::from(id), stored), &claim);
+        assert!(resumed.unsettled().is_empty());
+        assert!(!resumed.has_wake());
+    }
+
+    #[test_case(false ; "pending")]
+    #[test_case(true ; "history_already_settled")]
+    fn open_mailbox_restores_the_receipts_a_stored_session_left(settled: bool) {
         let mut stored = StoredSession::new("", CWD);
         stored.meta.pending_background = vec![TASK_ID.into()];
-        let resumed = Resumed::stored(SessionRef::from(MakiId::generate()), stored);
+        if settled {
+            let original = SessionMailbox::register(stored.id);
+            original.track(TASK_ID);
+            settle_waking(&original);
+            stored.push_message(original.claim_wake().pop().unwrap());
+        }
+        let tmp = TempDir::new().unwrap();
+        let claim = SessionClaim::acquire_in(stored.id, tmp.path()).unwrap();
+        let resumed = Resumed::stored(SessionRef::from(stored.id), stored);
 
-        let mailbox = open_mailbox(&resumed);
+        let mailbox = open_mailbox(&resumed, &claim);
 
-        assert_eq!(mailbox.unsettled(), [TASK_ID]);
+        assert_eq!(mailbox.unsettled().len(), usize::from(!settled));
+        assert_eq!(
+            mailbox.task_end(TASK_ID, false),
+            Some(if settled {
+                TaskEnd::Finished
+            } else {
+                TaskEnd::Lost
+            })
+        );
     }
 
     #[test_case(BackgroundMode::from_wait(None), false ; "zero_timeout")]

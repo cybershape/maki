@@ -252,7 +252,7 @@ impl App {
             yolo: self.permissions.persisted_yolo(),
             pending_background: self.live_mailbox().map_or_else(
                 || state.session.meta.pending_background.clone(),
-                SessionMailbox::unsettled,
+                SessionMailbox::checkpoint_receipts,
             ),
         }
     }
@@ -455,15 +455,16 @@ impl App {
         }
     }
 
-    /// Receipts the stored session left unanswered come back as lost notices,
-    /// so the model stops waiting for them. Only for a session installed from
-    /// its stored copy: anywhere else the ids are this process's own. The
-    /// mailbox skips ids it still tracks, such as those a `/reload` already
-    /// reported lost when it shut the old Lua host down.
+    /// Reattach stored worker receipts before ordinary lost notices are queued.
+    /// A mailbox handed over by `/reload` may already track or have answered them.
     pub(crate) fn restore_lost_background(&self) {
         if let Some(mailbox) = self.live_mailbox() {
             let session = &self.state.session;
-            mailbox.restore_lost(&session.meta.pending_background, session.messages());
+            mailbox.restore_background(
+                &session.meta.pending_background,
+                session.messages(),
+                &self.state.claim.data_dir(),
+            );
         }
     }
 

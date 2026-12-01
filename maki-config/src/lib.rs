@@ -603,6 +603,12 @@ impl RawConfig {
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         agent.instructions.compatibility = self.compatibility.clone();
         let plugins = PluginsConfig::from_plugins_and_packages(self.plugins, packages);
+        agent.core_tasks = plugins
+            .opts
+            .get("task")
+            .and_then(|opts| opts.get("backend"))
+            .and_then(JsonValue::as_str)
+            == Some("herdr-core");
         if plugins.tool_hidden.iter().any(|name| name == "task") {
             for &tool in TASK_HIDDEN_TOOLS {
                 if !agent.disabled_tools.iter().any(|t| t == tool) {
@@ -1206,7 +1212,7 @@ enum ScopeSet {
     Scopes(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effect {
     Allow,
@@ -1377,7 +1383,7 @@ pub enum ToolKeyParseError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PermissionRule {
     pub tool: ToolKey,
     pub scope: Option<String>,
@@ -1685,6 +1691,10 @@ pub struct AgentConfig {
     )]
     pub stale_read_check: bool,
 
+    #[serde(skip)]
+    #[config(skip, default = "false")]
+    pub core_tasks: bool,
+
     #[config(
         default = true,
         desc = "Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
@@ -1737,6 +1747,7 @@ impl AgentConfig {
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
+            core_tasks: false,
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             max_turns: None,

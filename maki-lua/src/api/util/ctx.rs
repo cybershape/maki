@@ -646,6 +646,7 @@ impl UserData for LuaCtx {
             let file_access = Arc::clone(&agent.file_access);
             spawn_blocking(move || file_access.record_read(&FileKey::new(Path::new(&path))))
                 .await
+                .map_err(mlua::Error::external)?
                 .map_err(mlua::Error::external)?;
             Ok((Some(true), None))
         });
