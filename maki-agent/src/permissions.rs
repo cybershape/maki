@@ -467,16 +467,20 @@ impl PermissionManager {
         &self,
         tool: &ToolKey,
         session: Option<&SessionRef>,
-    ) -> Option<PermissionRule> {
-        if !matches!(tool, ToolKey::Native(name) if name.as_ref() == READ_TOOL) {
-            return None;
+    ) -> Vec<PermissionRule> {
+        let (ToolKey::Native(name), Some(data), Some(session)) = (tool, &self.plugin_data, session)
+        else {
+            return Vec::new();
+        };
+        if name.as_ref() != READ_TOOL {
+            return Vec::new();
         }
-        let dir = self.plugin_data.as_ref()?.join(session?.id().to_string());
-        Some(PermissionRule {
+        let dir = data.join(session.id().to_string());
+        vec![PermissionRule {
             tool: tool.clone(),
             scope: Some(format!("{}/**", dir.display())),
             effect: Effect::Allow,
-        })
+        }]
     }
 
     fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
@@ -1650,6 +1654,8 @@ mod tests {
     #[test_case("{own}/bash/call.log.1" => true ; "own_rotated_log")]
     #[test_case("{own}/code_execution/call.log" => true ; "own_other_plugin_log")]
     #[test_case("{own}/notes/scratch.md" => true ; "own_plugin_dir")]
+    #[test_case("{own}/webfetch/page.md" => true ; "own_fetched_page")]
+    #[test_case("{other}/webfetch/page.md" => false ; "another_sessions_page")]
     #[test_case("{other}/bash/call.log" => false ; "another_sessions_log")]
     #[test_case("{own}/../{other}/bash/call.log" => false ; "dotdot_into_another_session")]
     #[test_case("{own}_sibling/bash/call.log" => false ; "sibling_of_own_dir")]
@@ -1683,7 +1689,7 @@ mod tests {
     #[test_case(false ; "read_through_the_target")]
     #[cfg(unix)]
     #[tokio::test]
-    async fn bash_logs_rule_resolves_a_symlinked_state_dir(through_link: bool) {
+    async fn plugin_output_rules_resolve_a_symlinked_state_dir(through_link: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("state");
         let link = tmp.path().join("state_link");
