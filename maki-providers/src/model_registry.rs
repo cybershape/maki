@@ -100,10 +100,14 @@ pub fn resolve_model_name(provider: &str, model_id: &str) -> Option<String> {
 
 pub fn resolve_model_name_for_spec(spec: &str) -> Option<String> {
     if let Some(parts) = combo::split(spec) {
-        let main = resolve_model_name_for_spec(parts.main)?;
-        let sub = resolve_model_name_for_spec(parts.sub)?;
+        let main = resolve_single_model_name(parts.main)?;
+        let sub = resolve_single_model_name(parts.sub)?;
         return Some(format!("{main} + {sub}"));
     }
+    resolve_single_model_name(spec)
+}
+
+fn resolve_single_model_name(spec: &str) -> Option<String> {
     let (provider, model_id) = spec.split_once('/')?;
     resolve_model_name(provider, model_id)
 }

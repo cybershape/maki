@@ -1909,8 +1909,12 @@ impl ModelPolicy {
 
     pub fn allows(&self, spec: &str) -> bool {
         if let Some(parts) = combo::split(spec) {
-            return self.allows(parts.main) && self.allows(parts.sub);
+            return self.allows_single(parts.main) && self.allows_single(parts.sub);
         }
+        self.allows_single(spec)
+    }
+
+    fn allows_single(&self, spec: &str) -> bool {
         (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
     }
 }

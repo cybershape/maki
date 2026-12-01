@@ -16,25 +16,22 @@ use super::{MAX_DEPTH, Mode};
 pub(super) fn render_atom(atom: &str, depth: usize, mode: Mode) -> String {
     let mut cursor = Cursor::new(atom);
     let mut out = MathBox::new(true);
-    render_sequence(&mut cursor, &mut out, depth + 1, mode, None);
+    render_sequence(&mut cursor, &mut out, depth + 1, mode);
     out.into_lines().concat()
 }
 
 /// Core renderer: walks `cursor`, appending Unicode to `out`.
-///
-/// `stop_at` optionally terminates the sequence at an unbalanced `}` (used when rendering inside a group whose `{` was consumed by the caller).
 pub(super) fn render_sequence(
     cursor: &mut Cursor<'_>,
     out: &mut MathBox,
     depth: usize,
     mode: Mode,
-    stop_at: Option<char>,
 ) {
+    if depth >= MAX_DEPTH {
+        out.push_str(&cursor.src[cursor.pos..]);
+        return;
+    }
     while let Some(ch) = cursor.peek() {
-        if Some(ch) == stop_at {
-            cursor.bump();
-            return;
-        }
         match ch {
             '\\' => {
                 cursor.bump();
@@ -42,15 +39,8 @@ pub(super) fn render_sequence(
             }
             '{' => {
                 cursor.bump();
-                if depth >= MAX_DEPTH {
-                    // Too deep: render the group body flat, without recursing.
-                    out.push_str(cursor.read_group_body());
-                } else {
-                    // Render the group body into the same box so environments inside groups keep their 2D layout
-                    let body = cursor.read_group_body();
-                    let mut sub = Cursor::new(body);
-                    render_sequence(&mut sub, out, depth + 1, mode, None);
-                }
+                let mut sub = Cursor::new(cursor.read_group_body());
+                render_sequence(&mut sub, out, depth + 1, mode);
             }
             '}' => {
                 // Unbalanced closing brace: drop it.
@@ -200,10 +190,7 @@ fn render_command(cursor: &mut Cursor<'_>, out: &mut MathBox, depth: usize, mode
                 Some('.') => {
                     cursor.bump();
                 }
-                Some('\\') => {
-                    cursor.bump();
-                    render_command(cursor, out, depth, mode);
-                }
+                Some('\\') => {}
                 Some(c) => {
                     cursor.bump();
                     out.push(c);

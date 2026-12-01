@@ -1119,11 +1119,8 @@ impl Model {
     /// and the status bar all describe what the session actually runs. The
     /// sub half may not itself be a combo.
     fn from_combo(main: &str, sub: &str, effort: Option<Effort>) -> Result<Self, ModelError> {
-        let mut model = Self::from_spec(main)?;
-        let sub_model = Self::from_spec(sub)?;
-        if sub_model.combo.is_some() {
-            return Err(ModelError::InvalidFormat);
-        }
+        let mut model = Self::from_single_spec(main)?;
+        let sub_model = Self::from_single_spec(sub)?;
         model.name = Some(format!(
             "{} + {}",
             model.display_name(),
@@ -1310,6 +1307,10 @@ impl Model {
         if let Some(parts) = combo::split(spec) {
             return Self::from_combo(parts.main, parts.sub, parts.effort);
         }
+        Self::from_single_spec(spec)
+    }
+
+    fn from_single_spec(spec: &str) -> Result<Self, ModelError> {
         let (slug, model_id) = spec.split_once('/').ok_or(ModelError::InvalidFormat)?;
 
         // The first two never fight over a slug. A plugin can't register a
@@ -1760,10 +1761,12 @@ mod tests {
     }
 
     #[test]
-    fn combo_sub_may_not_itself_be_a_combo() {
-        let nested_sub = format!("{COMBO_SUB}+responses/other");
-        let err = Model::from_combo(COMBO_MAIN, &nested_sub, None).unwrap_err();
-        assert!(matches!(err, ModelError::InvalidFormat));
+    fn combo_restores_literal_model_ids() {
+        let spec = combo::join("responses/gpt+4", "responses/a+v/b", Some(Effort::High));
+        let model = Model::from_spec(&spec).unwrap();
+        assert_eq!(model.id, "gpt+4");
+        assert_eq!(model.combo.as_ref().unwrap().model.id, "a+v/b");
+        assert_eq!(model.spec(), spec);
     }
 
     #[test_case(&["responses/*"], &[] => true ; "both_allowed")]

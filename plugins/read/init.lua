@@ -243,6 +243,13 @@ local function read_file(path, offset, limit, ctx)
   if max_output_lines then
     max_lines = math.min(max_lines or max_output_lines, max_output_lines)
   end
+  local elision_threshold = opts.elision_threshold or 400
+  local elision_lines = opts.elision_lines or 200
+  local may_elide = ctx:output_mode() ~= "full" and (limit == 0 or limit > elision_threshold)
+  if may_elide then
+    local window_lines = math.max(elision_threshold, elision_lines)
+    max_lines = math.min(max_lines or window_lines, window_lines)
+  end
   -- A line read alone is the way to get one the page view cut.
   local max_line_bytes = output_limits.line_bytes(opts, ctx)
   local alone_gets_more = opts.max_single_line_bytes > max_line_bytes
@@ -259,19 +266,10 @@ local function read_file(path, offset, limit, ctx)
 
   ctx:record_read(path)
 
-  local elision_threshold = opts.elision_threshold or 400
-  local elision_lines = opts.elision_lines or 200
-  local is_full_mode = ctx:output_mode() == "full"
-  local unspecified_range = (limit == 0 or limit > elision_threshold)
   local remaining_lines = total_lines - start + 1
   local header_fn = nil
 
-  if
-    not is_full_mode
-    and total_lines > elision_threshold
-    and unspecified_range
-    and remaining_lines > elision_threshold
-  then
+  if may_elide and remaining_lines > elision_threshold then
     if start <= 1 and maki.agent and maki.agent.call_tool then
       local index_out, index_err = maki.agent.call_tool(
         ctx,

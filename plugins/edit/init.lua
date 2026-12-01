@@ -3,6 +3,7 @@ local ToolView = require("maki.tool_view")
 local fuzzy_replace = require("maki.fuzzy_replace")
 local replace_lines = require("edit_helpers").replace_lines
 local insert_after = require("edit_helpers").insert_after
+local dominant_ending = require("edit_helpers").dominant_ending
 local preserve_line_endings = require("edit_helpers").preserve_line_endings
 local snippet = require("edit_helpers").snippet
 local shift_note = require("edit_helpers").shift_note
@@ -208,7 +209,7 @@ local function diff_restore(blocks_from)
   end
 end
 
-local function apply_edit(path, transform)
+local function apply_edit(path, transform, raw)
   path = maki.fs.abspath(path)
 
   local before, read_err = maki.fs.read(path)
@@ -216,7 +217,12 @@ local function apply_edit(path, transform)
     return nil, "read error: " .. tostring(read_err)
   end
 
-  local after, transform_err = preserve_line_endings(before, transform)
+  local after, transform_err
+  if raw then
+    after, transform_err = transform(before)
+  else
+    after, transform_err = preserve_line_endings(before, transform)
+  end
   if transform_err then
     return nil, transform_err
   end
@@ -263,6 +269,7 @@ maki.api.register_tool({
   name = "edit",
   kind = "edit",
   mutable_path = "path",
+  stale_read_check = false,
   permission = "fs_write",
   permission_scopes = "path",
   audiences = { "main", "general_sub", "interpreter" },
@@ -303,14 +310,27 @@ maki.api.register_tool({
     return { { old = input.old_string, new = input.new_string } }
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
+    local _, stale_error = ctx:check_before_edit(maki.fs.abspath(input.path))
     local approximate = false
     local result, err = apply_edit(input.path, function(content)
+      if stale_error then
+        local old = input.old_string
+        local first, last = content:find(old, 1, true)
+        if input.replace_all or old == "" or not first or content:find(old, first + 1, true) then
+          return nil, stale_error
+        end
+        local replacement = input.new_string
+        if replacement:find("\n", 1, true) then
+          replacement = replacement:gsub("\r\n", "\n"):gsub("\n", dominant_ending(content))
+        end
+        return content:sub(1, first - 1) .. replacement .. content:sub(last + 1)
+      end
       local replaced, replace_err, inexact =
         fuzzy_replace.replace(content, input.old_string, input.new_string, input.replace_all or false)
       approximate = inexact and true or false
       return replaced, replace_err
-    end)
+    end, stale_error ~= nil)
     if not result then
       return { llm_output = err, is_error = true }
     end

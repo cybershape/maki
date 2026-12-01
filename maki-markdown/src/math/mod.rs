@@ -61,7 +61,7 @@ pub(crate) fn latex_to_unicode_display(src: &str) -> Option<Vec<String>> {
 fn convert(src: &str, flat: bool) -> Vec<String> {
     let mut cursor = Cursor::new(src);
     let mut out = MathBox::new(flat);
-    render_sequence(&mut cursor, &mut out, 0, Mode::Math, None);
+    render_sequence(&mut cursor, &mut out, 0, Mode::Math);
     out.into_lines()
 }
 

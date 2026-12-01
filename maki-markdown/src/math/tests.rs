@@ -352,6 +352,27 @@ fn deeply_nested_input_is_bounded() {
 }
 
 #[test]
+fn nested_fraction_arguments_stop_at_the_depth_limit() {
+    let src = format!(
+        "{}x{}",
+        r"\frac{".repeat(MAX_DEPTH + 1),
+        "}{1}".repeat(MAX_DEPTH + 1)
+    );
+    assert!(inline(&src).contains(r"\frac{x}{1}"));
+    assert!(
+        display(&src)
+            .iter()
+            .any(|line| line.contains(r"\frac{x}{1}"))
+    );
+}
+
+#[test]
+fn chained_delimiter_commands_render_iteratively() {
+    let src = format!("{}{}", r"\left\right".repeat(MAX_DEPTH * 8), r"\langle");
+    assert_eq!(inline(&src), inline(r"\langle"));
+}
+
+#[test]
 fn oversized_input_is_rejected() {
     let big = "x".repeat(MAX_MATH_SOURCE_LEN + 1);
     assert!(latex_to_unicode_inline(&big).is_none());

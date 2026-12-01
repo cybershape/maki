@@ -76,12 +76,12 @@ fn small_file_reads_completely_without_elision() {
     let (reg, _host) = setup("");
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("small.rs");
-    create_lines_file(&file_path, 50);
+    create_lines_file(&file_path, 400);
 
     let out = exec_read(&reg, &file_path, 1, 0, |_| {}).unwrap();
     assert!(!out.contains("Note:"));
     assert!(out.contains("1: line 1"));
-    assert!(out.contains("50: line 50"));
+    assert!(out.contains("400: line 400"));
     assert!(!out.contains("Truncated lines:"));
 }
 

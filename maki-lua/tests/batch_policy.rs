@@ -4,18 +4,19 @@
 mod common;
 
 use maki_lua::test_support::wait_next;
+use std::fs::{self, File};
 use std::iter;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
 use common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
-use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};
+use maki_agent::tools::{FileKey, ToolContext, ToolExecResult, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
     SessionMailbox, SharedBuf, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput, result_notice,
@@ -1374,6 +1375,52 @@ fn overlapping_parallel_edits_fail_loudly() {
         content == OVERLAP_SOURCE.replace(OVERLAP_HEAD, OVERLAP_HEAD_NEW)
             || content == OVERLAP_SOURCE.replace(OVERLAP_TAIL, OVERLAP_TAIL_NEW),
         "one whole edit, never a mix: {content}"
+    );
+}
+
+#[test_case("target\r\nadded\n", "target", false, Some("changed\r\nadded\n") ; "unrelated_change")]
+#[test_case("edited\n", "target", false, None ; "missing")]
+#[test_case("x  =  1\n", "x = 1", false, None ; "fuzzy_only")]
+#[test_case("target target\n", "target", false, None ; "duplicate")]
+#[test_case("aaa\n", "aa", false, None ; "overlap")]
+#[test_case("target\n", "target", true, None ; "replace_all")]
+fn stale_edit_requires_unique_exact_match(
+    current: &str,
+    old: &str,
+    all: bool,
+    expected: Option<&str>,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join(EDIT_TARGET);
+    let (reg, _host) = real_builtins();
+    let ctx = stub_ctx(&AgentMode::Build);
+    fs::write(&path, old).unwrap();
+    File::open(&path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+    ctx.file_access.record_read(&FileKey::new(&path));
+    fs::write(&path, current).unwrap();
+    let result = exec(
+        &reg,
+        EDIT_TOOL,
+        json!({"path":path,"old_string":old,"new_string":"changed","replace_all":all}),
+        &ctx,
+    );
+    assert_eq!(
+        result.is_error,
+        expected.is_none(),
+        "{}",
+        result.output.as_text()
+    );
+    if expected.is_none() {
+        assert!(
+            result
+                .output
+                .as_text()
+                .contains("file changed since last read")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        expected.unwrap_or(current)
     );
 }
 

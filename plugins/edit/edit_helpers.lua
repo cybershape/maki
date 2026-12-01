@@ -8,7 +8,7 @@ local LAST_LINE_NOTE = "line %d was %q"
 
 -- A tie stays LF, so the answer never depends on which ending the file happens
 -- to show first.
-local function dominant_ending(content)
+function M.dominant_ending(content)
   local _, crlf = content:gsub(CRLF, "")
   local _, lf = content:gsub(LF, "")
   return crlf > lf - crlf and CRLF or LF
@@ -20,7 +20,7 @@ end
 -- edit tool runs its transform on LF content here, and the file goes back out
 -- with the ending it came with.
 function M.preserve_line_endings(content, transform)
-  local ending = dominant_ending(content)
+  local ending = M.dominant_ending(content)
   local result, err = transform((content:gsub(CRLF, LF)))
   if not result then
     return nil, err

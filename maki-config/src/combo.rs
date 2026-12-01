@@ -21,6 +21,23 @@ pub struct ComboParts<'a> {
 /// that merely contain `+` stay ordinary specs. An `@effort` suffix counts
 /// only when it names a known effort level.
 pub fn split(spec: &str) -> Option<ComboParts<'_>> {
+    if let Some(encoded) = spec.strip_prefix('/') {
+        let (length, body) = encoded.split_once('/')?;
+        let (main, tail) = body.split_at_checked(length.parse().ok()?)?;
+        let (sub, effort) = tail
+            .strip_prefix(COMBO_SEPARATOR)?
+            .rsplit_once(EFFORT_SEPARATOR)?;
+        let effort = if effort.is_empty() {
+            None
+        } else {
+            Some(effort.parse().ok()?)
+        };
+        return (looks_like_spec(main) && looks_like_spec(sub)).then_some(ComboParts {
+            main,
+            sub,
+            effort,
+        });
+    }
     let (body, effort) = match spec.rsplit_once(EFFORT_SEPARATOR) {
         Some((body, suffix)) => match suffix.parse::<Effort>() {
             Ok(effort) => (body, Some(effort)),
@@ -49,6 +66,13 @@ pub fn is_combo(spec: &str) -> bool {
 /// Builds the canonical spelling. `effort` of `None` leaves the suffix off,
 /// which reads as "follow the session".
 pub fn join(main: &str, sub: &str, effort: Option<Effort>) -> String {
+    if main.contains(COMBO_SEPARATOR) || sub.contains([COMBO_SEPARATOR, EFFORT_SEPARATOR]) {
+        let suffix = effort.map_or("", |effort| effort.as_str());
+        return format!(
+            "/{}/{main}{COMBO_SEPARATOR}{sub}{EFFORT_SEPARATOR}{suffix}",
+            main.len()
+        );
+    }
     let mut spec = format!("{main}{COMBO_SEPARATOR}{sub}");
     if let Some(effort) = effort {
         spec.push(EFFORT_SEPARATOR);
@@ -58,8 +82,9 @@ pub fn join(main: &str, sub: &str, effort: Option<Effort>) -> String {
 }
 
 fn looks_like_spec(s: &str) -> bool {
-    s.split_once('/')
-        .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
+    s.split_once('/').is_some_and(|(provider, id)| {
+        !provider.is_empty() && !provider.contains(COMBO_SEPARATOR) && !id.is_empty()
+    })
 }
 
 /// The next effort in the picker's cycle: follow the session, then every
@@ -111,6 +136,21 @@ mod tests {
     #[test_case("anthropic/a+anthropic/b+anthropic/c" ; "ambiguous_split")]
     fn non_combos_stay_ordinary(spec: &str) {
         assert_eq!(split(spec), None);
+    }
+
+    #[test_case("p/gpt+4", "q/mini", None ; "plus_in_main")]
+    #[test_case("p/中文+v/x", "q/a+b/c@high", Some(Effort::Low) ; "both_ids_and_effort")]
+    #[test_case("p/a", "q/mini@high", None ; "effort_in_id")]
+    fn model_ids_roundtrip(main: &str, sub: &str, effort: Option<Effort>) {
+        let spec = join(main, sub, effort);
+        let parts = split(&spec).unwrap();
+        assert_eq!((parts.main, parts.sub, parts.effort), (main, sub, effort));
+    }
+
+    #[test]
+    fn legacy_plus_in_main() {
+        let parts = split("p/gpt+4+q/mini").unwrap();
+        assert_eq!((parts.main, parts.sub), ("p/gpt+4", "q/mini"));
     }
 
     #[test]

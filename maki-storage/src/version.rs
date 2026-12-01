@@ -30,7 +30,7 @@ pub enum VersionError {
 const fn is_disable_flag(value: Option<&str>) -> bool {
     match value {
         Some(v) => !matches!(v.as_bytes(), [] | [b'0']),
-        None => false,
+        None => cfg!(release_profile),
     }
 }
 
@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(is_newer(latest, current), expected);
     }
 
-    #[test_case(None, false ; "unset")]
+    #[test_case(None, cfg!(release_profile) ; "profile_default")]
     #[test_case(Some(""), false ; "empty")]
     #[test_case(Some("0"), false ; "zero")]
     #[test_case(Some("1"), true ; "one")]
