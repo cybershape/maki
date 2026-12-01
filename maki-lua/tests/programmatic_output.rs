@@ -337,18 +337,38 @@ fn grep_preserves_trailing_quote_and_escaped_quote() {
 
 #[test_case::test_case(false ; "search")]
 #[test_case::test_case(true ; "count")]
-fn grep_invalid_regex_emits_escape_hint(count: bool) {
+fn grep_invalid_regex_hints_only_inside_code_execution(count: bool) {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+    let pattern = r#"os.Getenv("|envOrDefault("#;
 
-    let err = run(
+    let direct = run(
         &ctx,
         "grep",
-        json!({ "pattern": "os.Getenv(\"|envOrDefault(", "path": dir.path(), "count": count }),
+        json!({ "pattern": pattern, "path": dir.path(), "count": count }),
     )
     .expect_err("unclosed group must fail");
-    assert!(err.contains(GREP_REGEX_HINT), "got: {err}");
+    assert!(direct.contains("unclosed group"), "got: {direct}");
+    assert!(
+        !direct.contains(GREP_REGEX_HINT),
+        "a direct grep has no JS string to escape: {direct}"
+    );
+
+    let call = if count {
+        format!(
+            "await grep(pattern={pattern:?}, path={:?}, count=True)",
+            dir.path()
+        )
+    } else {
+        format!("await grep(pattern={pattern:?}, path={:?})", dir.path())
+    };
+    let sandboxed = python(&ctx, &call).expect_err("the script's grep must fail");
+    assert!(sandboxed.contains("unclosed group"), "got: {sandboxed}");
+    assert!(
+        sandboxed.contains(GREP_REGEX_HINT),
+        "a pattern written in a script keeps the escape hint: {sandboxed}"
+    );
 }
 
 #[test]

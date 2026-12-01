@@ -6108,7 +6108,7 @@ pub fn spawn(
                             plugin,
                             tool,
                             input,
-                            ctx,
+                            mut ctx,
                             deadline,
                             reply,
                             live,
@@ -6124,6 +6124,7 @@ pub fn spawn(
                             let call = ctx.agent().and_then(|agent| agent.call.clone());
                             spawn_local(async move {
                                 let _hold = nested.then(|| DrainHold::under(&g, call));
+                                ctx.set_nested(nested);
                                 let slot = if nested {
                                     None
                                 } else {

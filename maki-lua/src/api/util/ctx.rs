@@ -176,6 +176,9 @@ pub(crate) struct LuaCtx {
     session_id: Option<SessionRef>,
     task_id: Option<Arc<str>>,
     task_name: Option<Arc<str>>,
+    /// True when another tool dispatched this call, like grep inside a
+    /// code_execution script. A direct model call is false.
+    nested: bool,
     pub(crate) finish_tx: Mutex<Option<oneshot::Sender<ToolCallReply>>>,
 }
 
@@ -217,8 +220,13 @@ impl LuaCtx {
             session_id: ctx.session_id.clone(),
             task_id: ctx.task_id.clone(),
             task_name: ctx.task_name.clone(),
+            nested: false,
             finish_tx: Mutex::default(),
         }
+    }
+
+    pub(crate) fn set_nested(&mut self, nested: bool) {
+        self.nested = nested;
     }
 
     pub(crate) fn handler(ctx: &ToolContext) -> Self {
@@ -253,6 +261,7 @@ impl LuaCtx {
             session_id: ctx.session_id,
             task_id: ctx.task_id,
             task_name: None,
+            nested: false,
             finish_tx: Mutex::default(),
         }
     }
@@ -391,6 +400,8 @@ impl UserData for LuaCtx {
         methods.add_method("tool_use_id", |_, this, ()| {
             Ok(this.agent().and_then(|agent| agent.tool_use_id.clone()))
         });
+
+        methods.add_method("nested", |_, this, ()| Ok(this.nested));
 
         methods.add_method("restore_reason", |_, this, ()| {
             let Some(reason) = this.restore_reason() else {

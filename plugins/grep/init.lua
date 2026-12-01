@@ -21,9 +21,11 @@ local function plural(n, word)
   return n == 1 and word or word .. "s"
 end
 
-local function grep_error(err)
+local function grep_error(err, ctx)
   local msg = "error: " .. tostring(err)
-  if msg:find(INVALID_REGEX_SUBSTR, 1, true) then
+  -- A direct call has no JS string to escape. The hint only helps a pattern
+  -- written inside a code_execution script, which arrives as a nested call.
+  if ctx and ctx:nested() and msg:find(INVALID_REGEX_SUBSTR, 1, true) then
     msg = msg .. INVALID_REGEX_HINT
   end
   return { llm_output = msg, is_error = true }
@@ -304,7 +306,7 @@ maki.api.register_tool({
       local counts, count_err =
         maki.fs.grep_count(pattern, { path = input.path, include = input.include, exclude = input.exclude })
       if not counts then
-        return grep_error(count_err)
+        return grep_error(count_err, ctx)
       end
       if #counts == 0 then
         return { llm_output = NO_MATCHES }
@@ -328,7 +330,7 @@ maki.api.register_tool({
     })
 
     if not entries then
-      return grep_error(err)
+      return grep_error(err, ctx)
     end
 
     if #entries == 0 then
