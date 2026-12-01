@@ -132,6 +132,11 @@ maki.api.register_tool({
       command = { type = "string", description = "The PowerShell command to execute", required = true },
       timeout = { type = "integer", description = "Timeout in seconds (default 180)" },
       workdir = { type = "string", description = "Working directory (default: current directory)" },
+      background = {
+        type = "boolean",
+        description = "Run in the background. The result arrives as a message.",
+        needs_background = true,
+      },
       head = { type = "integer", description = "Return only the first N lines" },
       tail = { type = "integer", description = "Return only the last N lines" },
       toolcall_reason = {
@@ -162,6 +167,7 @@ maki.api.register_tool({
     local timeout_secs = input.timeout or opts.timeout_secs
     local output = {}
     local finished = false
+    local foreground_reason
 
     ctx:set_deadline(timeout_secs)
 
@@ -230,10 +236,13 @@ maki.api.register_tool({
         result = "Exit code: 0"
       end
 
+      if foreground_reason then
+        result = ("[Ran in the foreground: %s]\n%s"):format(foreground_reason, result)
+      end
       ctx:finish({ llm_output = result, is_error = is_err })
     end
 
-    local job_id = maki.fn.jobstart({
+    local job_id, start_err = maki.fn.jobstart({
       shell,
       "-NoLogo",
       "-NoProfile",
@@ -258,6 +267,17 @@ maki.api.register_tool({
       end,
     })
 
+    if not job_id then
+      return { llm_output = "error: " .. tostring(start_err), is_error = true }
+    end
+
+    ctx:on_background(function()
+      if finished then
+        return nil, "the command already finished"
+      end
+      return "PowerShell command is running in the background."
+    end)
+
     maki.async.on_cancel(function(reason)
       if finished then
         return
@@ -273,6 +293,13 @@ maki.api.register_tool({
       end
       ctx:finish({ llm_output = table.concat(output) .. "\n" .. cancel_msg, is_error = true })
     end)
+
+    if input.background == true then
+      local moved, reason = ctx:background()
+      if not moved then
+        foreground_reason = reason
+      end
+    end
 
     return nil
   end,

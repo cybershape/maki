@@ -40,6 +40,7 @@ Execute a command through Windows PowerShell. Windows PowerShell 5.1 environment
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
+| `background` | boolean | no |  | Run in the background. The result arrives as a message. |
 | `command` | string | yes |  | The PowerShell command to execute |
 | `head` | integer | no |  | Return only the first N lines |
 | `tail` | integer | no |  | Return only the last N lines |
