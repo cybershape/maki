@@ -6075,11 +6075,13 @@ fn tick_error_expiry(age: Duration, expect_error: bool) {
     assert_eq!(matches!(app.status, Status::Error { .. }), expect_error);
 }
 
-#[test]
-fn retry_clears_in_progress_tools() {
+#[test_case(false; "expanded")]
+#[test_case(true; "compact")]
+fn retry_then_error_clears_each_attempts_pending_tool(compact: bool) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
+    app.chats[MAIN_CHAT].set_compact_tools(compact);
     app.update(agent_msg(AgentEvent::ToolPending {
         id: "t1".into(),
         name: "bash".into(),
@@ -6093,6 +6095,14 @@ fn retry_clears_in_progress_tools() {
     }));
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert!(app.retry_info.is_some());
+
+    app.update(agent_msg(AgentEvent::ToolPending {
+        id: "t2".into(),
+        name: "bash".into(),
+    }));
+    assert_eq!(app.chats[0].in_progress_count(), 1);
+    app.update(agent_msg(agent_error()));
+    assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 
 #[test]

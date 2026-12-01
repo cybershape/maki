@@ -35,6 +35,7 @@ const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
+const TASK_UNDEFINED: &str = "ReferenceError: task is not defined";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
@@ -897,14 +898,11 @@ fn task_is_not_exposed_inside_code_execution() {
     let err = exec_tool_with_ctx(
         &reg,
         "code_execution",
-        json!({ "code": "await task(name='Hawk', description='d', prompt='p')" }),
+        json!({ "code": "await task({ name: 'Hawk', description: 'd', prompt: 'p' })" }),
         &ctx,
     )
     .unwrap_err();
-    assert!(
-        err.contains("NameError"),
-        "expected NameError calling task in code_execution: {err}"
-    );
+    assert!(err.contains(TASK_UNDEFINED), "{err}");
 }
 
 #[test]

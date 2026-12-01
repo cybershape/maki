@@ -63,6 +63,8 @@ const MAX_UNDELIVERED: u32 = 1;
 const UNDELIVERED_NOTE: &str =
     "The previous reply never arrived. Asking the model to send it again.";
 const UNDELIVERED_PROMPT: &str = "Your previous reply was not delivered. The stream stalled before any text or tool arguments arrived, so nothing was executed. Continue from the last completed step. If you were about to call a tool, call it again; that call never ran. If its arguments were large, split them into a smaller call instead of sending the same one again.";
+const SPLIT_TOOL_NOTE: &str = "Asking the model to split the tool call into smaller calls.";
+const SPLIT_TOOL_PROMPT: &str = "No tool calls from this reply ran. Continue from the last completed step. Split the tool arguments across smaller calls and send the first one now.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
@@ -201,7 +203,7 @@ pub struct Agent<'h> {
     reauth: bool,
     reauth_attempts: u32,
     overflow_recoveries: u32,
-    /// Replies that stalled before delivering anything, this run.
+    /// Consecutive stalls since the last delivered answer or tool call.
     undelivered: u32,
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
@@ -833,7 +835,6 @@ impl<'h> Agent<'h> {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
-                self.undelivered = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
                 r
             }
@@ -875,6 +876,10 @@ impl<'h> Agent<'h> {
         self.note_input_transformations(&response.input_transformations);
 
         let has_tools = response.message.has_tool_calls();
+        let has_text = response.message.first_text_content().is_some();
+        if has_tools || has_text {
+            self.undelivered = 0;
+        }
         let stop_reason = response.stop_reason;
         info!(
             input_tokens = response.usage.input,
@@ -897,7 +902,7 @@ impl<'h> Agent<'h> {
             self.gauge
                 .append(&self.history.as_slice()[history_len_before..]);
         } else {
-            if response.message.first_text_content().is_some() {
+            if has_text {
                 self.history.push(response.message);
             } else if self.recover_stalled_turn()? {
                 return Ok(TurnOutcome::Continue);
@@ -1212,25 +1217,29 @@ impl<'h> Agent<'h> {
         })
     }
 
-    /// A reply that stalled before any of it arrived. The model has no way to
-    /// know: the failed request left nothing in the transcript, so the next one
-    /// would read as two user messages in a row and repeat the same call. Told
-    /// once what happened, it can resend. `true` when this miss was recovered.
     fn recover_undelivered(&mut self, err: &AgentError) -> Result<bool, AgentError> {
-        if !matches!(err, AgentError::NoData { .. }) || self.undelivered >= MAX_UNDELIVERED {
+        if self.undelivered >= MAX_UNDELIVERED {
             return Ok(false);
         }
+        let (message, prompt) = match err {
+            AgentError::NoData { .. } => (UNDELIVERED_NOTE.into(), UNDELIVERED_PROMPT.into()),
+            AgentError::ToolReceiveTimeout(_) => {
+                let reason = err.user_message();
+                (
+                    format!("{reason}. {SPLIT_TOOL_NOTE}"),
+                    format!("{reason}. {SPLIT_TOOL_PROMPT}"),
+                )
+            }
+            _ => return Ok(false),
+        };
         self.undelivered += 1;
         warn!(error = %err, attempt = self.undelivered, "reply was not delivered, asking the model to resend");
-        // The same cue a retry uses to drop the row that was still receiving
-        // arguments. Nothing arrived, so there is no text to lose with it.
         self.event_tx.send(AgentEvent::Retry {
             attempt: self.undelivered,
-            message: UNDELIVERED_NOTE.into(),
+            message,
             delay_ms: 0,
         })?;
-        self.history
-            .push(Message::synthetic(UNDELIVERED_PROMPT.into()));
+        self.history.push(Message::synthetic(prompt));
         Ok(true)
     }
 
@@ -1849,12 +1858,30 @@ mod tests {
         }
     }
 
-    /// Fails with `no data` for `stalls` requests, then answers. `repeat` runs
-    /// that whole sequence again, so a miss after a delivered reply is a new
-    /// streak. Each request's messages are kept.
+    const STALL_SECS: u64 = 300;
+    const PARTIAL_ID: &str = "partial-call";
+    const PARTIAL_TOOL: &str = "write";
+
+    fn no_data() -> AgentError {
+        AgentError::NoData { secs: STALL_SECS }
+    }
+
+    fn low_rate() -> AgentError {
+        AgentError::tool_receive_stalled(PARTIAL_TOOL, 1)
+    }
+
     struct StallingProvider {
-        plan: Mutex<Vec<u32>>,
-        seen: Arc<Mutex<Vec<Vec<Value>>>>,
+        plan: Mutex<VecDeque<Result<StreamResponse, AgentError>>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl StallingProvider {
+        fn new(plan: Vec<Result<StreamResponse, AgentError>>) -> Arc<Self> {
+            Arc::new(Self {
+                plan: Mutex::new(plan.into()),
+                requests: Mutex::default(),
+            })
+        }
     }
 
     impl Provider for StallingProvider {
@@ -1864,25 +1891,25 @@ mod tests {
             messages: &'a [Message],
             _: &'a str,
             _: &'a Value,
-            _: &'a UnboundedSender<ProviderEvent>,
+            ptx: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
             _: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
-                self.seen.lock().unwrap().push(
-                    messages
-                        .iter()
-                        .map(|m| serde_json::to_value(m).unwrap())
-                        .collect(),
-                );
-                let mut plan = self.plan.lock().unwrap();
-                let stalls = plan.first_mut().expect("the plan ran out");
-                if *stalls > 0 {
-                    *stalls -= 1;
-                    return Err(AgentError::NoData { secs: STALL_SECS });
+                self.requests.lock().unwrap().push(messages.to_vec());
+                let result = self
+                    .plan
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("extra request");
+                if matches!(result, Err(AgentError::ToolReceiveTimeout(_))) {
+                    ptx.send(ProviderEvent::ToolUseStart {
+                        id: PARTIAL_ID.into(),
+                        name: PARTIAL_TOOL.into(),
+                    })?;
                 }
-                plan.remove(0);
-                Ok(text_response(StopReason::EndTurn))
+                result
             })
         }
 
@@ -1891,63 +1918,102 @@ mod tests {
         }
     }
 
-    const STALL_SECS: u64 = 300;
-
-    /// Nothing arrived, so the model never sees its own attempt. One note tells
-    /// it to resend, and that note is what the next request carries. A second
-    /// miss is the provider's and ends the run instead of asking forever.
-    #[test_case(vec![1], true, 1, 1    ; "one_miss_is_resent")]
-    #[test_case(vec![2], false, 1, 1   ; "a_second_miss_ends_the_run")]
-    #[test_case(vec![1, 1], true, 2, 2 ; "a_delivered_reply_resets_the_count")]
+    #[test_case(no_data(), no_data() ; "no_data_twice")]
+    #[test_case(low_rate(), AgentError::tool_receive_deadline() ; "slow_then_deadline")]
+    #[test_case(AgentError::tool_receive_deadline(), no_data() ; "deadline_then_no_data")]
+    #[test_case(no_data(), low_rate() ; "no_data_then_slow")]
     #[tokio::test]
-    async fn an_undelivered_reply_is_asked_for_once(
-        plan: Vec<u32>,
-        resumes: bool,
-        expected_notes: usize,
-        runs: usize,
+    async fn consecutive_undelivered_replies_retry_only_once(
+        first: AgentError,
+        second: AgentError,
     ) {
-        let seen = Arc::default();
-        let provider = StallingProvider {
-            plan: Mutex::new(plan),
-            seen: Arc::clone(&seen),
-        };
+        let tool_stall = matches!(first, AgentError::ToolReceiveTimeout(_));
+        let first_reason = first.user_message();
+        let terminal_reason = second.user_message();
+        let provider = StallingProvider::new(vec![Err(first), Err(second)]);
         let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        let (mut agent, mut events) =
+            make_agent_with(provider.clone(), default_model(), &mut history);
+        let err = agent.run(default_input()).await.unwrap_err();
+        assert_eq!(err.user_message(), terminal_reason);
 
-        let mut result = agent.run(default_input()).await;
-        if runs > 1 {
-            // A delivered reply ends its run, so a later miss is a new one.
-            result = agent.run(default_input()).await;
-        }
-        drop(agent);
-        let events = drain_events(&mut event_rx);
-
-        let notices = events
-            .iter()
-            .filter(|e| {
-                matches!(&e.event, AgentEvent::Retry { message, .. } if message == UNDELIVERED_NOTE)
-            })
-            .count();
-        assert_eq!(notices, expected_notes, "asked the wrong number of times");
-
-        let requests = seen.lock().unwrap();
-        assert!(requests.len() > 1, "never resent");
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
         let resent = &requests[1];
-        assert!(
-            resent
-                .iter()
-                .any(|m| m.to_string().contains(UNDELIVERED_PROMPT)),
-            "the resend was not told the reply never arrived: {resent:?}"
-        );
+        assert_eq!(resent.len(), requests[0].len() + 1);
+        let recovery = resent.last().unwrap();
+        assert_eq!(recovery.role, Role::User);
+        assert_eq!(recovery.display_text.as_deref(), Some(""));
+        let prompt = recovery.first_text_content().unwrap();
+        let events = drain_events(&mut events);
+        let mut retries = events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, e)| match &e.event {
+                AgentEvent::Retry {
+                    attempt,
+                    message,
+                    delay_ms,
+                } => Some((index, *attempt, message, *delay_ms)),
+                _ => None,
+            });
+        let (reset, attempt, notice, delay_ms) = retries.next().unwrap();
+        assert_eq!((attempt, delay_ms), (1, 0));
+        assert!(retries.next().is_none());
+        if tool_stall {
+            assert!(prompt.contains(&first_reason) && prompt.contains(SPLIT_TOOL_PROMPT));
+            assert!(notice.contains(&first_reason) && notice.contains(SPLIT_TOOL_NOTE));
+            assert!(has_event(
+                &events[..reset],
+                |e| matches!(e, AgentEvent::ToolPending { id, .. } if id == PARTIAL_ID)
+            ));
+        } else {
+            assert_eq!(prompt, UNDELIVERED_PROMPT);
+            assert_eq!(notice, UNDELIVERED_NOTE);
+        }
+        assert!(!has_event(&events, |e| matches!(
+            e,
+            AgentEvent::ToolStart(_) | AgentEvent::ToolDone(_)
+        )));
+    }
 
-        if resumes {
-            assert!(result.is_ok(), "{result:?}");
+    #[test_case(tool_call_response("glob", "t1"), true ; "delivered_tool_call_restores_retry")]
+    #[test_case(text_response(StopReason::MaxTokens), true ; "delivered_text_restores_retry")]
+    #[test_case(StreamResponse { stop_reason: Some(StopReason::MaxTokens), ..empty_response() }, false ; "empty_continuation_preserves_streak")]
+    #[tokio::test]
+    async fn only_a_delivered_response_resets_undelivered_streak(
+        between: StreamResponse,
+        resets: bool,
+    ) {
+        let mut plan = vec![
+            Err(low_rate()),
+            Ok(between),
+            Err(AgentError::tool_receive_deadline()),
+        ];
+        if resets {
+            plan.push(Ok(text_response(StopReason::EndTurn)));
+        }
+        let provider = StallingProvider::new(plan);
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut events) =
+            make_agent_with(provider.clone(), default_model(), &mut history);
+        let result = agent.run(default_input()).await;
+        if resets {
+            assert_eq!(result.unwrap(), DoneReason::EndTurn);
         } else {
             assert!(
-                matches!(result, Err(AgentError::NoData { .. })),
+                matches!(result, Err(AgentError::ToolReceiveTimeout(_))),
                 "{result:?}"
             );
         }
+        assert!(provider.plan.lock().unwrap().is_empty());
+        assert_eq!(
+            drain_events(&mut events)
+                .iter()
+                .filter(|e| matches!(e.event, AgentEvent::Retry { .. }))
+                .count(),
+            1 + usize::from(resets)
+        );
     }
 
     fn default_model() -> Model {

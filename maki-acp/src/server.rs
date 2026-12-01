@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::iter;
 use std::mem;
@@ -16,7 +16,7 @@ use agent_client_protocol_schema::v1::{
     RequestPermissionResponse, Response, SessionConfigOption, SessionConfigOptionValue, SessionId,
     SessionInfo, SessionModeId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent,
+    TextContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use color_eyre::eyre::Context;
 use futures::future::join_all;
@@ -1525,6 +1525,7 @@ fn start_event_pump(
         // the tool call that asked for permission. Kept for the turn, like
         // sdk_mode does: the history holds these inputs anyway.
         let mut tool_inputs: HashMap<String, Value> = HashMap::new();
+        let mut unstarted_tools = HashSet::new();
 
         while let Some(Envelope {
             event, subagent, ..
@@ -1534,6 +1535,22 @@ fn start_event_pump(
             // stay out of the transcript.
             if let AgentEvent::TurnComplete(tc) = &event {
                 cost.turn(tc.cost);
+            }
+
+            if subagent.is_none()
+                && matches!(
+                    event,
+                    AgentEvent::Retry { .. } | AgentEvent::Error { .. } | AgentEvent::Done { .. }
+                )
+            {
+                for id in unstarted_tools.drain() {
+                    let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+                    session_update(
+                        &out_tx,
+                        &sid,
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
+                    );
+                }
             }
 
             let update = match event {
@@ -1607,8 +1624,13 @@ fn start_event_pump(
                 _ if subagent.is_some() => continue,
                 AgentEvent::TextDelta { text } => translate::text_delta(&text),
                 AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
-                AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
+                AgentEvent::ToolPending { id, name } => {
+                    let update = translate::tool_pending(&id, &name);
+                    unstarted_tools.insert(id);
+                    update
+                }
                 AgentEvent::ToolStart(event) => {
+                    unstarted_tools.remove(&event.id);
                     let update = translate::tool_start(&event, &cwd, home.as_deref());
                     if let Some(raw_input) = event.raw_input {
                         tool_inputs.insert(event.id, raw_input);
@@ -1616,7 +1638,10 @@ fn start_event_pump(
                     update
                 }
                 AgentEvent::ToolOutput { id, content } => translate::tool_output(&id, &content),
-                AgentEvent::ToolDone(event) => translate::tool_done(&event, &cwd, home.as_deref()),
+                AgentEvent::ToolDone(event) => {
+                    unstarted_tools.remove(&event.id);
+                    translate::tool_done(&event, &cwd, home.as_deref())
+                }
                 AgentEvent::TurnComplete(event) => {
                     let cost_total = cost.total();
                     let used = event
@@ -1771,8 +1796,8 @@ mod tests {
     use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
     use maki_agent::tools::PermissionScopes;
     use maki_agent::{
-        CancelToken, DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolStartEvent,
-        TurnCompleteEvent,
+        CancelToken, DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolDoneEvent,
+        ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use maki_agent::{McpPromptInfo, McpSnapshot};
     use maki_config::project::TrustQuestion;
@@ -2725,6 +2750,78 @@ mod tests {
         );
         assert_eq!(wire[4]["id"], PROMPT_ID);
         assert_eq!(wire[4]["result"]["stopReason"], "end_turn");
+    }
+
+    #[test_case(done_event() ; "done")]
+    #[test_case(AgentEvent::Error { message: TURN_ERROR.to_owned(), auth: false, totals: RunTotals::default() } ; "error")]
+    #[tokio::test]
+    async fn retry_and_stop_fail_only_unstarted_main_tools(terminal: AgentEvent) {
+        let (srv, .., mut out_rx) = test_server();
+        pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
+        let tool_pending = |id: &str| AgentEvent::ToolPending {
+            id: id.to_owned(),
+            name: PERMISSION_TOOL.to_owned(),
+        };
+        run_pump(&srv, None, |sender| {
+            sender.send(tool_pending(PARENT_TOOL_USE_ID)).unwrap();
+            sender.send(write_tool_start(PARENT_TOOL_USE_ID)).unwrap();
+            sender.send(tool_pending(COLLIDING_TOOL_USE_ID)).unwrap();
+            sender
+                .send_envelope(Envelope {
+                    event: write_tool_start(COLLIDING_TOOL_USE_ID),
+                    subagent: Some(subagent(None)),
+                    run_id: 0,
+                })
+                .unwrap();
+            sender
+                .send(AgentEvent::Retry {
+                    attempt: 1,
+                    message: TURN_ERROR.to_owned(),
+                    delay_ms: 0,
+                })
+                .unwrap();
+            sender.send(tool_pending(COLLIDING_TOOL_USE_ID)).unwrap();
+            sender
+                .send(AgentEvent::ToolDone(Box::new(ToolDoneEvent::new(
+                    COLLIDING_TOOL_USE_ID.to_owned(),
+                    PERMISSION_TOOL.into(),
+                    ToolOutput::Plain(String::new().into()),
+                    false,
+                ))))
+                .unwrap();
+            sender.send(tool_pending(NEXT_TURN_TOOL_USE_ID)).unwrap();
+            sender.send(terminal).unwrap();
+        })
+        .await;
+
+        let mut wire = drain(&mut out_rx);
+        assert_eq!(wire.pop().unwrap()["id"], PROMPT_ID);
+        let statuses: Vec<_> = wire
+            .iter()
+            .map(|msg| {
+                let update = &msg["params"]["update"];
+                let status = if update["sessionUpdate"] == "tool_call" {
+                    update["status"].as_str().unwrap_or("pending")
+                } else {
+                    assert_eq!(update["sessionUpdate"], "tool_call_update");
+                    update["status"].as_str().unwrap()
+                };
+                (update["toolCallId"].as_str().unwrap(), status)
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                (PARENT_TOOL_USE_ID, "pending"),
+                (PARENT_TOOL_USE_ID, "in_progress"),
+                (COLLIDING_TOOL_USE_ID, "pending"),
+                (COLLIDING_TOOL_USE_ID, "failed"),
+                (COLLIDING_TOOL_USE_ID, "pending"),
+                (COLLIDING_TOOL_USE_ID, "completed"),
+                (NEXT_TURN_TOOL_USE_ID, "pending"),
+                (NEXT_TURN_TOOL_USE_ID, "failed"),
+            ]
+        );
     }
 
     /// Clients only prompt a login on `auth_required`, so a rejected credential

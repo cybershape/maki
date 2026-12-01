@@ -17,6 +17,11 @@ use crate::{
     retry::RetryKind,
 };
 
+pub(crate) const TOOL_CHECKPOINT: Duration = Duration::from_secs(300);
+pub(crate) const TOOL_GROWTH_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const TOOL_MIN_GROWTH: usize = 30;
+pub(crate) const TOOL_RESPONSE_LIMIT: Duration = Duration::from_secs(600);
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct NonLoginError {
     pub is_quota: bool,
@@ -116,6 +121,14 @@ fn budget_overflow(m: &str) -> Option<Overflow> {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum ToolReceiveTimeout {
+    #[error("{tool} arguments grew by {growth_chars} characters in the last {}s at the {}s checkpoint (minimum {TOOL_MIN_GROWTH})", TOOL_GROWTH_WINDOW.as_secs(), TOOL_CHECKPOINT.as_secs())]
+    Stalled { tool: String, growth_chars: usize },
+    #[error("response reached the {}s deadline since the first tool announcement", TOOL_RESPONSE_LIMIT.as_secs())]
+    ResponseDeadline,
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error("API error ({status}): {message}")]
     Api {
@@ -146,6 +159,8 @@ pub enum AgentError {
     /// coming and trying again only burns the same wait.
     #[error("no data for {secs}s")]
     NoData { secs: u64 },
+    #[error("tool receive timeout: {0}")]
+    ToolReceiveTimeout(ToolReceiveTimeout),
     #[error("system resumed from sleep ({0:?})")]
     SystemSleep(Duration),
     #[error("compaction returned no summary")]
@@ -183,6 +198,7 @@ pub enum ErrorProjection {
     Timeout,
     /// Nothing arrived at all, so there is nothing to retry.
     NoData,
+    ToolReceiveTimeout,
     SystemSleep,
     EmptySummary,
 }
@@ -213,9 +229,21 @@ impl AgentError {
             Self::Cancelled => ErrorProjection::Cancelled,
             Self::Timeout { .. } => ErrorProjection::Timeout,
             Self::NoData { .. } => ErrorProjection::NoData,
+            Self::ToolReceiveTimeout(_) => ErrorProjection::ToolReceiveTimeout,
             Self::SystemSleep(_) => ErrorProjection::SystemSleep,
             Self::EmptySummary => ErrorProjection::EmptySummary,
         }
+    }
+
+    pub fn tool_receive_stalled(tool: &str, growth_chars: usize) -> Self {
+        Self::ToolReceiveTimeout(ToolReceiveTimeout::Stalled {
+            tool: tool.to_owned(),
+            growth_chars,
+        })
+    }
+
+    pub fn tool_receive_deadline() -> Self {
+        Self::ToolReceiveTimeout(ToolReceiveTimeout::ResponseDeadline)
     }
 
     /// An API error with no `Retry-After` behind it. Everything that is not a
@@ -245,7 +273,7 @@ impl AgentError {
             Self::Timeout { .. } => Some(RetryKind::Timeout),
             // A stream that never delivered a byte is not a dropped connection.
             // Retrying it spends the same wait again and the turn never ends.
-            Self::NoData { .. } => None,
+            Self::NoData { .. } | Self::ToolReceiveTimeout(_) => None,
             Self::Api { .. }
             | Self::Config { .. }
             | Self::Tool { .. }
@@ -424,6 +452,7 @@ impl AgentError {
             Self::Http(_) => NETWORK_ERROR_MESSAGE.into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
             Self::NoData { secs } => format!("no data received for {secs}s"),
+            Self::ToolReceiveTimeout(_) => self.to_string(),
             Self::SystemSleep(_) => "system resumed from sleep, reconnecting".into(),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),
@@ -937,7 +966,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 11;
+    const VARIANT_COUNT: usize = 13;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1003,6 +1032,8 @@ mod tests {
             AgentError::Cancelled,
             AgentError::Timeout { secs: TIMEOUT_SECS },
             AgentError::NoData { secs: TIMEOUT_SECS },
+            AgentError::tool_receive_stalled("read", TOOL_MIN_GROWTH - 1),
+            AgentError::tool_receive_deadline(),
             AgentError::SystemSleep(Duration::from_secs(TIMEOUT_SECS)),
             AgentError::EmptySummary,
         ]);

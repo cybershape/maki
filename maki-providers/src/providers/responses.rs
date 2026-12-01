@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, warn};
 
+use crate::error::{TOOL_CHECKPOINT, TOOL_GROWTH_WINDOW, TOOL_MIN_GROWTH, TOOL_RESPONSE_LIMIT};
 use crate::model::{Model, ModelInfo};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::{ResolvedAuth, SseBody, Timeouts, ok_sse, sse_error_status};
@@ -866,11 +867,97 @@ impl Provider for ResponsesProvider {
     }
 }
 
+#[derive(Default)]
 struct ToolAccumulator {
     output_index: u64,
     call_id: String,
     name: String,
     arguments: String,
+    arguments_done: bool,
+    checkpoint: Option<TokioInstant>,
+    growth_chars: usize,
+}
+
+impl ToolAccumulator {
+    fn announce(
+        &mut self,
+        name: &str,
+        now: TokioInstant,
+        response_deadline: &mut Option<TokioInstant>,
+        event_tx: &UnboundedSender<ProviderEvent>,
+    ) -> Result<(), AgentError> {
+        if self.name.is_empty() && !name.is_empty() {
+            self.name = name.to_owned();
+            event_tx.send(ProviderEvent::ToolUseStart {
+                id: self.call_id.clone(),
+                name: self.name.clone(),
+            })?;
+            response_deadline.get_or_insert(now + TOOL_RESPONSE_LIMIT);
+            if !self.arguments_done {
+                self.checkpoint = Some(now + TOOL_CHECKPOINT);
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, delta: &str, now: TokioInstant) -> bool {
+        if self.arguments_done || delta.is_empty() {
+            return false;
+        }
+        if self
+            .checkpoint
+            .is_some_and(|end| now >= end - TOOL_GROWTH_WINDOW)
+        {
+            self.growth_chars += delta.chars().count();
+        }
+        self.arguments.push_str(delta);
+        true
+    }
+
+    fn finish(&mut self, snapshot: Option<Cow<'_, str>>) -> bool {
+        let mut progress = !self.arguments_done;
+        if let Some(snapshot) = snapshot
+            && !snapshot.is_empty()
+            && self.arguments != snapshot
+        {
+            self.arguments = snapshot.into_owned();
+            progress = true;
+        }
+        self.arguments_done = true;
+        self.checkpoint = None;
+        progress
+    }
+}
+
+fn argument_text(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::String(s) => Some(Cow::Borrowed(s)),
+        Value::Object(_) => Some(Cow::Owned(value.to_string())),
+        _ => None,
+    }
+}
+
+enum ReceiveDeadline {
+    Response,
+    Arguments(usize),
+    Idle,
+}
+
+fn next_receive_deadline(
+    tools: &[ToolAccumulator],
+    response: Option<TokioInstant>,
+    idle: Option<TokioInstant>,
+) -> Option<(TokioInstant, ReceiveDeadline)> {
+    // min_by_key keeps the first equal deadline: response, calls in output order, then idle.
+    response
+        .map(|at| (at, ReceiveDeadline::Response))
+        .into_iter()
+        .chain(tools.iter().enumerate().filter_map(|(i, tool)| {
+            tool.checkpoint
+                .map(|at| (at, ReceiveDeadline::Arguments(i)))
+        }))
+        .chain(idle.map(|at| (at, ReceiveDeadline::Idle)))
+        .min_by_key(|(at, _)| *at)
 }
 
 fn parse_sse_error(data: &str) -> AgentError {
@@ -944,19 +1031,42 @@ pub(crate) async fn parse_sse_with_timeout(
     let mut last_prompt_progress: Option<(u32, u32, u32)> = None;
     let mut progress_deadline = next_progress_deadline(stream_timeout);
     let mut delivered = false;
+    let mut response_deadline = None;
 
     loop {
-        let next = match progress_deadline {
-            Some(deadline) => match timeout_at(deadline, events.try_next()).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(AgentError::NoData { .. })) => return Err(stall(stream_timeout, delivered)),
-                Ok(Err(err)) => return Err(err),
-                Err(_) => return Err(stall(stream_timeout, delivered)),
-            },
-            None => events.try_next().await?,
+        let mut deadline =
+            next_receive_deadline(&tool_accumulators, response_deadline, progress_deadline);
+        let next = match &deadline {
+            Some((at, _)) => timeout_at(*at, events.try_next()).await.ok(),
+            None => Some(events.try_next().await),
         };
-        let Some(event) = next else {
-            break;
+        // A ready stream can beat timeout_at even after its deadline. Check the clock before
+        // consuming the frame (including terminal frames and transport errors).
+        let now = TokioInstant::now();
+        while let Some((_, due)) = deadline.filter(|(at, _)| now >= *at) {
+            match due {
+                ReceiveDeadline::Response => return Err(AgentError::tool_receive_deadline()),
+                ReceiveDeadline::Arguments(i) => {
+                    let tool = &mut tool_accumulators[i];
+                    if tool.growth_chars < TOOL_MIN_GROWTH {
+                        return Err(AgentError::tool_receive_stalled(
+                            &tool.name,
+                            tool.growth_chars,
+                        ));
+                    }
+                    tool.checkpoint = None;
+                }
+                ReceiveDeadline::Idle => return Err(stall(stream_timeout, delivered)),
+            }
+            deadline =
+                next_receive_deadline(&tool_accumulators, response_deadline, progress_deadline);
+        }
+        let event = match next {
+            None => continue,
+            Some(Ok(None)) => break,
+            Some(Ok(Some(event))) => event,
+            Some(Err(AgentError::NoData { .. })) => return Err(stall(stream_timeout, delivered)),
+            Some(Err(err)) => return Err(err),
         };
         let Some(data) = event.data.as_deref().map(str::trim) else {
             continue;
@@ -1001,73 +1111,80 @@ pub(crate) async fn parse_sse_with_timeout(
                 }
             }
 
-            "response.output_item.added" => {
-                let item = &parsed["item"];
-                let output_index = parsed["output_index"]
-                    .as_u64()
-                    .unwrap_or(tool_accumulators.len() as u64);
-                match item["type"].as_str() {
-                    Some("function_call") => {
-                        let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
-                        let name = item["name"]
-                            .as_str()
-                            .or_else(|| item["function"]["name"].as_str())
-                            .or_else(|| item["function_call"]["name"].as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        if !name.is_empty() {
-                            event_tx.send(ProviderEvent::ToolUseStart {
-                                id: call_id.clone(),
-                                name: name.clone(),
-                            })?;
-                        }
-                        tool_accumulators.push(ToolAccumulator {
-                            output_index,
-                            call_id,
-                            name,
-                            arguments: String::new(),
-                        });
-                    }
-                    Some("reasoning") => {
-                        reasoning_id = item["id"].as_str().map(str::to_owned);
-                    }
-                    _ => made_progress = true,
+            "response.output_item.added" | "response.output_item.done"
+                if parsed["item"]["type"] != "function_call" =>
+            {
+                if event == "response.output_item.added" && parsed["item"]["type"] == "reasoning" {
+                    reasoning_id = parsed["item"]["id"].as_str().map(str::to_owned);
+                } else {
+                    made_progress = true;
                 }
             }
 
-            "response.function_call_arguments.delta" => {
-                let delta: Cow<'_, str> = if let Some(s) = parsed["delta"].as_str() {
-                    Cow::Borrowed(s)
-                } else if let Some(obj) = parsed["delta"].as_object() {
-                    Cow::Owned(serde_json::to_string(obj).unwrap_or_default())
+            "response.output_item.added"
+            | "response.output_item.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done" => {
+                let item = &parsed["item"];
+                let output_index = parsed["output_index"].as_u64();
+                let call_id = item["call_id"]
+                    .as_str()
+                    .or_else(|| parsed["call_id"].as_str())
+                    .unwrap_or_default();
+                let added = event == "response.output_item.added";
+                let index = if let Some(idx) = output_index {
+                    tool_accumulators
+                        .iter()
+                        .position(|acc| acc.output_index == idx)
+                } else if !call_id.is_empty() {
+                    tool_accumulators
+                        .iter()
+                        .position(|acc| acc.call_id == call_id)
+                        .or_else(|| {
+                            tool_accumulators
+                                .len()
+                                .checked_sub(1)
+                                .filter(|&i| !added && tool_accumulators[i].call_id.is_empty())
+                        })
+                } else if !added {
+                    tool_accumulators.len().checked_sub(1)
                 } else {
-                    Cow::Borrowed("")
+                    None
                 };
-                let acc = if let Some(idx) = parsed["output_index"].as_u64() {
-                    tool_accumulators.iter_mut().find(|a| a.output_index == idx)
-                } else {
-                    tool_accumulators.last_mut()
+                let acc = match index {
+                    Some(index) => &mut tool_accumulators[index],
+                    None if event == "response.function_call_arguments.delta" => continue,
+                    None => {
+                        let idx = output_index.unwrap_or(tool_accumulators.len() as u64);
+                        tool_accumulators.push_mut(ToolAccumulator {
+                            output_index: idx,
+                            ..Default::default()
+                        })
+                    }
                 };
-                if let Some(acc) = acc {
-                    if acc.name.is_empty() {
-                        let name = parsed["name"]
-                            .as_str()
-                            .or_else(|| parsed["item"]["name"].as_str())
-                            .or_else(|| parsed["item"]["function"]["name"].as_str())
-                            .unwrap_or_default();
-                        if !name.is_empty() {
-                            acc.name = name.to_string();
-                            made_progress = true;
-                            event_tx.send(ProviderEvent::ToolUseStart {
-                                id: acc.call_id.clone(),
-                                name: acc.name.clone(),
-                            })?;
+                if acc.call_id.is_empty() {
+                    acc.call_id = call_id.to_owned();
+                }
+                let name = parsed["name"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .or_else(|| item["function"]["name"].as_str())
+                    .or_else(|| item["function_call"]["name"].as_str())
+                    .unwrap_or_default();
+                acc.announce(name, now, &mut response_deadline, event_tx)?;
+                match event {
+                    "response.function_call_arguments.delta" => {
+                        if let Some(delta) = argument_text(&parsed["delta"]) {
+                            made_progress = acc.append(&delta, now);
                         }
                     }
-                    if !delta.is_empty() {
-                        made_progress = true;
-                        acc.arguments.push_str(&delta);
+                    "response.function_call_arguments.done" => {
+                        made_progress = acc.finish(argument_text(&parsed["arguments"]));
                     }
+                    "response.output_item.done" => {
+                        made_progress = acc.finish(argument_text(&item["arguments"]));
+                    }
+                    _ => {}
                 }
             }
 
@@ -1086,68 +1203,6 @@ pub(crate) async fn parse_sse_with_timeout(
                         total,
                         cache,
                     })?;
-                }
-            }
-
-            "response.output_item.done" => {
-                let item = &parsed["item"];
-                if item["type"].as_str() == Some("function_call") {
-                    let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
-                    let name = item["name"]
-                        .as_str()
-                        .or_else(|| item["function"]["name"].as_str())
-                        .or_else(|| item["function_call"]["name"].as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let arguments = if let Some(s) = item["arguments"].as_str() {
-                        s.to_string()
-                    } else if let Some(obj) = item["arguments"].as_object() {
-                        serde_json::to_string(obj).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let acc = if let Some(idx) = parsed["output_index"].as_u64() {
-                        tool_accumulators
-                            .iter_mut()
-                            .find(|acc| acc.output_index == idx)
-                    } else {
-                        tool_accumulators.last_mut()
-                    };
-                    if let Some(acc) = acc {
-                        let should_emit_start = acc.name.is_empty() && !name.is_empty();
-                        if acc.call_id.is_empty() {
-                            acc.call_id = call_id.clone();
-                        }
-                        if acc.name.is_empty() {
-                            acc.name = name.clone();
-                        }
-                        if !arguments.is_empty() {
-                            acc.arguments = arguments;
-                            made_progress = true;
-                        }
-                        if should_emit_start {
-                            event_tx.send(ProviderEvent::ToolUseStart {
-                                id: acc.call_id.clone(),
-                                name: acc.name.clone(),
-                            })?;
-                        }
-                    } else {
-                        if !name.is_empty() {
-                            event_tx.send(ProviderEvent::ToolUseStart {
-                                id: call_id.clone(),
-                                name: name.clone(),
-                            })?;
-                        }
-                        tool_accumulators.push(ToolAccumulator {
-                            output_index: tool_accumulators.len() as u64,
-                            call_id,
-                            name,
-                            arguments,
-                        });
-                        made_progress = true;
-                    }
-                } else {
-                    made_progress = true;
                 }
             }
 
@@ -1290,6 +1345,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::error::ToolReceiveTimeout;
     use crate::providers::sse_events;
     use crate::test_support::{Canned, serve, sse_body, sse_event};
 
@@ -1628,6 +1684,185 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             .unwrap();
         assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
         assert!(matches!(&resp.message.content[0], ContentBlock::Text { text } if text == "ab"));
+    }
+
+    const COMPLETED: &str = "response.completed";
+    const ARGUMENTS_DONE: &str = "response.function_call_arguments.done";
+    const ITEM_DONE: &str = "response.output_item.done";
+    const KEEP_ALIVE: &str = ": keep-alive\n\n";
+
+    fn tool_item(event: &str, index: u64, name: &str, arguments: &str) -> String {
+        sse_event(
+            event,
+            &json!({"output_index": index, "item": {"type":"function_call", "call_id":format!("c{index}"), "name":name, "arguments":arguments}}),
+        )
+    }
+
+    fn announce_tool(index: u64, name: &str) -> String {
+        tool_item("response.output_item.added", index, name, "")
+    }
+
+    fn argument_delta(index: u64, delta: &str) -> String {
+        sse_event(
+            "response.function_call_arguments.delta",
+            &json!({"output_index":index, "delta":delta}),
+        )
+    }
+
+    // Absolute offsets keep coincident frames and deadlines on the same virtual tick.
+    async fn timed_response(
+        frames: Vec<(u64, String)>,
+        idle: Duration,
+    ) -> Result<StreamResponse, AgentError> {
+        let start = TokioInstant::now();
+        let chunks = stream::iter(frames)
+            .then(move |(secs, frame)| async move {
+                let at = start + Duration::from_secs(secs);
+                if TokioInstant::now() < at {
+                    tokio::time::sleep_until(at).await;
+                }
+                Ok(Cursor::new(frame.into_bytes()))
+            })
+            .chain(stream::pending());
+        let (tx, _rx) = unbounded_channel();
+        parse_sse_with_timeout(sse_events(chunks, idle), &tx, idle).await
+    }
+
+    #[test_case(29, false ; "below_unicode_threshold")]
+    #[test_case(30, true ; "exact_unicode_threshold")]
+    #[tokio::test(start_paused = true)]
+    async fn checkpoint_counts_only_scalars_in_the_final_minute(chars: usize, extends: bool) {
+        let frames = vec![
+            (0, announce_tool(0, TOOL_NAME)),
+            (239, argument_delta(0, &"a".repeat(100))),
+            (240, argument_delta(0, &"🦀".repeat(chars))),
+            (299, KEEP_ALIVE.into()),
+            (300, argument_delta(0, "x")),
+            (301, sse_event(COMPLETED, &json!({}))),
+        ];
+        let result = timed_response(frames, TOOL_CHECKPOINT).await;
+        if extends {
+            assert_eq!(result.unwrap().stop_reason, Some(StopReason::ToolUse));
+        } else {
+            let error = result.unwrap_err();
+            assert!(!error.is_retryable());
+            assert!(
+                matches!(error, AgentError::ToolReceiveTimeout(ToolReceiveTimeout::Stalled { ref tool, growth_chars }) if tool == TOOL_NAME && growth_chars == chars)
+            );
+        }
+    }
+
+    #[test_case(0, true ; "checkpoint_beats_default_idle_and_ready_terminal")]
+    #[test_case(10, false ; "earlier_idle_survives_late_announcement")]
+    #[tokio::test(start_paused = true)]
+    async fn idle_and_tool_deadlines_keep_their_order(announced: u64, checkpoint: bool) {
+        let frames = vec![
+            (announced, announce_tool(0, TOOL_NAME)),
+            (150, KEEP_ALIVE.into()),
+            (300, sse_event(COMPLETED, &json!({}))),
+        ];
+        let error = timed_response(frames, Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS))
+            .await
+            .unwrap_err();
+        if checkpoint {
+            assert!(matches!(
+                error,
+                AgentError::ToolReceiveTimeout(ToolReceiveTimeout::Stalled {
+                    growth_chars: 0,
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                AgentError::NoData {
+                    secs: DEFAULT_STREAM_TIMEOUT_SECS
+                }
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkpoints_follow_each_named_call() {
+        let late_name = sse_event(
+            "response.function_call_arguments.delta",
+            &json!({"output_index":7,"name":TOOL_NAME,"delta":""}),
+        );
+        let start = TokioInstant::now();
+        let frames = vec![
+            (0, announce_tool(1, "first")),
+            (1, announce_tool(7, "")),
+            (100, late_name),
+            (299, argument_delta(1, &"a".repeat(TOOL_MIN_GROWTH))),
+            (310, tool_item(ITEM_DONE, 1, "first", "{}")),
+            (
+                399,
+                sse_event("response.output_text.delta", &json!({"delta":"busy"})),
+            ),
+        ];
+        let error = timed_response(frames, TOOL_RESPONSE_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AgentError::ToolReceiveTimeout(ToolReceiveTimeout::Stalled { ref tool, growth_chars: 0 }) if tool == TOOL_NAME)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(400));
+    }
+
+    #[test_case(ARGUMENTS_DONE ; "arguments_done")]
+    #[test_case(ITEM_DONE ; "item_done")]
+    #[tokio::test(start_paused = true)]
+    async fn final_snapshot_ends_the_checkpoint_and_preserves_complete_arguments(event: &str) {
+        let args = r#"{"path":"complete"}"#;
+        let done = if event == ARGUMENTS_DONE {
+            sse_event(event, &json!({"output_index":4, "arguments": args}))
+        } else {
+            tool_item(event, 4, TOOL_NAME, args)
+        };
+        let frames = vec![
+            (0, announce_tool(4, TOOL_NAME)),
+            (1, argument_delta(4, args)),
+            (2, done.clone()),
+            (3, done),
+            (4, argument_delta(4, "late")),
+            (310, tool_item(ITEM_DONE, 4, TOOL_NAME, "")),
+            (311, sse_event(COMPLETED, &json!({}))),
+        ];
+        let response = timed_response(frames, TOOL_RESPONSE_LIMIT).await.unwrap();
+        let tools: Vec<_> = response.message.tool_uses().collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].2, &json!({"path":"complete"}));
+    }
+
+    #[test_case(true ; "completed_arguments")]
+    #[test_case(false ; "extended_arguments")]
+    #[tokio::test(start_paused = true)]
+    async fn response_cap_survives_completion_extension_and_siblings(done: bool) {
+        let start = TokioInstant::now();
+        let progress = if done {
+            tool_item(ITEM_DONE, 0, TOOL_NAME, "{}")
+        } else {
+            argument_delta(0, &"a".repeat(TOOL_MIN_GROWTH))
+        };
+        let frames = vec![
+            (20, announce_tool(0, TOOL_NAME)),
+            (319, progress),
+            (320, announce_tool(1, "sibling")),
+            (
+                619,
+                sse_event("response.output_text.delta", &json!({"delta":"busy"})),
+            ),
+            (620, sse_event(COMPLETED, &json!({}))),
+        ];
+        let error = timed_response(frames, TOOL_RESPONSE_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AgentError::ToolReceiveTimeout(ToolReceiveTimeout::ResponseDeadline)
+        ));
+        assert!(!error.is_retryable());
+        assert_eq!(start.elapsed(), Duration::from_secs(620));
     }
 
     #[test_case("gpt-6.2", true ; "exact")]

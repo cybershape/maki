@@ -864,17 +864,16 @@ impl MessagesPanel {
                             ToolStatus::Success
                         };
                         entry.receiving_args = false;
-                        if let Some(detail) = &mut entry.detail {
-                            detail.output = Some(Arc::clone(&event.output));
-                            detail.live_output = None;
-                            if let Some(note) = event
-                                .annotation
-                                .as_deref()
-                                .map(str::to_owned)
-                                .or_else(|| event.output.annotation())
-                            {
-                                append_annotation(&mut detail.annotation, &note);
-                            }
+                        let detail = entry.detail.get_or_insert_with(CompactDetail::default);
+                        detail.output = Some(Arc::clone(&event.output));
+                        detail.live_output = None;
+                        if let Some(note) = event
+                            .annotation
+                            .as_deref()
+                            .map(str::to_owned)
+                            .or_else(|| event.output.annotation())
+                        {
+                            append_annotation(&mut detail.annotation, &note);
                         }
                         if entry.name.as_ref() == tool_group::QUESTION_TOOL && !event.is_error {
                             entry.children = tool_group::question_children(
@@ -1209,20 +1208,25 @@ impl MessagesPanel {
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
-        let ids: Vec<(String, Arc<str>)> = self
-            .messages
-            .iter()
-            .filter_map(|m| {
-                if let DisplayRole::Tool(t) = &m.role
-                    && t.status == ToolStatus::InProgress
-                    && !excluded.contains(&t.id)
-                {
-                    Some((t.id.clone(), Arc::clone(&t.name)))
-                } else {
-                    None
+        let mut ids = Vec::new();
+        let mut collect = |id: &String, name: &Arc<str>, status| {
+            if status == ToolStatus::InProgress && !excluded.contains(id) {
+                ids.push((id.clone(), Arc::clone(name)));
+            }
+        };
+        for msg in &self.messages {
+            match &msg.role {
+                DisplayRole::Tool(t) => collect(&t.id, &t.name, t.status),
+                DisplayRole::ToolGroup(g) => {
+                    for entry in &g.entries {
+                        if let GroupEntry::Tool(t) = entry {
+                            collect(&t.id, &t.name, t.status);
+                        }
+                    }
                 }
-            })
-            .collect();
+                _ => {}
+            }
+        }
         for (id, tool) in ids {
             self.tool_done(ToolDoneEvent {
                 call: None,
@@ -1280,6 +1284,8 @@ impl MessagesPanel {
                         match entry {
                             GroupEntry::Tool(t) if t.status == ToolStatus::InProgress => {
                                 t.status = ToolStatus::Error;
+                                t.receiving_args = false;
+                                t.duration = t.started_at.map(|start| start.elapsed());
                                 for child in &mut t.children {
                                     if child.status == ToolStatus::InProgress {
                                         child.status = ToolStatus::Error;

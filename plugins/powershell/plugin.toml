@@ -1,3 +1,4 @@
 [permissions]
 fs_read = true
 run = true
+agent = true

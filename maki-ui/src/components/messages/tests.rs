@@ -3719,6 +3719,45 @@ fn compact_tools_merges_thinking_and_tool() {
 }
 
 #[test]
+fn compact_failure_settles_only_pending_non_excluded_calls() {
+    const STALLED: &str = "stream stalled";
+    let mut panel = compact_panel();
+    panel.tool_start(start("done", BASH_TOOL_NAME));
+    panel.tool_done(done("done"));
+    panel.tool_pending("stalled".into(), BASH_TOOL_NAME);
+    panel.tool_pending("shell".into(), BASH_TOOL_NAME);
+    let excluded = HashSet::from(["shell".to_owned()]);
+
+    panel.fail_in_progress_except(STALLED.into(), &excluded);
+
+    let [msg] = panel.messages.as_slice() else {
+        panic!("expected one tool group");
+    };
+    let DisplayRole::ToolGroup(group) = &msg.role else {
+        panic!("expected a tool group");
+    };
+    let [
+        GroupEntry::Tool(done),
+        GroupEntry::Tool(stalled),
+        GroupEntry::Tool(shell),
+    ] = group.entries.as_slice()
+    else {
+        panic!("expected one row per call");
+    };
+    assert_eq!(done.status, ToolStatus::Success);
+    assert_eq!(stalled.status, ToolStatus::Error);
+    assert!(!stalled.receiving_args);
+    assert!(stalled.duration.is_some());
+    assert!(
+        matches!(stalled.detail.as_ref().and_then(|d| d.output.as_deref()),
+        Some(ToolOutput::Plain(text)) if text.text == STALLED)
+    );
+    assert_eq!(shell.status, ToolStatus::InProgress);
+    assert!(shell.receiving_args);
+    assert!(shell.duration.is_none());
+}
+
+#[test]
 fn compact_tools_cancel_in_progress() {
     let ui_cfg = UiConfig {
         compact_tools: true,
@@ -3726,7 +3765,7 @@ fn compact_tools_cancel_in_progress() {
     };
     let mut panel = MessagesPanel::new(ui_cfg, EventHandle::disconnected_for_test());
 
-    panel.tool_start(start("call-1", "bash"));
+    panel.tool_pending("call-1".into(), BASH_TOOL_NAME);
     assert_eq!(panel.in_progress_count(), 1);
 
     panel.cancel_in_progress();
@@ -3740,6 +3779,8 @@ fn compact_tools_cancel_in_progress() {
         panic!()
     };
     assert_eq!(t.status, ToolStatus::Error);
+    assert!(!t.receiving_args);
+    assert!(t.duration.is_some());
 }
 
 #[test_case(true; "compact_uses_dots")]

@@ -174,6 +174,8 @@ struct Totals {
     result_text: String,
     /// The answer of the run still streaming.
     run_text: String,
+    /// Bytes from completed top-level turns that survive a retry.
+    completed_len: usize,
     is_error: bool,
     num_turns: u32,
     stop_reason: Option<DoneReason>,
@@ -186,10 +188,17 @@ impl Totals {
             AgentEvent::TextDelta { text } if parent_tool_use_id.is_none() => {
                 self.run_text.push_str(text);
             }
+            AgentEvent::TurnComplete(_) if parent_tool_use_id.is_none() => {
+                self.completed_len = self.run_text.len();
+            }
+            AgentEvent::Retry { .. } if parent_tool_use_id.is_none() => {
+                self.run_text.truncate(self.completed_len);
+            }
             AgentEvent::Steered { .. } => {
                 if let Some(reason) = dropped_prompt(event, parent_tool_use_id) {
                     self.is_error = true;
                     self.run_text = reason.to_owned();
+                    self.completed_len = self.run_text.len();
                 }
             }
             AgentEvent::Done {
@@ -200,6 +209,7 @@ impl Totals {
                 // A stop or a spent budget cuts the answer short.
                 self.is_error |= matches!(reason, DoneReason::Cancelled | DoneReason::MaxBudget);
                 let run_text = mem::take(&mut self.run_text);
+                self.completed_len = 0;
                 if !run_text.is_empty() {
                     self.result_text = run_text;
                 }
@@ -608,7 +618,7 @@ fn dropped_prompt<'a>(event: &'a AgentEvent, parent_tool_use_id: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maki_agent::RunTotals;
+    use maki_agent::{RunTotals, TurnCompleteEvent};
     use maki_providers::TokenUsage;
     use test_case::test_case;
 
@@ -680,6 +690,43 @@ mod tests {
         assert_eq!(totals.num_turns, RUN_TURNS * RUNS);
         assert_eq!(totals.stop_reason, Some(DoneReason::EndTurn));
         assert!(!totals.is_error);
+    }
+
+    #[test]
+    fn retry_discards_only_the_unfinished_top_level_text() {
+        let mut totals = Totals::default();
+        let complete = AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Default::default(),
+            usage: TokenUsage::default(),
+            model: String::new(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+            timing: Default::default(),
+        }));
+        let retry = AgentEvent::Retry {
+            attempt: 1,
+            message: ERROR_MESSAGE.into(),
+            delay_ms: 0,
+        };
+        totals.fold(&text_delta(FIRST_ANSWER), None);
+        totals.fold(&complete, None);
+        totals.fold(&text_delta("discarded"), None);
+        totals.fold(&complete, Some(PARENT_TOOL_USE_ID));
+        totals.fold(&retry, None);
+        totals.fold(&text_delta(WOKEN_ANSWER), None);
+        totals.fold(&retry, Some(PARENT_TOOL_USE_ID));
+        totals.fold(&complete, None);
+        totals.fold(&run_done(DoneReason::EndTurn), None);
+
+        let expected = format!("{FIRST_ANSWER}{WOKEN_ANSWER}");
+        assert_eq!(totals.result_text, expected);
+
+        totals.fold(&text_delta("后续尝试"), None);
+        totals.fold(&retry, None);
+        totals.fold(&run_done(DoneReason::Cancelled), None);
+        assert_eq!(totals.result_text, expected);
     }
 
     #[test]
