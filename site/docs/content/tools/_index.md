@@ -22,9 +22,9 @@ Commands run in the session's working directory (see Environment) by default.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `background` | boolean | no |  | Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
+| `background` | boolean | no |  | Set true to run in the background. Omit timeout for the configured default. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
-| `timeout` | integer | no | 120 | Timeout in seconds |
+| `timeout` | integer | no | 120 | Seconds before timeout. 0 expires immediately. Omit for the configured timeout. |
 | `workdir` | string | no | cwd | Working directory |
 
 ### `powershell` {#powershell}

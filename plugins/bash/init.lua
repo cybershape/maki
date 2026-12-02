@@ -607,7 +607,10 @@ maki.api.register_tool({
     type = "object",
     properties = {
       command = { type = "string", description = "The bash command to execute", required = true },
-      timeout = { type = "integer", description = "Timeout in seconds (default 120)" },
+      timeout = {
+        type = "integer",
+        description = "Seconds before timeout. 0 expires immediately. Omit for the configured timeout (default 120).",
+      },
       workdir = { type = "string", description = "Working directory (default: cwd)" },
       toolcall_reason = {
         type = "string",
@@ -615,7 +618,7 @@ maki.api.register_tool({
       },
       background = {
         type = "boolean",
-        description = "Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need.",
+        description = "Set true to run in the background. Omit timeout for the configured default. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need.",
         needs_background = true,
       },
     },
