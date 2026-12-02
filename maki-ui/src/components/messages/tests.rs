@@ -16,6 +16,7 @@ use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
 use maki_providers::ImageMediaType;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -1034,6 +1035,25 @@ fn user_message_long_text_wraps_with_timestamp_on_row_0() {
     assert!(row0.contains("❯ this is a very long"));
     assert!(row0.trim_end().ends_with("17:06"));
     assert!(row1.contains("first line"));
+}
+
+#[test_case("compact tools模式，流式接受数据的时候", "compact tools模", "式，流式接受数据的时候" ; "mixed_chinese_and_english")]
+#[test_case("compact tools👩‍💻继续", "compact tools👩‍💻", "继续" ; "emoji_at_boundary")]
+#[test_case("compact tools模  继续", "compact tools模", "  继续" ; "spaces_at_boundary")]
+fn user_message_fills_first_row_before_timestamp(text: &str, head: &str, tail: &str) {
+    const TIMESTAMP: &str = "6:52 PM";
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut msg = DisplayMessage::new(DisplayRole::User, text.into());
+    msg.timestamp = Some(TIMESTAMP.into());
+    panel.push(msg);
+    let expected = Buffer::with_lines([format!(" ❯ {head} {TIMESTAMP} "), format!("   {tail}")]);
+    let terminal = render(&mut panel, expected.area.width, VIEW_HEIGHT);
+    let buffer = terminal.backend().buffer();
+    for y in 0..expected.area.height {
+        for x in 0..expected.area.width {
+            assert_eq!(buffer[(x, y)].symbol(), expected[(x, y)].symbol());
+        }
+    }
 }
 
 #[test]

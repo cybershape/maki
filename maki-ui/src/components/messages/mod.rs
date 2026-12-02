@@ -33,6 +33,7 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme;
 use crate::update;
+use crate::wrap::split_first_row;
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
@@ -41,7 +42,6 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::scrollbar::{self, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
@@ -3172,43 +3172,6 @@ fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item 
     })
 }
 
-/// Splits {text} so that its first part fits within {available_width} terminal cells.
-/// Prefer splitting on a whitespace boundary; otherwise split at character boundary.
-fn split_for_timestamp(text: &str, available_width: usize) -> (&str, &str) {
-    if UnicodeWidthStr::width(text) <= available_width {
-        return (text, "");
-    }
-    let mut last_char_idx = 0;
-    let mut current_width = 0;
-    let mut last_space_idx = None;
-
-    for (idx, ch) in text.char_indices() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_width + ch_width > available_width {
-            break;
-        }
-        current_width += ch_width;
-        last_char_idx = idx + ch.len_utf8();
-        if ch == ' ' {
-            last_space_idx = Some(idx);
-        }
-    }
-
-    if let Some(space_idx) = last_space_idx
-        && space_idx > 0
-    {
-        let head = &text[..space_idx];
-        let tail = text[space_idx + 1..].trim_start();
-        (head, tail)
-    } else if last_char_idx > 0 {
-        let head = &text[..last_char_idx];
-        let tail = &text[last_char_idx..];
-        (head, tail)
-    } else {
-        ("", text)
-    }
-}
-
 /// Builds lines for a message, right-aligning the timestamp on the first line.
 fn build_timestamped_message_lines(
     text: &str,
@@ -3222,56 +3185,29 @@ fn build_timestamped_message_lines(
         return plain_lines(text, "", text_style, label_style);
     };
 
-    let ts_width = UnicodeWidthStr::width(ts);
-    let body_usize = body as usize;
-    if body_usize <= ts_width + 2 {
+    let timestamp = Span::styled(ts.to_owned(), theme::current().timestamp);
+    let text_width = usize::from(body).saturating_sub(timestamp.width());
+    if text_width <= 2 {
         return plain_lines(text, "", text_style, label_style);
     }
 
-    let timestamp_style = theme::current().timestamp;
-    if text.is_empty() {
-        let pad = " ".repeat(body_usize - ts_width);
-        return vec![Line::from(vec![
-            Span::raw(pad),
-            Span::styled(ts.to_owned(), timestamp_style),
-        ])];
+    let mut raw_lines = text.lines();
+    let (head, tail, used) = split_first_row(
+        raw_lines.next().unwrap_or_default(),
+        (text_width - 1) as u16,
+    );
+    let mut lines = vec![Line::from(vec![
+        Span::styled(head.to_owned(), text_style),
+        Span::raw(" ".repeat(text_width - usize::from(used))),
+        timestamp,
+    ])];
+    for line in Some(tail)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .chain(raw_lines)
+    {
+        lines.push(Line::from(Span::styled(line.to_owned(), text_style)));
     }
-
-    let mut lines = Vec::new();
-    let available_head = body_usize.saturating_sub(ts_width + 1);
-    let mut raw_lines: VecDeque<&str> = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-
-    if let Some(first) = raw_lines.pop_front() {
-        let first_width = UnicodeWidthStr::width(first);
-        if first_width <= available_head {
-            let pad = " ".repeat(body_usize - first_width - ts_width);
-            lines.push(Line::from(vec![
-                Span::styled(first.to_owned(), text_style),
-                Span::raw(pad),
-                Span::styled(ts.to_owned(), timestamp_style),
-            ]));
-        } else {
-            let (head, tail) = split_for_timestamp(first, available_head);
-            let head_width = UnicodeWidthStr::width(head);
-            let pad = " ".repeat(body_usize - head_width - ts_width);
-            lines.push(Line::from(vec![
-                Span::styled(head.to_owned(), text_style),
-                Span::raw(pad),
-                Span::styled(ts.to_owned(), timestamp_style),
-            ]));
-            if !tail.is_empty() {
-                raw_lines.push_front(tail);
-            }
-        }
-    }
-
-    for line in raw_lines {
-        lines.push(Line::from(vec![Span::styled(line.to_owned(), text_style)]));
-    }
-
     lines
 }
 

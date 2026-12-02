@@ -1,12 +1,31 @@
 use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
     let mut measure = Measure::new(width);
     lines
         .iter()
         .fold(0, |rows, line| rows.saturating_add(measure.rows(line)))
+}
+
+fn display_graphemes(text: &str) -> impl Iterator<Item = (usize, &str, u16)> {
+    text.grapheme_indices(true)
+        .filter(|(_, symbol)| !symbol.contains(char::is_control))
+        .map(|(index, symbol)| (index, symbol, symbol.cell_width()))
+}
+
+pub(crate) fn split_first_row(text: &str, width: u16) -> (&str, &str, u16) {
+    let mut used = 0;
+    for (index, _, cells) in display_graphemes(text) {
+        if cells > width - used {
+            let (head, tail) = text.split_at(index);
+            return (head, tail, used);
+        }
+        used += cells;
+    }
+    (text, "", used)
 }
 
 pub(crate) struct Measure {
@@ -112,12 +131,8 @@ fn scan(
                 }
             }
         } else {
-            for grapheme in span.styled_graphemes(Style::default()) {
-                push(
-                    grapheme.symbol,
-                    grapheme.symbol.cell_width(),
-                    grapheme.style,
-                );
+            for (_, symbol, cells) in display_graphemes(content) {
+                push(symbol, cells, span.style);
             }
         }
     }
