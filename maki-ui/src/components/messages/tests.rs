@@ -1064,7 +1064,7 @@ fn turn_stats_notice_renders_right_aligned_timestamp_for_today() {
     let now_ms = jiff::Timestamp::now().as_millisecond() as u64;
     let mut msg = DisplayMessage::new(
         DisplayRole::Notice,
-        "◷ 1m15s / 0s · ↑1.1m ↓634 · » 8 t/s · t₁ 11s · ⛁ 97%".into(),
+        "◷ 1m15s / 0s · ↑ 1.1m ↓ 634 · » 8 t/s · t₁ 11s · ⛁ 97%".into(),
     );
     msg.created_at = Some(now_ms);
     panel.push(msg);
@@ -1076,7 +1076,7 @@ fn turn_stats_notice_renders_right_aligned_timestamp_for_today() {
         .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
         .collect();
 
-    assert!(row0.contains("◷ 1m15s / 0s · ↑1.1m ↓634 · » 8 t/s · t₁ 11s · ⛁ 97%"));
+    assert!(row0.contains("◷ 1m15s / 0s · ↑ 1.1m ↓ 634 · » 8 t/s · t₁ 11s · ⛁ 97%"));
     assert!(row0.trim_end().ends_with(&expected_ts));
 }
 
@@ -1087,7 +1087,7 @@ fn turn_stats_notice_renders_date_and_time_for_past_date() {
         (jiff::Timestamp::now().as_millisecond() as u64).saturating_sub(2 * 86_400 * 1000);
     let mut msg = DisplayMessage::new(
         DisplayRole::Notice,
-        "◷ 9.0s / 0.2s · ↑300 ↓125 · » 14 t/s · t₁ 1.0s · ⛁ 0%".into(),
+        "◷ 9.0s / 0.2s · ↑ 300 ↓ 125 · » 14 t/s · t₁ 1.0s · ⛁ 0%".into(),
     );
     msg.created_at = Some(past_ms);
     panel.push(msg);
@@ -1104,7 +1104,7 @@ fn turn_stats_notice_renders_date_and_time_for_past_date() {
         .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
         .collect();
 
-    assert!(row0.contains("◷ 9.0s / 0.2s · ↑300 ↓125 · » 14 t/s · t₁ 1.0s · ⛁ 0%"));
+    assert!(row0.contains("◷ 9.0s / 0.2s · ↑ 300 ↓ 125 · » 14 t/s · t₁ 1.0s · ⛁ 0%"));
     assert!(row0.trim_end().ends_with(&expected_ts));
 }
 
