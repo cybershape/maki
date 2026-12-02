@@ -90,6 +90,15 @@ const THINKING_DROPPED: &str =
     "The prompt changed under earlier reasoning, so it was dropped to keep the session going.";
 const IMAGES_WITHHELD: &str = "The server refused the request, retrying without its images:";
 
+pub fn tool_retry_prompt(message: &Message) -> Option<&str> {
+    if message.role != Role::User || message.display_text.as_deref() != Some("") {
+        return None;
+    }
+    message
+        .first_text_content()
+        .filter(|text| text.ends_with(SPLIT_TOOL_PROMPT))
+}
+
 fn served_window_notice(model: &str, served: u32, planned: u32) -> String {
     format!(
         "The server runs {model} with a {served}-token context, below the {planned} tokens maki planned for. Compacting to fit from now on. Raise the server's context length for more room."
@@ -1239,6 +1248,11 @@ impl<'h> Agent<'h> {
             message,
             delay_ms: 0,
         })?;
+        if matches!(err, AgentError::ToolReceiveTimeout(_)) {
+            self.event_tx.send(AgentEvent::Notice {
+                text: prompt.clone(),
+            })?;
+        }
         self.history.push(Message::synthetic(prompt));
         Ok(true)
     }
@@ -1960,6 +1974,11 @@ mod tests {
         let (reset, attempt, notice, delay_ms) = retries.next().unwrap();
         assert_eq!((attempt, delay_ms), (1, 0));
         assert!(retries.next().is_none());
+        let echoes = events[reset + 1..]
+            .iter()
+            .filter(|event| matches!(&event.event, AgentEvent::Notice { text } if text == prompt));
+        assert_eq!(echoes.count(), usize::from(tool_stall));
+        assert_eq!(tool_retry_prompt(recovery), tool_stall.then_some(prompt));
         if tool_stall {
             assert!(prompt.contains(&first_reason) && prompt.contains(SPLIT_TOOL_PROMPT));
             assert!(notice.contains(&first_reason) && notice.contains(SPLIT_TOOL_NOTE));

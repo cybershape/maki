@@ -25,6 +25,7 @@ use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
     ToolOutput, ToolStartEvent, TurnCompleteEvent, TurnTiming, display_order, observation_detail,
+    tool_retry_prompt,
 };
 use maki_config::{ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
@@ -880,9 +881,11 @@ pub fn history_to_display(
         }
         match msg.role {
             Role::User => {
-                // An empty `display_text` marks a message the transcript never
-                // shows, so its attachments must not sneak in either.
                 if msg.display_text.as_deref() == Some("") {
+                    if let Some(prompt) = tool_retry_prompt(msg) {
+                        seal_last_group(&mut display);
+                        display.push(DisplayMessage::new(DisplayRole::Notice, prompt.to_owned()));
+                    }
                     continue;
                 }
                 let images = user_images(msg);
@@ -1663,6 +1666,30 @@ mod tests {
             UiConfig::default(),
             maki_lua::EventHandle::disconnected_for_test(),
         )
+    }
+
+    #[test]
+    fn retry_notice_follows_the_closed_compact_group() {
+        let mut chat = chat();
+        chat.set_compact_tools(true);
+        chat.handle_event(AgentEvent::ToolPending {
+            id: TASK_ID.into(),
+            name: "code_execution".into(),
+        });
+        chat.stream_reset();
+        chat.handle_event(AgentEvent::Notice {
+            text: NOTICE_BODY.into(),
+        });
+        chat.ensure_active_group();
+
+        let [previous, notice, next] = chat.messages() else {
+            panic!("expected a notice between tool groups")
+        };
+        assert!(matches!(&previous.role, DisplayRole::ToolGroup(group) if group.sealed));
+        assert_eq!(notice.role, DisplayRole::Notice);
+        assert_eq!(notice.text, NOTICE_BODY);
+        assert!(notice.detail.is_none());
+        assert!(matches!(&next.role, DisplayRole::ToolGroup(group) if !group.sealed));
     }
 
     fn subagent_chat() -> Chat {
