@@ -628,6 +628,7 @@ pub struct GroupToolEntry {
 /// The call a compact row stands for, kept so a click can show it in full.
 #[derive(Debug, Clone, Default)]
 pub struct CompactDetail {
+    pub partial_args: String,
     pub input: Option<ToolInput>,
     pub raw_input: Option<Value>,
     pub output: Option<Arc<ToolOutput>>,
@@ -640,7 +641,8 @@ pub struct CompactDetail {
 
 impl PartialEq for CompactDetail {
     fn eq(&self, other: &Self) -> bool {
-        self.input == other.input
+        self.partial_args == other.partial_args
+            && self.input == other.input
             && self.raw_input == other.raw_input
             && self.annotation == other.annotation
             && self.render_header == other.render_header

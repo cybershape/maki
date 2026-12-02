@@ -14432,19 +14432,157 @@ fn project_last_model_isolated_across_projects() {
     );
 }
 
+fn start_compact_entry(app: &mut App, event: AgentEvent) {
+    app.run_id = 1;
+    app.ui_config.compact_tools = true;
+    let chat = app.active_chat;
+    app.chats[chat].set_compact_tools(true);
+    app.chats[chat].ensure_active_group();
+    app.update(agent_msg(event));
+}
+
+fn open_first_compact_entry(app: &mut App, event: AgentEvent) {
+    use crate::components::compact_detail::CompactTarget;
+
+    start_compact_entry(app, event);
+    let chat = app.active_chat;
+    let DisplayRole::ToolGroup(group) = &app.chats[chat].messages().last().unwrap().role else {
+        panic!("expected a compact group");
+    };
+    let target = CompactTarget {
+        group_id: group.id.clone(),
+        entry: 0,
+        child: None,
+    };
+    app.compact_detail.open_target(&mut app.chats[chat], target);
+}
+
+fn open_thinking_detail(app: &mut App) {
+    open_first_compact_entry(
+        app,
+        AgentEvent::ThinkingDelta {
+            text: "thinking output".into(),
+        },
+    );
+}
+
+fn rendered_compact_detail(app: &mut App) -> String {
+    let screen = rendered_buffer(app);
+    let mut text = String::new();
+    for y in screen.area.top()..screen.area.bottom() {
+        for x in screen.area.left()..screen.area.right() {
+            let pos = Position::new(x, y);
+            if app.compact_detail.contains(pos) {
+                text.push_str(screen[pos].symbol());
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[test]
+fn open_compact_detail_follows_reasoning_deltas() {
+    let mut app = test_app();
+    open_thinking_detail(&mut app);
+    assert!(rendered_compact_detail(&mut app).contains("thinking output"));
+    for suffix in [" continues", " here"] {
+        app.update(agent_msg(AgentEvent::ThinkingDelta {
+            text: suffix.into(),
+        }));
+    }
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("thinking output continues here"), "{popup}");
+}
+
+#[test]
+fn open_compact_detail_follows_reasoning_until_scrolled_up() {
+    let mut app = test_app();
+    let text = (0..RENDERED_HEIGHT)
+        .map(|n| format!("row {n}\n"))
+        .collect::<String>();
+    open_first_compact_entry(
+        &mut app,
+        AgentEvent::ThinkingDelta {
+            text: format!("{text}initial tail"),
+        },
+    );
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("initial tail"), "{popup}");
+    app.update(agent_msg(AgentEvent::ThinkingDelta {
+        text: "\nlatest tail".into(),
+    }));
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("latest tail"), "{popup}");
+    app.update(Msg::Key(key(KeyCode::Up)));
+    let scrolled = rendered_compact_detail(&mut app);
+    assert!(!scrolled.contains("latest tail"), "{scrolled}");
+    assert!(scrolled.contains("initial tail"), "{scrolled}");
+    app.update(agent_msg(AgentEvent::ThinkingDelta {
+        text: "\nafter scrolling".into(),
+    }));
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("initial tail"), "{popup}");
+    assert!(!popup.contains("after scrolling"), "{popup}");
+}
+
+#[test]
+fn open_compact_detail_follows_tool_args_and_output() {
+    const ID: &str = "tool-1";
+    let mut app = test_app();
+    start_compact_entry(
+        &mut app,
+        AgentEvent::ToolPending {
+            id: ID.into(),
+            name: "bash".into(),
+        },
+    );
+    let _ = rendered_buffer(&mut app);
+    let area = app.zones.find(SelectionZone::Messages).unwrap().area;
+    let icon_col = area.x + u16::from(area.width >= 2) + 3;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, icon_col, area.y + 1));
+    }
+    assert!(app.compact_detail.is_open());
+    for (fragment, expected) in [
+        (r#"{"command":"echo"#, "echo"),
+        (" streaming", "echo streaming"),
+    ] {
+        app.update(agent_msg(AgentEvent::ToolArgsDelta {
+            id: ID.into(),
+            text: fragment.into(),
+        }));
+        let popup = rendered_compact_detail(&mut app);
+        assert!(popup.contains(expected), "{popup}");
+    }
+    app.update(agent_msg(tool_start(ID, "bash")));
+    app.update(agent_msg(AgentEvent::ToolOutput {
+        id: ID.into(),
+        content: "running output".into(),
+    }));
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("running output"), "{popup}");
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        id: ID.into(),
+        tool: "bash".into(),
+        call: None,
+        output: Arc::new(ToolOutput::Plain("final output".into())),
+        backgrounded: false,
+        annotation: None,
+        is_error: false,
+        written_path: None,
+    }))));
+    let popup = rendered_compact_detail(&mut app);
+    assert!(popup.contains("final output"), "{popup}");
+}
+
 #[test]
 fn clicking_outside_compact_detail_closes_it() {
-    use crate::components::GroupThinkingEntry;
-
     let mut app = test_app();
-    app.compact_detail.open_thinking(GroupThinkingEntry {
-        id: 0,
-        text: "thinking output".into(),
-        tokens: 1,
-        active: false,
-        started_at: None,
-        duration: None,
-    });
+    open_thinking_detail(&mut app);
     assert!(app.compact_detail.is_open());
 
     // Render to paint the modal and record its rendered area
@@ -14566,17 +14704,7 @@ fn open_file_picker(app: &mut App) {
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
         KeyboardOwner::Alert => open_alert(app),
-        KeyboardOwner::CompactDetail => {
-            app.compact_detail
-                .open_thinking(crate::components::GroupThinkingEntry {
-                    id: 0,
-                    text: "thinking output".into(),
-                    tokens: 1,
-                    active: false,
-                    started_at: None,
-                    duration: None,
-                });
-        }
+        KeyboardOwner::CompactDetail => open_thinking_detail(app),
         KeyboardOwner::Permission => open_permission_prompt(app),
         KeyboardOwner::PackReview => open_pack_review(app),
         KeyboardOwner::PlanForm => open_plan_form(app),

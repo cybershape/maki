@@ -3610,6 +3610,42 @@ fn resize_reflows_sealed_groups_when_scrolled_into_view(from: u16, to: u16) {
     assert_eq!(resized.backend().buffer(), expected.backend().buffer());
 }
 
+#[test_case("start")]
+#[test_case("done")]
+#[test_case("cancel")]
+fn compact_tool_args_only_accumulate_while_receiving(end: &str) {
+    let config = UiConfig {
+        compact_tools: true,
+        ..Default::default()
+    };
+    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
+    panel.tool_pending("a".into(), "bash");
+    panel.tool_pending("b".into(), "read");
+    panel.tool_args_delta("a", r#"{"cmd": "#);
+    panel.tool_args_delta("b", "{");
+    panel.tool_args_delta("a", r#""雪"#);
+    let partial = |panel: &mut MessagesPanel, id: &str| {
+        panel
+            .compact_tool_mut(id)
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .partial_args
+            .clone()
+    };
+    assert_eq!(partial(&mut panel, "a"), r#"{"cmd": "雪"#);
+    assert_eq!(partial(&mut panel, "b"), "{");
+    match end {
+        "start" => panel.tool_start(start("a", "bash")),
+        "done" => panel.tool_done(done("a")),
+        "cancel" => panel.cancel_in_progress(),
+        _ => unreachable!(),
+    }
+    panel.tool_args_delta("a", "late");
+    assert!(partial(&mut panel, "a").is_empty());
+}
+
 #[test]
 fn compact_tools_groups_consecutive_tools() {
     let ui_cfg = UiConfig {

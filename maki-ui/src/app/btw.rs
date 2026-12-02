@@ -205,7 +205,9 @@ impl BtwRequest {
                         let _ = btw_tx.send(BtwEvent::Error(reached_for_tool(&name))).await;
                         return false;
                     }
-                    ProviderEvent::PromptProgress { .. } => continue,
+                    ProviderEvent::PromptProgress { .. } | ProviderEvent::ToolArgsDelta { .. } => {
+                        continue;
+                    }
                 };
                 if btw_tx.send(event).await.is_err() {
                     return false;

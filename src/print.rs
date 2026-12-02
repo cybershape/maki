@@ -459,6 +459,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::ToolPending { .. }
+            | AgentEvent::ToolArgsDelta { .. }
             | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolDone(_)
             | AgentEvent::ToolMovable { .. }

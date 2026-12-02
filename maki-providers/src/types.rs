@@ -1069,6 +1069,10 @@ pub enum ProviderEvent {
         id: String,
         name: String,
     },
+    ToolArgsDelta {
+        id: String,
+        text: String,
+    },
     PromptProgress {
         processed: u32,
         total: u32,

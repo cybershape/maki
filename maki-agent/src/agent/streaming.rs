@@ -119,6 +119,7 @@ async fn forward_provider_events(
                     name: canonical_tool_name(&name).to_owned(),
                 }
             }
+            ProviderEvent::ToolArgsDelta { id, text } => AgentEvent::ToolArgsDelta { id, text },
             // Progress is the prompt still being read, so it is neither a token
             // for `ttft` nor the end of a thinking span.
             ProviderEvent::PromptProgress {

@@ -1114,6 +1114,7 @@ impl EventPump {
                 self.tool_inputs.insert(ts.id.clone(), (name, input));
             }
             AgentEvent::ToolPending { .. }
+            | AgentEvent::ToolArgsDelta { .. }
             | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolDone(_)
             | AgentEvent::ToolMovable { .. }

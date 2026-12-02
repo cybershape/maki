@@ -350,6 +350,10 @@ fn a_recorded_turn_streams_its_events_and_posts_the_body_the_hook_built() {
                 id: "call_1".to_owned(),
                 name: "read".to_owned()
             },
+            ProviderEvent::ToolArgsDelta {
+                id: "call_1".to_owned(),
+                text: r#"{"path":"a.txt"}"#.to_owned()
+            },
         ]
     );
     assert_eq!(response.stop_reason, Some(StopReason::ToolUse));

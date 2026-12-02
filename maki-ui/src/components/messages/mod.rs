@@ -644,6 +644,7 @@ impl MessagesPanel {
                         let detail = entry
                             .detail
                             .get_or_insert_with(|| CompactDetail::from_start(&event));
+                        detail.partial_args = String::new();
                         detail.input = event.input.clone();
                         detail.raw_input = event.raw_input.clone();
                         detail.annotation = event.annotation.clone();
@@ -766,25 +767,35 @@ impl MessagesPanel {
         self.messages.push(msg);
     }
 
-    pub fn tool_output(&mut self, tool_id: &str, content: &str) {
-        if self.compact_tools
-            && self.messages.iter_mut().rev().any(|msg| {
-                let DisplayRole::ToolGroup(group) = &mut msg.role else {
-                    return false;
-                };
-                let Some(entry) = group.entries.iter_mut().find_map(|entry| match entry {
-                    GroupEntry::Tool(tool) if tool.id == tool_id => Some(tool),
-                    _ => None,
-                }) else {
-                    return false;
-                };
-                entry
-                    .detail
-                    .get_or_insert_with(CompactDetail::default)
-                    .live_output = Some(content.to_owned());
-                true
+    fn compact_tool_mut(&mut self, tool_id: &str) -> Option<&mut GroupToolEntry> {
+        if !self.compact_tools {
+            return None;
+        }
+        self.messages.iter_mut().rev().find_map(|msg| {
+            let DisplayRole::ToolGroup(group) = &mut msg.role else {
+                return None;
+            };
+            group.entries.iter_mut().find_map(|entry| match entry {
+                GroupEntry::Tool(tool) if tool.id == tool_id => Some(tool.as_mut()),
+                _ => None,
             })
+        })
+    }
+
+    pub fn tool_args_delta(&mut self, tool_id: &str, text: &str) {
+        if let Some(tool) = self.compact_tool_mut(tool_id)
+            && tool.receiving_args
         {
+            tool.detail
+                .get_or_insert_default()
+                .partial_args
+                .push_str(text);
+        }
+    }
+
+    pub fn tool_output(&mut self, tool_id: &str, content: &str) {
+        if let Some(tool) = self.compact_tool_mut(tool_id) {
+            tool.detail.get_or_insert_default().live_output = Some(content.to_owned());
             return;
         }
         let Some(msg) = self
@@ -865,6 +876,7 @@ impl MessagesPanel {
                         };
                         entry.receiving_args = false;
                         let detail = entry.detail.get_or_insert_with(CompactDetail::default);
+                        detail.partial_args = String::new();
                         detail.output = Some(Arc::clone(&event.output));
                         detail.live_output = None;
                         if let Some(note) = event
@@ -1285,6 +1297,9 @@ impl MessagesPanel {
                             GroupEntry::Tool(t) if t.status == ToolStatus::InProgress => {
                                 t.status = ToolStatus::Error;
                                 t.receiving_args = false;
+                                if let Some(detail) = &mut t.detail {
+                                    detail.partial_args = String::new();
+                                }
                                 t.duration = t.started_at.map(|start| start.elapsed());
                                 for child in &mut t.children {
                                     if child.status == ToolStatus::InProgress {

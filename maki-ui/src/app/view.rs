@@ -465,7 +465,9 @@ impl App {
         if r.width > 0 {
             overlay_rect = r;
         }
-        let r = self.compact_detail.view(frame, full);
+        let r = self
+            .compact_detail
+            .view(frame, full, self.chats[self.active_chat].messages());
         if r.width > 0 {
             overlay_rect = r;
         }

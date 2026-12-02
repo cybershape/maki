@@ -874,6 +874,8 @@ struct ToolAccumulator {
     name: String,
     arguments: String,
     arguments_done: bool,
+    announced: bool,
+    pending_deltas: Vec<String>,
     checkpoint: Option<TokioInstant>,
     growth_chars: usize,
 }
@@ -888,13 +890,22 @@ impl ToolAccumulator {
     ) -> Result<(), AgentError> {
         if self.name.is_empty() && !name.is_empty() {
             self.name = name.to_owned();
+            response_deadline.get_or_insert(now + TOOL_RESPONSE_LIMIT);
+            if !self.arguments_done {
+                self.checkpoint = Some(now + TOOL_CHECKPOINT);
+            }
+        }
+        if !self.announced && !self.name.is_empty() && !self.call_id.is_empty() {
             event_tx.send(ProviderEvent::ToolUseStart {
                 id: self.call_id.clone(),
                 name: self.name.clone(),
             })?;
-            response_deadline.get_or_insert(now + TOOL_RESPONSE_LIMIT);
-            if !self.arguments_done {
-                self.checkpoint = Some(now + TOOL_CHECKPOINT);
+            self.announced = true;
+            for text in self.pending_deltas.drain(..) {
+                event_tx.send(ProviderEvent::ToolArgsDelta {
+                    id: self.call_id.clone(),
+                    text,
+                })?;
             }
         }
         Ok(())
@@ -1174,8 +1185,18 @@ pub(crate) async fn parse_sse_with_timeout(
                 acc.announce(name, now, &mut response_deadline, event_tx)?;
                 match event {
                     "response.function_call_arguments.delta" => {
-                        if let Some(delta) = argument_text(&parsed["delta"]) {
-                            made_progress = acc.append(&delta, now);
+                        if let Some(delta) = argument_text(&parsed["delta"])
+                            && acc.append(&delta, now)
+                        {
+                            made_progress = true;
+                            if !acc.announced {
+                                acc.pending_deltas.push(delta.into_owned());
+                            } else {
+                                event_tx.send(ProviderEvent::ToolArgsDelta {
+                                    id: acc.call_id.clone(),
+                                    text: delta.into_owned(),
+                                })?;
+                            }
                         }
                     }
                     "response.function_call_arguments.done" => {
@@ -1707,6 +1728,51 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             "response.function_call_arguments.delta",
             &json!({"output_index":index, "delta":delta}),
         )
+    }
+
+    #[test_case(json!({"type": "function_call", "name": "example"}) ; "call_id_arrives_late")]
+    #[test_case(json!({"type": "function_call", "call_id": "c0"}) ; "tool_name_arrives_late")]
+    #[tokio::test]
+    async fn argument_deltas_keep_fragment_boundaries_and_call_ids(item: Value) {
+        let frames = [
+            sse_event(
+                "response.output_item.added",
+                &json!({"output_index": 0, "item": item}),
+            ),
+            announce_tool(1, "read"),
+            argument_delta(0, "{ "),
+            argument_delta(1, "{}"),
+            argument_delta(0, r#""n": "#),
+            announce_tool(0, "example"),
+            argument_delta(0, "1}"),
+            tool_item(ITEM_DONE, 0, "example", r#"{"n":2}"#),
+            argument_delta(0, "ignored"),
+            sse_event(COMPLETED, &json!({"response":{"status":"completed"}})),
+        ];
+        let (response, events) = run_sse(&frames.concat()).await;
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolUseStart { id, name } => Some((id.as_str(), name.as_str())),
+                ProviderEvent::ToolArgsDelta { id, text } => Some((id.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            [
+                ("c1", "read"),
+                ("c1", "{}"),
+                ("c0", "example"),
+                ("c0", "{ "),
+                ("c0", r#""n": "#),
+                ("c0", "1}")
+            ]
+        );
+        let response = response.unwrap();
+        let tools: Vec<_> = response.message.tool_uses().collect();
+        assert_eq!(tools[0], ("c0", "example", &json!({"n": 2})));
+        assert_eq!(tools[1], ("c1", "read", &json!({})));
     }
 
     // Absolute offsets keep coincident frames and deadlines on the same virtual tick.

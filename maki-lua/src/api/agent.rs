@@ -529,7 +529,11 @@ async fn relay_session_events(
                 }
             }
             AgentEvent::Error { .. } if !to_chat => continue,
-            AgentEvent::ToolOutput { .. } | AgentEvent::ToolPending { .. } if !to_terminal => {
+            AgentEvent::ToolOutput { .. }
+            | AgentEvent::ToolPending { .. }
+            | AgentEvent::ToolArgsDelta { .. }
+                if !to_terminal =>
+            {
                 continue;
             }
             AgentEvent::SubagentHistory { .. } => continue,
@@ -3370,9 +3374,16 @@ mod tests {
 
     #[tokio::test]
     async fn task_terminal_receives_live_tool_output_and_run_end() {
+        const ARGS: &str = r#"{"path":"#;
         const OUTPUT: &str = "first line of tool output";
         let (guard, events) = event_stream();
         let source = guard.sender(RUN_ID);
+        source
+            .send(AgentEvent::ToolArgsDelta {
+                id: PARENT_ID.into(),
+                text: ARGS.into(),
+            })
+            .unwrap();
         source
             .send(AgentEvent::ToolOutput {
                 id: PARENT_ID.into(),
@@ -3395,7 +3406,14 @@ mod tests {
         let forwarded = iter::from_fn(|| rx.try_recv().ok())
             .map(|envelope| envelope.event)
             .collect::<Vec<_>>();
-        assert_eq!(event_names(&forwarded), ["tool_output", "error", "done"]);
+        assert_eq!(
+            event_names(&forwarded),
+            ["tool_args_delta", "tool_output", "error", "done"]
+        );
+        assert_eq!(
+            serde_json::to_value(&forwarded[0]).unwrap(),
+            json!({"type":"tool_args_delta", "id":PARENT_ID, "text":ARGS})
+        );
     }
 
     fn parent_upstream() -> (Upstream, UnboundedReceiver<Envelope>) {

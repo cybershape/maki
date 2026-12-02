@@ -236,6 +236,9 @@ impl Chat {
                 self.messages_panel.text_delta(&text);
             }
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
+            AgentEvent::ToolArgsDelta { id, text } => {
+                self.messages_panel.tool_args_delta(&id, &text)
+            }
             AgentEvent::ToolStart(e) => {
                 if !self.running_calls.iter().any(|call| call.id == e.id) {
                     self.running_calls.push(RunningCall {

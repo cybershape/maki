@@ -1875,6 +1875,7 @@ mod tests {
     const STALL_SECS: u64 = 300;
     const PARTIAL_ID: &str = "partial-call";
     const PARTIAL_TOOL: &str = "write";
+    const PARTIAL_ARGS: &str = r#"{"path":"#;
 
     fn no_data() -> AgentError {
         AgentError::NoData { secs: STALL_SECS }
@@ -1921,6 +1922,10 @@ mod tests {
                     ptx.send(ProviderEvent::ToolUseStart {
                         id: PARTIAL_ID.into(),
                         name: PARTIAL_TOOL.into(),
+                    })?;
+                    ptx.send(ProviderEvent::ToolArgsDelta {
+                        id: PARTIAL_ID.into(),
+                        text: PARTIAL_ARGS.into(),
                     })?;
                 }
                 result
@@ -1986,6 +1991,9 @@ mod tests {
                 &events[..reset],
                 |e| matches!(e, AgentEvent::ToolPending { id, .. } if id == PARTIAL_ID)
             ));
+            assert!(has_event(&events[..reset], |e| matches!(
+                e, AgentEvent::ToolArgsDelta { id, text } if id == PARTIAL_ID && text == PARTIAL_ARGS
+            )));
         } else {
             assert_eq!(prompt, UNDELIVERED_PROMPT);
             assert_eq!(notice, UNDELIVERED_NOTE);

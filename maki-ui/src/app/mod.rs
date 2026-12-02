@@ -1008,6 +1008,7 @@ impl App {
         if idx == self.active_chat {
             return;
         }
+        self.compact_detail.close();
         let draft = mem::take(&mut self.chats[idx].draft);
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
         self.active_chat = idx;
@@ -1639,7 +1640,8 @@ impl App {
                 Some(vec![])
             }
             KeyboardOwner::CompactDetail => {
-                self.compact_detail.handle_key(key);
+                self.compact_detail
+                    .handle_key(key, self.chats[self.active_chat].messages());
                 Some(vec![])
             }
             // Ctrl+B passes it by, so the user hears why the parked call stays.

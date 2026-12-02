@@ -144,7 +144,7 @@ impl Pane {
                 let _ = tx.send(TaggedAnswer::new(&answer.id, answer.answer).encode());
             }
         } else if self.detail.is_open() {
-            self.detail.handle_key(key);
+            self.detail.handle_key(key, self.chat.messages());
         } else if key::QUIT.matches(key) {
             return true;
         } else if key::SCROLL_PAGE_UP.matches(key) {
@@ -230,7 +230,7 @@ impl Pane {
             )
         };
         if self.detail.is_open() {
-            self.detail.view(frame, area);
+            self.detail.view(frame, area, self.chat.messages());
         } else if let Some(caret) = caret {
             frame.set_cursor_position(caret);
         }
