@@ -256,21 +256,21 @@ fn script_grep_preserves_match_and_context_text() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("grep.txt");
     let context = "c".repeat(MODEL_BYTES) + "context-end";
-    let matched = "m".repeat(MODEL_BYTES) + "needle-end";
+    let matched = "m".repeat(MODEL_BYTES) + "foo(end)";
     fs::write(&path, format!("{context}\n{matched}\n{context}")).unwrap();
     let code = format!(
-        "const text = await grep({{ pattern: 'needle', path: {:?}, context_before: 1, context_after: 1, limit: 1 }});\nconsole.log(text.split({context:?}).length - 1, text.includes({matched:?}))",
+        "const text = await grep({{ pattern: String.raw`foo\\(`, path: {:?}, context_before: 1, context_after: 1, limit: 1 }});\nconsole.log(text.split({context:?}).length - 1, text.includes({matched:?}))",
         path.to_str().unwrap()
     );
     assert_eq!(script(&ctx, &code).unwrap().trim(), "2 true");
     let model_output = run(
         &ctx,
         "grep",
-        json!({ "pattern": "needle", "path": path,
+        json!({ "pattern": r"foo\(", "path": path,
         "context_before": 1, "context_after": 1, "limit": 1 }),
     )
     .unwrap();
-    assert!(!model_output.contains("needle-end"));
+    assert!(!model_output.contains("foo(end)"));
 }
 
 #[test]

@@ -225,12 +225,10 @@ const CAP_REACHED_MSG: &str = "background tasks already running";
 const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
+const STOP_TOOL: &str = "task_stop";
 const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
      continue other work or end your turn. Stop it with task_stop if no longer needed.";
-/// Only the session's own agent has `task_stop`: a subagent's calls move only
-/// when the user moves them, which is too rare to pay for the tool in every
-/// subagent request.
-const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message that wakes you. Do not \
+const RECEIPT_WITHOUT_STOP: &str = "Its result arrives as a message that wakes you. Do not \
      poll or sleep for it: continue other work or end your turn.";
 
 pub type LoadResult = Result<(), PluginError>;
@@ -1019,7 +1017,7 @@ enum MoveTrigger {
 impl MoveTrigger {
     /// Says how the call moved and that the result comes later. Without the
     /// tail, models poll or sleep for the result anyway.
-    fn receipt_suffix(self, id: &str, subagent: bool) -> String {
+    fn receipt_suffix(self, id: &str, offers_stop: bool) -> String {
         let how = match self {
             Self::User => Cow::Borrowed(MOVED_BY_USER),
             Self::Timeout(secs) => Cow::Owned(format!(
@@ -1027,10 +1025,10 @@ impl MoveTrigger {
             )),
             Self::Model => Cow::Borrowed(MOVED_AS_ASKED),
         };
-        let tail = if subagent {
-            SUBAGENT_RECEIPT_TAIL
-        } else {
+        let tail = if offers_stop {
             RECEIPT_TAIL
+        } else {
+            RECEIPT_WITHOUT_STOP
         };
         format!("{how} {}. {tail}", receipt_tag(id))
     }
@@ -1096,6 +1094,7 @@ struct LiveTask {
     mailbox: Option<SessionMailbox>,
     /// The call of a subagent, not of the agent owning the session.
     subagent: bool,
+    offers_stop: bool,
     answer: Rc<CallAnswer>,
     /// A hook runs for a move, so the next request waits for its verdict.
     move_lock: AsyncMutex<()>,
@@ -1300,7 +1299,7 @@ impl LiveTask {
         receipt.result = receipt.result.map(|text| {
             format!(
                 "{text}\n\n{}",
-                trigger.receipt_suffix(&self.id, self.subagent)
+                trigger.receipt_suffix(&self.id, self.offers_stop)
             )
         });
         receipt.moved = Some(MovedCall {
@@ -5733,6 +5732,13 @@ async fn run_tool_call(
         .map(SessionRef::id);
     let mailbox = agent.and_then(|a| a.mailbox.clone());
     let subagent = agent.is_some_and(|a| a.task_id.is_some());
+    let offers_stop = agent.is_some_and(|a| {
+        !subagent
+            && a.tool_filter.matches(STOP_TOOL)
+            && a.registry
+                .get(STOP_TOOL)
+                .is_some_and(|entry| entry.tool.audience().contains(a.audience))
+    });
     let ctx_ud = match lua.create_userdata(*ctx) {
         Ok(u) => u,
         Err(e) => return ToolCallReply::err(strip_traceback(&e)),
@@ -5757,6 +5763,7 @@ async fn run_tool_call(
             chat,
             mailbox,
             subagent,
+            offers_stop,
             answer,
             move_lock: AsyncMutex::new(()),
         })
@@ -6932,7 +6939,6 @@ mod tests {
 
     /// Enough turns for anything not parked on a real wait to finish.
     const SETTLE_YIELDS: usize = 8;
-    const STOP_TOOL: &str = "task_stop";
 
     #[tokio::test]
     async fn drain_lets_go_of_nested_work_once_its_call_moves() {
@@ -8881,10 +8887,10 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    #[test_case(false, true  ; "main_agent")]
-    #[test_case(true,  false ; "subagent_without_the_tool")]
-    fn receipt_offers_task_stop_only_to_the_main_agent(subagent: bool, offers_stop: bool) {
-        let suffix = MoveTrigger::User.receipt_suffix(MOVED_CALL_ID, subagent);
+    #[test_case(false ; "without_stop")]
+    #[test_case(true ; "with_stop")]
+    fn receipt_names_the_task_and_available_stop_tool(offers_stop: bool) {
+        let suffix = MoveTrigger::User.receipt_suffix(MOVED_CALL_ID, offers_stop);
 
         assert!(suffix.contains(&receipt_tag(MOVED_CALL_ID)), "{suffix}");
         assert_eq!(suffix.contains(STOP_TOOL), offers_stop, "{suffix}");

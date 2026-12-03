@@ -12,6 +12,7 @@ import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Protocol
 
 FIXTURE = Path(__file__).resolve().parents[1] / 'maki-lua/tests/fixtures/provider_plugin'
 CASES = ('Text', 'Shape', 'Fault', 'After')
@@ -30,8 +31,8 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def sse(events):
-    complete = {'response': {'status': 'completed', 'usage': {'input_tokens': 12, 'output_tokens': 5}},
+def sse(events, input_tokens=12):
+    complete = {'response': {'status': 'completed', 'usage': {'input_tokens': input_tokens, 'output_tokens': 5}},
                 'copilot_usage': {'total_nano_aiu': TURN_NANO_AIU}}
     return ''.join(f'event: response.{event}\ndata: {json.dumps(data)}\n\n'
                    for event, data in [*events, ('completed', complete)]).encode()
@@ -171,8 +172,14 @@ class Scenario:
         return self.outputs
 
 
+class ProviderScenario(Protocol):
+    errors: list[str]
+
+    def respond(self, body: dict) -> bytes | None: ...
+
+
 class ProviderServer(ThreadingHTTPServer):
-    scenario: Scenario
+    scenario: ProviderScenario
 
 
 class Provider(BaseHTTPRequestHandler):

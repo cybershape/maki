@@ -14,11 +14,12 @@
 //! read them. That stays true after a resume, a rewind or a rebuilt frame,
 //! and there is no side state to drift out of sync.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use maki_providers::{Message, Model};
+use maki_providers::{Message, Model, responses_tool_description};
 use maki_storage::frame::{FactsUpdate, LiveFacts, PlanChange, PromptFacts, StoredFrame};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -189,7 +190,18 @@ pub(crate) fn fingerprint(
     _model: &Model,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(context.tools.definitions().to_string());
+    let tools = context.tools.definitions();
+    hasher.update(tools.to_string());
+    // Older Responses encoders dropped native examples. Only frames whose wire
+    // description gains them need to announce a new prefix after an upgrade.
+    for tool in tools.as_array().into_iter().flatten() {
+        if tool.get("name").is_some()
+            && let Some(Cow::Owned(description)) = responses_tool_description(tool)
+        {
+            hasher.update([0]);
+            hasher.update(description);
+        }
+    }
     hasher.update([0]);
     hasher.update(&context.authored);
     hasher.finalize()[..FINGERPRINT_BYTES]
@@ -523,6 +535,32 @@ mod tests {
             base,
             fingerprint(&context("a", "custom prompt"), None, &native)
         );
+    }
+
+    #[test_case(json!([{}]), true ; "wire_gains_a_no_argument_example")]
+    #[test_case(json!([]), false ; "no_examples")]
+    #[test_case(json!([null, {"code": " "}]), false ; "no_renderable_examples")]
+    fn legacy_frame_fingerprint_changes_only_for_visible_tool_examples(
+        examples: Value,
+        changed: bool,
+    ) {
+        let _home = isolated_home();
+        let model = model(NATIVE_MODEL);
+        let defs =
+            json!([{"name": "custom", "description": "Custom tool", "input_examples": examples}]);
+        let mut legacy = Sha256::new();
+        legacy.update(defs.to_string());
+        legacy.update([0]);
+        legacy.update(INSTRUCTIONS);
+        let legacy: String = legacy.finalize()[..FINGERPRINT_BYTES]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let ctx = RunContext::fixed(
+            INSTRUCTIONS.into(),
+            RequestTools::assembled(defs, &AgentConfig::default(), &model),
+        );
+        assert_eq!(fingerprint(&ctx, None, &model) != legacy, changed);
     }
 
     fn host_context(host: &HostPrompt) -> RunContext {

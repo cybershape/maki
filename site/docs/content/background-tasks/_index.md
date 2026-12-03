@@ -145,25 +145,15 @@ A subagent calls `task_message` with only a `message` input to report to its par
 ✉ Nyx reported: IOC list is stale ▸
 ```
 
-The tool confirms that it queued the report. If the blocker is still unresolved at the end of the task, the subagent includes it in its final answer. A foreground subagent puts reports in its final answer. The `id` and `interrupt` inputs for the parent need background delegation. With `allow_background = false`, a task moved manually can still report.
+The tool confirms that it queued the report. If the blocker is still unresolved at the end of the task, the subagent includes it in its final answer. A foreground subagent puts reports in its final answer. A parent sending to a background task must supply its `id` and can set `interrupt`. A reporting subagent supplies only the message.
 
 Every `task_message` row names its recipient: `→ Nyx: message` when the parent sends, `→ parent: message` for a report. A call id resolves to the codename once the message is sent, and the name survives session restore. With a `toolcall_reason` the row reads `→ Nyx · reason`, so the recipient stays visible.
 
 ## Let the model start tasks
 
-Every `task` call carries a `name`: a short, cool, task-inspired codename (3-8 letters) drawn from mythology, sci-fi, nature, or tools, like Forge, Atlas, Nyx, or Hawk. The codename is the handle the model and the user see everywhere: the `/tasks` row, the receipt, a report line, and the `id` that `task_message` and `task_stop` take (the call id still works too). A codename must be unique among the session's live tasks; a duplicate is refused with the taken names listed so the model picks another, and the name frees up once the task closes.
+Give each `task` a single-line codename of up to 40 bytes. It must be unique among the session's live tasks. The name appears in `/tasks`, receipts and reports. Use it or the call id when sending a message or stopping the task. The name becomes available again when the task closes.
 
-The model can ask for a background run up front with `bash(background = true)` or `task(background = true)`. Both behave like `Ctrl+B`, and the receipt sentence starts with `Started in the background as asked`. A subagent that has to wait for a free slot waits in the background.
-
-To keep every subagent in the foreground:
-
-```lua
-maki.setup({
-    plugins = {
-        task = { allow_background = false },
-    },
-})
-```
+`task` requests a background run automatically. A successful move returns a receipt and allows the parent to continue while the subagent waits for a slot or works. If the host cannot move the task, the parent waits for its final result. In headless mode, `--background-timeout 0` disables background work for the session. For shell commands, request a background run with `bash(background = true)`.
 
 Inside `batch`, a `background = true` call cannot move by itself. Once only such calls are still running, the whole batch moves.
 

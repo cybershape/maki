@@ -74,6 +74,9 @@ local function to_parent(input, ctx)
 end
 
 local function to_subagent(input, ctx)
+  if not input.id or not input.id:find("%S") then
+    return { llm_output = "Provide the task codename or call id from its receipt.", is_error = true }
+  end
   local interrupt = input.interrupt == true
   local sent, err = maki.task.send(ctx, input.id, input.message, { interrupt = interrupt })
   if not sent then
@@ -89,7 +92,7 @@ end
 
 maki.api.register_tool({
   name = "task_message",
-  description = PARENT_DESCRIPTION,
+  description = "Message a running subagent by id from the parent, or report to the parent from a background subagent.",
   audiences = { "main", "research_sub", "general_sub" },
   describe = function(dctx)
     return dctx.audience == "main" and PARENT_DESCRIPTION or SUB_DESCRIPTION
@@ -99,7 +102,7 @@ maki.api.register_tool({
     required = { "message" },
     additionalProperties = false,
     properties = {
-      id = { type = "string", description = ID_DESCRIPTION, needs_background = true },
+      id = { type = "string", description = ID_DESCRIPTION, needs_background = "required" },
       message = { type = "string", description = MESSAGE_DESCRIPTION },
       interrupt = {
         type = "boolean",
@@ -132,11 +135,11 @@ maki.api.register_tool({
 maki.api.register_prompt_hint({
   prompt = { "research", "general" },
   slot = "tool_usage",
-  content = "- You are a run-to-completion subagent: you exit as soon as you end your turn without tool calls, and cannot idle-wait for the parent or siblings. Use **task_message** mid-task only for what changes the parent's work (a plan-changing finding, blocker, or risk) while you continue other work. NEVER call `sleep` to wait for the parent or another task; if blocked with no remaining work, summarize what is ready and what is blocking in your final answer and finish.",
+  content = "- You are a run-to-completion subagent: you exit as soon as you end your turn without tool calls, and cannot idle-wait for the parent or siblings. NEVER call `sleep` to wait for the parent or another task; if blocked with no remaining work, summarize what is ready and what is blocking in your final answer and finish.",
 })
 
 maki.api.register_prompt_hint({
   prompt = "system",
   slot = "tool_usage",
-  content = "- Subagents are run-to-completion and cannot idle-wait for replies; use **after** on **task** for task dependencies instead of telling a subagent to wait. A `[Report from <codename>]` observation is a mid-task report: absorb plan-changing facts, steer a running subagent with **task_message** using that codename, or launch follow-up work once blockers clear. Never send acknowledgements; if nothing needs action, end your turn.",
+  content = "- Subagents are run-to-completion and cannot idle-wait for replies; use **after** on **task** for task dependencies instead of telling a subagent to wait. A `[Report from <codename>]` observation is a mid-task report: use it to adjust your plan or launch follow-up work once blockers clear. Never send acknowledgements; if nothing needs action, end your turn.",
 })

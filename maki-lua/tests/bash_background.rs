@@ -484,6 +484,20 @@ fn the_background_param_and_task_stop_are_offered_by_audience_and_mode(
 
     let bash = tool_def(&defs, BASH_TOOL).expect("bash is offered to every audience");
     assert!(bash["input_schema"]["properties"]["command"].is_object());
+    let message = tool_def(&defs, "task_message");
+    if audience == ToolAudience::MAIN && !background {
+        assert!(message.is_none());
+    } else {
+        let schema = &message.expect("message offered")["input_schema"];
+        assert_eq!(schema["properties"].get("id").is_some(), offers_param);
+        assert_eq!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("id")),
+            offers_param
+        );
+    }
     let task = tool_def(&defs, TASK_TOOL);
     assert_eq!(task.is_some(), offers_task, "{defs}");
     assert_eq!(

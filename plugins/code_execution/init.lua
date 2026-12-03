@@ -453,7 +453,6 @@ Execution Model & Globals:
 %s
 - Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
 - Fresh sandbox each run: no state persists between executions.
-- 30s script timeout (`timeout` param); time awaiting tool calls does not count.
 %s
 - NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
 end
@@ -471,22 +470,18 @@ local schema = {
     },
     timeout = {
       type = "integer",
-      description = "Script execution timeout in seconds (default 30)",
+      description = "Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget.",
     },
   },
 }
 
 local examples = {
   {
-    code = [[const files = (await glob({ pattern: '**/*.rs' })).trim().split('\n').filter(Boolean);
-const results = await gather(files.map((f) => read({ path: f, offset: 1, limit: 0 })));
-for (let i = 0; i < files.length; i++) {
-  if (results[i].includes('fn main')) console.log(files[i]);
-}]],
-  },
-  {
-    code = [[const result = await grep({ pattern: 'TODO', include: '*.rs' });
-console.log(`${result.trim().split('\n').filter(Boolean).length} TODOs found`);]],
+    code = [[const [definitions, callers] = await gather(
+  grep({ pattern: String.raw`fn parse_config\(`, include: '*.rs', limit: 5 }),
+  grep({ pattern: String.raw`parse_config\(`, include: '*test*.rs', limit: 5 })
+);
+console.log(definitions, callers);]],
   },
   {
     code = [[const content = await webfetch({ url: 'https://example.com/docs' });

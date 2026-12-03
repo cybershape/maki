@@ -14,10 +14,7 @@ local CUT_NOTE_MAX_LINES = 5
 
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
-- Supports absolute, relative, and ~/ paths.
-- **limit** is required. **offset** defaults to 1.
-- Use limit=0 to read until the end of file (capped at 2000 lines). For files exceeding 400 lines without a slice limit, returns an index skeleton (for supported file types) or the first 200 lines to prevent context bloat; use offset and limit to read specific sections.
-- A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
+- In compact mode, when many lines remain, a zero or large limit can return a structural index from line 1 or a shortened excerpt. Use offset and a smaller limit for the source lines.
 - Use the **index** tool or **grep** tool first to find the offset and limit.
 - Only read the sections you actually need.
 - Use truncation hints (e.g. "truncated lines X-Y") to continue with the correct offset.
@@ -161,7 +158,7 @@ end
 
 local function format_warning_header(path, total_lines, limit, start, shown)
   return string.format(
-    "Note: '%s' is large (%d lines) and no slice range was specified (limit=%d). Showing only lines %d-%d to prevent context bloat.\n\n",
+    "Note: '%s' has %d lines. Compact read (limit=%d): showing lines %d-%d.\n\n",
     shorten_path(path),
     total_lines,
     limit,
@@ -284,7 +281,7 @@ local function read_file(path, offset, limit, ctx)
         and #index_out:gsub("%s+", "") > 0
       then
         local header = string.format(
-          "Note: '%s' is large (%d lines) and no slice range was specified (limit=%d). Instead of reading the entire file, here is its compact structural index (skeleton) with line numbers to help you navigate:\n\n",
+          "Note: '%s' has %d lines. Compact read (limit=%d): structural index with line numbers:\n\n",
           shorten_path(path),
           total_lines,
           limit
@@ -397,7 +394,7 @@ maki.api.register_tool({
     properties = {
       path = {
         type = "string",
-        description = "Absolute path to the file",
+        description = "File path (absolute, relative, or ~/)",
         required = true,
         alias = "file_path",
       },
@@ -407,9 +404,9 @@ maki.api.register_tool({
       },
       limit = {
         type = "integer",
-        description = "Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines).",
+        description = "Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply.",
         required = true,
-        hint = "Pass limit. Use limit=0 to read the whole file, capped at 2000 lines.",
+        hint = "Use limit=0 to request the remaining lines. Compact mode may shorten the output. Use a small positive limit for a slice.",
       },
     },
   },

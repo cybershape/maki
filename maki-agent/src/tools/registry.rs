@@ -12,6 +12,7 @@ use std::task::{Context, Poll};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bitflags::bitflags;
 use maki_config::Permission;
+use maki_providers::append_tool_examples;
 use serde_json::{Value, json};
 
 use crate::template::Vars;
@@ -285,7 +286,7 @@ pub trait Tool: Send + Sync + 'static {
     /// background itself. A tool that offers a parameter only for that
     /// narrows it here, so the decision is made when the array is built and
     /// the array never changes after.
-    fn offered_schema(&self, _background: bool) -> Option<Value> {
+    fn offered_schema(&self, _audience: ToolAudience, _background: bool) -> Option<Value> {
         Some(self.schema())
     }
     fn examples(&self) -> Option<Value> {
@@ -607,7 +608,7 @@ fn offered_schema(
 ) -> Option<Value> {
     let background = background && ctx.audience.contains(ToolAudience::MAIN);
     (entry.tool.audience().contains(ctx.audience) && ctx.filter.matches(entry.name()))
-        .then(|| entry.tool.offered_schema(background))
+        .then(|| entry.tool.offered_schema(ctx.audience, background))
         .flatten()
 }
 
@@ -630,31 +631,16 @@ fn definition(
         "description": description,
         "input_schema": schema,
     });
-    if let Some(examples) = entry.tool.examples() {
+    if let Some(Value::Array(examples)) = entry.tool.examples()
+        && !examples.is_empty()
+    {
         if supports_examples {
-            def["input_examples"] = examples;
-        } else if let Some(text) = format_examples_as_text(&examples) {
-            let merged = format!("{}\n\n{}", def["description"].as_str().unwrap_or(""), text);
-            def["description"] = Value::String(merged);
+            def["input_examples"] = Value::Array(examples);
+        } else if let Value::String(description) = &mut def["description"] {
+            append_tool_examples(description, &examples);
         }
     }
     def
-}
-
-fn format_examples_as_text(examples: &Value) -> Option<String> {
-    let arr = examples.as_array()?;
-    if arr.is_empty() {
-        return None;
-    }
-    let mut text = String::from("Examples:");
-    for ex in arr {
-        if let Some(code) = ex.get("code").and_then(|c| c.as_str()) {
-            text.push_str("\n```\n");
-            text.push_str(code);
-            text.push_str("\n```");
-        }
-    }
-    Some(text)
 }
 
 #[cfg(test)]
@@ -743,10 +729,13 @@ mod tests {
                 Some(DESCRIBED.into())
             }))
         }
+        fn examples(&self) -> Option<Value> {
+            Some(json!([{}]))
+        }
         fn schema(&self) -> Value {
             self.tool.schema()
         }
-        fn offered_schema(&self, _background: bool) -> Option<Value> {
+        fn offered_schema(&self, _audience: ToolAudience, _background: bool) -> Option<Value> {
             self.offered.then(|| self.schema())
         }
         fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
@@ -775,7 +764,11 @@ mod tests {
         assert_eq!(expected.as_array().unwrap().len(), 1 + usize::from(offered));
         if offered {
             assert_ne!(expected[1]["description"], DESCRIBED);
-            expected[1]["description"] = DESCRIBED.into();
+            let native = reg.described_definitions(&vars, &ctx, true, true).await;
+            assert_eq!(native[1]["description"], DESCRIBED);
+            assert_eq!(native[1]["input_examples"], json!([{}]));
+            expected[1]["description"] =
+                format!("{DESCRIBED}\n\nExamples:\n```json\n{{}}\n```").into();
         }
 
         let described = reg.described_definitions(&vars, &ctx, false, true).await;

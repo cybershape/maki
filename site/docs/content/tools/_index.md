@@ -65,9 +65,9 @@ Read a file. Returns contents with line numbers (1-indexed).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
+| `limit` | integer | yes | Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply. |
 | `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
-| `path` | string | yes | Absolute path to the file |
+| `path` | string | yes | File path (absolute, relative, or ~/) |
 
 ### `write` {#write}
 
@@ -162,13 +162,13 @@ Search file contents using regex.
 
 ### `index` {#index}
 
-Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
+Show a source file's imports, types, and function signatures with line numbers, or list the entries in a directory.
 
 **Permission:** `fs_read`
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | yes | Absolute path to the file |
+| `path` | string | yes | File or directory path |
 
 ### `view_image` {#view_image}
 
@@ -198,10 +198,10 @@ Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime
 
 **Permission:** undeclared
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `code` | string | yes |  | JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`. |
-| `timeout` | integer | no | 30 | Script execution timeout in seconds |
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `code` | string | yes | JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`. |
+| `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
 
 ### `library_help` {#library_help}
 
@@ -240,7 +240,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 |-----------|------|----------|-------------|
 | `after` | array | no | Task codenames that must finish successfully before this subagent starts (can name tasks launched in the same turn or batch). Their final outputs are prepended to this task's prompt; if any fails or is stopped, this task fails without running. |
 | `description` | string | yes | Short (3-5 words) description of the task |
-| `name` | string | yes | Give each subagent a short, cool, task-inspired codename (3-8 letters), drawing from mythology, sci-fi, nature, or tools. Prefer evocative names like Forge, Atlas, Nyx, or Hawk over generic role labels, and avoid duplicates. |
+| `name` | string | yes | Single-line codename, at most 40 bytes and unique among running tasks in this session. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
@@ -258,14 +258,13 @@ Stop a background task by codename.
 
 ### `task_message` {#task_message}
 
-Message a running background subagent by codename, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-Set interrupt only when it must act now: it cuts the current step, running tools included.
+Message a running subagent by id from the parent, or report to the parent from a background subagent.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | no | Parent only: task codename from its receipt (its call id also works). A batch's id reaches every subagent in it |
+| `id` | string | yes | Parent only: task codename from its receipt (its call id also works). A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Parent only: cut the current step short |
 | `message` | string | yes | What the subagent should know or do, or what the parent must know |
 

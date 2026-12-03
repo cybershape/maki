@@ -148,7 +148,7 @@ maki.api.register_tool({
   permission = "fs_read",
   kind = "read",
   description = [[
-Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
+Show a source file's imports, types, and function signatures with line numbers, or list the entries in a directory.
 
 - Use when you need a file's structure or symbols before reading specific offset/limit sections.
 - Supports source files in different programming languages and markdown.
@@ -157,7 +157,7 @@ Return a compact overview of a source file: imports, type definitions, function 
   schema = {
     type = "object",
     properties = {
-      path = { type = "string", description = "Absolute path to the file", required = true },
+      path = { type = "string", description = "File or directory path", required = true },
     },
   },
   header = function(input)

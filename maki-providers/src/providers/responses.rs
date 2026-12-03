@@ -332,6 +332,54 @@ fn convert_input(
     Value::Array(input)
 }
 
+/// Appends example inputs to a description for protocols without native tool examples.
+pub fn append_tool_examples(description: &mut String, examples: &[Value]) {
+    let mut section = String::new();
+    for (index, example) in examples.iter().enumerate() {
+        let Some(object) = example.as_object() else {
+            continue;
+        };
+        if examples[..index].contains(example) {
+            continue;
+        }
+        if object.len() == 1
+            && let Some(code) = example["code"].as_str()
+        {
+            if code.trim().is_empty() {
+                continue;
+            }
+            section.push_str("\n```\n");
+            section.push_str(code);
+        } else {
+            section.push_str("\n```json\n");
+            section.push_str(&format!("{example:#}"));
+        }
+        section.push_str("\n```");
+    }
+    if !section.is_empty() {
+        let block = format!("Examples:{section}");
+        if !description.ends_with(&block) {
+            if !description.is_empty() {
+                description.push_str("\n\n");
+            }
+            description.push_str(&block);
+        }
+    }
+}
+
+/// The description sent on the Responses wire. Owned only when examples extend it.
+pub fn responses_tool_description(tool: &Value) -> Option<Cow<'_, str>> {
+    let description = tool.get("description")?.as_str()?;
+    if let Some(examples) = tool["input_examples"].as_array().filter(|e| !e.is_empty()) {
+        let mut rendered = description.to_owned();
+        append_tool_examples(&mut rendered, examples);
+        if rendered != description {
+            return Some(Cow::Owned(rendered));
+        }
+    }
+    Some(Cow::Borrowed(description))
+}
+
 pub(crate) fn convert_tools(anthropic_tools: &Value) -> Value {
     let Some(tools) = anthropic_tools.as_array() else {
         return json!([]);
@@ -344,7 +392,7 @@ pub(crate) fn convert_tools(anthropic_tools: &Value) -> Value {
                 Some(json!({
                     "type": "function",
                     "name": t.get("name")?,
-                    "description": t.get("description")?,
+                    "description": responses_tool_description(t)?,
                     "parameters": tool_parameters(t),
                     "strict": false,
                 }))
@@ -1375,6 +1423,7 @@ mod tests {
     const RATE_LIMIT_MESSAGE: &str = "Rate limit hit";
     const TOOL_NAME: &str = "word_count";
     const TOOL_DESCRIPTION: &str = "Count words.";
+    const TOOL_WITH_EMPTY_ARGS_EXAMPLE: &str = "Count words.\n\nExamples:\n```json\n{}\n```";
     const TOOL_MUST_SURVIVE: &str = "a tool without a schema still belongs in the request";
 
     #[test]
@@ -1392,6 +1441,30 @@ mod tests {
         assert!(!summary_rejected(base));
         reject_summary(base);
         assert!(summary_rejected(base));
+    }
+
+    #[test_case(json!([]))]
+    #[test_case(json!([null, {"code": "  "}]))]
+    fn empty_tool_examples_leave_description_intact(examples: Value) {
+        let tools = json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_examples": examples}]);
+        let wire = convert_tools(&tools);
+        assert_eq!(wire[0]["description"], TOOL_DESCRIPTION);
+        assert!(wire[0].get("input_examples").is_none());
+    }
+
+    #[test]
+    fn responses_tool_examples_are_readable_and_appear_once() {
+        let args = json!({"tool_calls": [{"tool": "read"}]});
+        let code = "await gather(a(), b())";
+        let examples = json!([args, {"code": code}, args]);
+        let mut tools = json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_examples": examples}]);
+        let wire = convert_tools(&tools);
+        let expected =
+            format!("{TOOL_DESCRIPTION}\n\nExamples:\n```json\n{args:#}\n```\n```\n{code}\n```");
+        assert_eq!(wire[0]["description"], expected);
+        assert!(wire[0].get("input_examples").is_none());
+        tools[0]["description"] = json!(expected);
+        assert_eq!(convert_tools(&tools), wire);
     }
 
     #[test]
@@ -2347,6 +2420,11 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             ctx: &super::super::codec::RequestCtx<'_>,
         ) -> BoxFuture<'a, Result<Value, AgentError>> {
             assert_eq!(ctx.opts.thinking, ThinkingConfig::Effort(Effort::High));
+            assert_eq!(
+                body["tools"][0]["description"],
+                TOOL_WITH_EMPTY_ARGS_EXAMPLE
+            );
+            assert!(body["tools"][0].get("input_examples").is_none());
             body["metadata"] = json!({"source": "hook"});
             if let Some(effort) = self.0 {
                 body["reasoning"]["effort"] = json!(effort);
@@ -2379,7 +2457,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                 &model,
                 &[frame_user(frame.id, Effort::High)],
                 FRAME_PROMPT,
-                &json!([]),
+                &json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_examples": [{}]}]),
                 &tx,
                 RequestOptions {
                     thinking: ThinkingConfig::Effort(Effort::High),
@@ -2392,6 +2470,11 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             .unwrap();
         let body = requests.lock().unwrap()[0].json();
         assert_eq!(body["metadata"]["source"], "hook");
+        assert_eq!(
+            body["tools"][0]["description"],
+            TOOL_WITH_EMPTY_ARGS_EXAMPLE
+        );
+        assert!(body["tools"][0].get("input_examples").is_none());
         assert_eq!(body["reasoning"]["effort"], effort);
         assert_eq!(body["input"][1]["type"] == CONFIGURATION_UPDATE, replay);
     }

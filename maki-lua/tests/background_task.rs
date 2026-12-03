@@ -263,14 +263,19 @@ fn assert_ended(host: &Host, chat: MakiId, id: &str, hint: &str, failed: bool) {
 
 /// The provider stays parked until released, so the receipt coming back at
 /// all means the call did not wait for its subagent.
-#[test]
-fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
+#[test_case(true ; "stop_available")]
+#[test_case(false ; "stop_filtered")]
+fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice(offers_stop: bool) {
     let mut host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
     let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
     ctx.provider = Arc::clone(&parked.provider);
+
+    if !offers_stop {
+        ctx.tool_filter = Arc::new(ToolFilter::AllExcept(vec![STOP_TOOL.into()]));
+    }
 
     let result = exec(&host.reg, TASK_TOOL, task_input(), &ctx);
 
@@ -279,6 +284,7 @@ fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
     assert!(!failed, "{receipt}");
     assert!(receipt.starts_with(MOVED_RECEIPT), "{receipt}");
     assert!(receipt.contains(MOVED_AS_ASKED), "{receipt}");
+    assert_eq!(receipt.contains(STOP_TOOL), offers_stop);
 
     parked.wait_started();
     parked.release.send(()).unwrap();
@@ -689,7 +695,7 @@ fn task_message_hides_steering_inputs_when_background_is_false() {
         .expect("task_message stays registered");
     let gated = entry
         .tool
-        .offered_schema(false)
+        .offered_schema(ToolAudience::RESEARCH_SUB, false)
         .expect("a subagent still sees the tool");
     for param in ["id", "interrupt"] {
         assert!(
@@ -780,7 +786,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
 const REPORT: &str = "the IOC list is stale, need a fresh source";
 const REPORT_QUEUED: &str = "Report queued for the parent agent.";
 const NO_PARENT_SESSION: &str = "no parent session to report to";
-const SYNC_PROMPT_NOTE: &str = "You run synchronously";
+const SYNC_PROMPT_NOTE: &str = "The parent is waiting for your final result.";
 const REPORT_REQUIRES_BACKGROUND: &str =
     "The parent is waiting for your final result. Put the report in your final answer.";
 
@@ -916,6 +922,16 @@ fn a_subagents_message_reports_to_the_parent_chat(audience: ToolAudience) {
         notice.display_text.as_deref(),
         Some(format!("{CODENAME} reported: {REPORT}").as_str())
     );
+}
+
+#[test_case(json!({ "message": MESSAGE }) ; "missing")]
+#[test_case(json!({ "message": MESSAGE, "id": " " }) ; "blank")]
+fn steering_requires_a_target(input: Value) {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let ctx = chat.seed.tool_context(CancelToken::none());
+    let (reply, failed) = done_text(&exec(&host.reg, MESSAGE_TOOL, input, &ctx));
+    assert!(failed && reply.contains("codename or call id"), "{reply}");
 }
 
 /// Without a session there is no parent to report to.
@@ -1059,14 +1075,27 @@ fn task_message_offers_each_audience_its_own_direction() {
     let entry = host.reg.get(MESSAGE_TOOL).expect("task_message registered");
     let parent = entry
         .tool
-        .offered_schema(true)
+        .offered_schema(ToolAudience::MAIN, true)
         .expect("the parent sees the tool");
+    assert!(
+        parent["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("id"))
+    );
+    assert!(
+        entry
+            .tool
+            .offered_schema(ToolAudience::MAIN, false)
+            .is_none()
+    );
     assert!(parent["properties"].get("id").is_some());
     assert!(parent["properties"].get("interrupt").is_some());
     let sub = entry
         .tool
-        .offered_schema(false)
+        .offered_schema(ToolAudience::RESEARCH_SUB, false)
         .expect("a subagent sees the tool");
+    assert!(!sub["required"].as_array().unwrap().contains(&json!("id")));
     assert!(sub["properties"].get("id").is_none());
     assert!(sub["properties"].get("interrupt").is_none());
     assert!(sub["properties"].get("message").is_some());
@@ -1381,7 +1410,10 @@ fn after_rejects_dependency_cycles_in_batch() {
 fn task_schema_and_prompts_document_lifecycle_and_after() {
     let host = Host::task(Arc::new(ToolRegistry::new()));
     let task_entry = host.reg.get(TASK_TOOL).expect("task registered");
-    let task_schema = task_entry.tool.offered_schema(true).expect("schema");
+    let task_schema = task_entry
+        .tool
+        .offered_schema(ToolAudience::MAIN, true)
+        .expect("schema");
     assert_eq!(task_schema["properties"]["after"]["type"], "array");
     let main_dctx = DescriptionContext {
         filter: &ToolFilter::All,
@@ -1393,8 +1425,11 @@ fn task_schema_and_prompts_document_lifecycle_and_after() {
     let task_desc = task_entry.tool.description(&main_dctx);
     assert!(task_desc.contains("run-to-completion"), "got: {task_desc}");
     assert!(task_desc.contains("after"), "got: {task_desc}");
-    assert!(task_desc.contains("main loop"), "got: {task_desc}");
-    assert!(task_desc.contains("do not use `sleep`"), "got: {task_desc}");
+    assert!(task_desc.contains("foreground"), "got: {task_desc}");
+    assert!(
+        task_desc.contains("Do not poll or sleep"),
+        "got: {task_desc}"
+    );
 
     let msg_entry = host.reg.get(MESSAGE_TOOL).expect("task_message registered");
     let sub_desc = runtime()

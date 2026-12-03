@@ -428,7 +428,9 @@ case("a_delegated_foreground_run_uses_the_parent_model_and_tool_list", function(
   local out = runner.run(
     {
       prompt = function(_, message)
-        assert(message:find(input.prompt, 1, true) and message:find("synchronously", 1, true))
+        assert(
+          message:find(input.prompt, 1, true) and message:find("The parent is waiting for your final result.", 1, true)
+        )
         return { text = "answer" }
       end,
     },

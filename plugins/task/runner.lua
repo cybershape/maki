@@ -24,8 +24,7 @@ local NUDGE_SUMMARY =
   "You finished your work but did not provide a summary. Reply with a concise summary of what you did and found."
 local COMBO_MODEL_CONTEXT = "model `%s`, the subagent model of the current combo: "
 local TASK_MESSAGE_TOOL = "task_message"
-local SYNC_NOTE =
-  "\n\nYou run synchronously: the parent agent is blocked waiting for your final result and cannot read mid-task messages, so you have no task_message tool. Put everything the parent needs in your final answer."
+local SYNC_NOTE = "\n\nThe parent is waiting for your final result. Include everything it needs in your final answer."
 local INVALID_INPUT_PREFIX =
   "Input does not match the required schema. Fix the errors and call structured_output again:\n"
 
@@ -52,7 +51,7 @@ local schema = {
   properties = {
     name = {
       type = "string",
-      description = "Give each subagent a short, cool, task-inspired codename (3-8 letters), drawing from mythology, sci-fi, nature, or tools. Prefer evocative names like Forge, Atlas, Nyx, or Hawk over generic role labels, and avoid duplicates.",
+      description = "Single-line codename, at most 40 bytes and unique among running tasks in this session.",
     },
     description = {
       type = "string",

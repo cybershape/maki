@@ -20,7 +20,7 @@ local WAITING_FOR_SLOT = "waiting for a free subagent slot"
 local MOVED_RECEIPT = "Subagent %s"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 local MAX_CODENAME_LEN = 40
-local BAD_CODENAME = "name must be a non-empty single line of at most 40 characters"
+local BAD_CODENAME = "name must be a non-empty single line of at most 40 bytes"
 local TAKEN_CODENAME = "codename '%s' is already taken by a running task (taken: %s). Pick another."
 local DEFAULT_SCOPE = "__default__"
 local AFTER_ARRAY_ERR = "after must be an array of task codenames"
@@ -200,12 +200,12 @@ local function build_description(batch_enabled)
 
 Subagent types (set via `subagent_type`):
 - `research` (default): Read-only tools. For codebase exploration or gathering context.
-- `general`: Full tool access. For delegating implementation work.
+- `general`: Implementation tools within the delegated permissions. For delegating implementation work.
 
 Lifecycle & coordination:
 - Subagents are run-to-completion: each runs until it finishes a turn with no tool calls, then closes and delivers its final output to you. A subagent cannot pause or idle-wait for you or a sibling.
 - Use `after` when a task depends on another task's work or output: the dependent task stays queued (zero turns/tokens) until all `after` tasks succeed, receives their outputs in its prompt, and fails without running if any dependency fails. Never launch a dependent subagent early and tell it to wait or sleep.
-- Every task runs in the background and lets you keep working or end your turn. If you launch a task, do not use `sleep` to wait for it to finish: you are the main loop, and the task will naturally return to you when it finishes (mid-task `[Report from <codename>]` messages and final results wake you automatically). Steer a running task with `task_message` or stop it with `task_stop`.
+- A background launch returns a receipt. Continue other work or end your turn; the result arrives automatically. Do not poll or sleep for it. If the call cannot move to the background, it runs in the foreground and returns the final result directly.
 
 Notes:
 %s
@@ -243,7 +243,7 @@ local function handler(input, ctx)
   local sid = ctx:session_id()
   local scope = sid or DEFAULT_SCOPE
   local name = input.name and input.name:match("^%s*(.-)%s*$")
-  if not name or name == "" or name:find("\n") or #name > MAX_CODENAME_LEN then
+  if not name or name == "" or name:find("[\r\n]") or #name > MAX_CODENAME_LEN then
     return { llm_output = BAD_CODENAME, is_error = true }
   end
   local deps, deps_err = parse_after(input.after, name)

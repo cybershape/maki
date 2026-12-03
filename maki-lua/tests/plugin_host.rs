@@ -7562,8 +7562,8 @@ mod read_tool_params {
         assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
         assert!(
             err.to_string()
-                .contains("Use limit=0 to read the whole file"),
-            "the hint must say how to read it all: {err}"
+                .contains("Use limit=0 to request the remaining lines"),
+            "the hint must explain how to request the remaining lines: {err}"
         );
     }
 

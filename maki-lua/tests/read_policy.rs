@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolOutputMode, ToolRegistry};
 use maki_agent::{AgentMode, ToolOutput};
 use maki_config::PluginsConfig;
-use maki_lua::test_support::runtime;
 use maki_lua::PluginHost;
+use maki_lua::test_support::runtime;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -72,6 +73,15 @@ fn create_lines_file(path: &std::path::Path, count: usize) {
 }
 
 #[test]
+fn read_accepts_a_path_relative_to_the_working_directory() {
+    let (reg, _host) = setup("");
+    let path = Path::new("Cargo.toml");
+    let manifest = fs::read_to_string(path).unwrap();
+    let out = exec_read(&reg, path, 1, 1, |_| {}).unwrap();
+    assert!(out.contains(&format!("1: {}", manifest.lines().next().unwrap())));
+}
+
+#[test]
 fn small_file_reads_completely_without_elision() {
     let (reg, _host) = setup("");
     let dir = tempdir().unwrap();
@@ -100,8 +110,9 @@ fn large_file_with_targeted_slice_reads_without_elision() {
     assert!(out.contains("Truncated lines: 51-500. Use offset=51 to read further."));
 }
 
-#[test]
-fn large_file_unbounded_with_indexable_type_returns_index_skeleton_directly() {
+#[test_case::test_case(0 ; "unbounded")]
+#[test_case::test_case(450 ; "large_explicit_slice")]
+fn large_file_with_indexable_type_returns_index_skeleton(limit: i64) {
     let index_handler = r#"function(input)
         local path = input.path or ""
         if path:match("%.rs$") then
@@ -114,10 +125,9 @@ fn large_file_unbounded_with_indexable_type_returns_index_skeleton_directly() {
     let file_path = dir.path().join("large.rs");
     create_lines_file(&file_path, 500);
 
-    let out = exec_read(&reg, &file_path, 1, 0, |_| {}).unwrap();
-    assert!(out.contains("Note:"));
+    let out = exec_read(&reg, &file_path, 1, limit, |_| {}).unwrap();
+    assert!(out.contains(&format!("Compact read (limit={limit})")));
     assert!(out.contains("500 lines"));
-    assert!(out.contains("no slice range was specified"));
     assert!(out.contains("fn main() [1-10]"));
     assert!(out.contains("fn helper() [12-50]"));
     assert!(!out.contains("500: line 500"));
@@ -140,7 +150,7 @@ fn large_file_unbounded_with_unsupported_index_type_returns_head_elision() {
     let out = exec_read(&reg, &file_path, 1, 0, |_| {}).unwrap();
     assert!(out.contains("Note:"));
     assert!(out.contains("500 lines"));
-    assert!(out.contains("Showing only lines 1-200 to prevent context bloat"));
+    assert!(out.contains("showing lines 1-200"));
     assert!(out.contains("1: line 1"));
     assert!(out.contains("200: line 200"));
     assert!(!out.contains("201: line 201"));
@@ -159,7 +169,7 @@ fn large_file_targeted_non_initial_offset_returns_slice_not_index() {
 
     let out = exec_read(&reg, &file_path, 100, 0, |_| {}).unwrap();
     assert!(out.contains("Note:"));
-    assert!(out.contains("Showing only lines 100-299"));
+    assert!(out.contains("showing lines 100-299"));
     assert!(out.contains("100: line 100"));
     assert!(out.contains("299: line 299"));
     assert!(!out.contains("300: line 300"));
@@ -381,9 +391,7 @@ fn head_elision_with_dense_cjk_caps_bytes_and_aligns_header_and_footer() {
     let next_offset = parse_trunc_next_offset(&out, 500);
     let shown_end = next_offset - 1;
     assert!(
-        out.contains(&format!(
-            "Showing only lines 1-{shown_end} to prevent context bloat."
-        )),
+        out.contains(&format!("showing lines 1-{shown_end}.")),
         "header range did not match truncated body: {out}"
     );
     assert!(out.contains(&format!("{shown_end}: 行{shown_end}")));

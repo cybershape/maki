@@ -167,9 +167,8 @@ maki.api.register_tool({
 
 - Supports markdown (default), text, or html output formats.
 - markdown and text keep only the page's <main> element when it has one, so navigation and footer links need html.
-- HTTP URLs are auto-upgraded to HTTPS.
-- Max response size is 5MB, max timeout is 120s.
-- Best used inside code_execution with some truncation / filter to avoid context bloat.]],
+- HTTP URLs are upgraded to HTTPS except for allowlisted hosts. The response size limit is configurable.
+- In compact mode, long prose pages may return a saved file path with headings or a preview. Read the relevant lines with offset and limit.]],
 
   schema = {
     type = "object",

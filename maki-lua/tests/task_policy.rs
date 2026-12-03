@@ -42,7 +42,7 @@ const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
 const TASK_PROMPT: &str = "do the thing";
 /// Mirrors the task plugin's `SYNC_NOTE` wording.
-const SYNC_NOTE: &str = "\n\nYou run synchronously: the parent agent is blocked waiting for your final result and cannot read mid-task messages, so you have no task_message tool. Put everything the parent needs in your final answer.";
+const SYNC_NOTE: &str = "\n\nThe parent is waiting for your final result. Include everything it needs in your final answer.";
 const PLAIN_TEXT: &str = "plain text result";
 const RECOVERED_TEXT: &str = "summary after nudge";
 /// Mirrors the task plugin's `NUDGE_SUMMARY` wording.
@@ -902,7 +902,7 @@ fn background_parameter_is_removed_and_always_runs_in_background() {
     assert!(
         entry
             .tool
-            .offered_schema(true)
+            .offered_schema(ToolAudience::MAIN, true)
             .unwrap()
             .get("properties")
             .and_then(|p| p.get("background"))
@@ -1204,7 +1204,7 @@ fn a_bad_codename_is_refused() {
     let (reg, _host) = load_task_host();
     let chat = Chat::live();
     let (_run_trigger, run) = CancelToken::new();
-    for bad in ["", "   ", "has\nnewline", &"x".repeat(41)] {
+    for bad in ["", "   ", "has\nnewline", "has\rreturn", &"é".repeat(21)] {
         let (ctx, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
         let input = json!({ "name": bad, "description": "d", "prompt": TASK_PROMPT });
         let result = exec(&reg, TASK_TOOL, input, &ctx);

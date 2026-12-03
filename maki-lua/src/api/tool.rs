@@ -210,21 +210,40 @@ const NEEDS_BACKGROUND_KEY: &str = "needs_background";
 pub(crate) struct BackgroundOnly {
     pub(crate) tool: bool,
     pub(crate) params: Vec<String>,
+    required: Vec<String>,
 }
 
 impl BackgroundOnly {
     fn from_spec(spec: &Table, schema: &Value) -> LuaResult<Self> {
-        let params = schema
+        let mut params = Vec::new();
+        let mut required = Vec::new();
+        for (name, param) in schema
             .get("properties")
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .filter(|(_, param)| param.get(NEEDS_BACKGROUND_KEY) == Some(&Value::Bool(true)))
-            .map(|(name, _)| name.clone())
-            .collect();
+        {
+            let mode = &param[NEEDS_BACKGROUND_KEY];
+            if mode == "required" {
+                required.push(name.clone());
+            } else if mode != true {
+                continue;
+            }
+            if param["required"] == true
+                || schema["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|field| field == name))
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "register_tool: background-only parameter '{name}' must be optional in the shared schema"
+                )));
+            }
+            params.push(name.clone());
+        }
         Ok(Self {
             tool: spec_opt(spec, NEEDS_BACKGROUND_KEY, "a boolean")?.unwrap_or(false),
             params,
+            required,
         })
     }
 }
@@ -350,11 +369,22 @@ impl Tool for LuaTool {
         to_json_schema(self.meta.schema)
     }
 
-    fn offered_schema(&self, background: bool) -> Option<Value> {
+    fn offered_schema(&self, audience: ToolAudience, background: bool) -> Option<Value> {
+        let gated = &self.meta.background_only;
         if background {
-            return Some(self.schema());
+            let mut schema = self.schema();
+            if !gated.required.is_empty() {
+                let required = schema
+                    .as_object_mut()?
+                    .entry("required")
+                    .or_insert_with(|| json!([]));
+                required
+                    .as_array_mut()?
+                    .extend(gated.required.iter().map(|name| json!(name)));
+            }
+            return Some(schema);
         }
-        if self.meta.background_only.tool {
+        if gated.tool || (audience == ToolAudience::MAIN && !gated.required.is_empty()) {
             return None;
         }
         let mut schema = self.schema();
@@ -887,7 +917,7 @@ fn register_prompt(
 ///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
 ///   stale_read_check (boolean)  Whether to check if the file changed since last read before writing. Default: true. Tools that overwrite the entire file without reading first can set this to false.
 ///   start_annotation (string|table) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
-///   needs_background (boolean) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
+///   needs_background (boolean) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. Set the property marker to `"required"` to require it for main-agent calls and hide the tool from the main agent when background work is off. Subagents omit the parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 /// @return
 /// @example
 /// maki.api.register_tool({
@@ -1462,7 +1492,10 @@ fn tool_entry_to_lua(lua: &Lua, entry: &RegisteredTool) -> LuaResult<Table> {
     if let Some(kind) = entry.tool.tool_kind() {
         t.set("kind", kind)?;
     }
-    let background_params = background_params(&schema, entry.tool.offered_schema(false));
+    let background_params = background_params(
+        &schema,
+        entry.tool.offered_schema(ToolAudience::RESEARCH_SUB, false),
+    );
     if !background_params.is_empty() {
         t.set("background_params", background_params)?;
     }
@@ -2242,6 +2275,21 @@ mod tests {
         let schema = serde_json::json!({ "properties": { "command": {}, "background": {} } });
 
         assert_eq!(background_params(&schema, offered), expected);
+    }
+
+    #[test_case::test_case(json!(["id"]), json!(false), json!("required") ; "root_required")]
+    #[test_case::test_case(json!([]), json!(true), json!(true) ; "inline_required")]
+    fn rejects_unconditional_requirement_for_a_background_parameter(
+        root: Value,
+        inline: Value,
+        mode: Value,
+    ) {
+        let schema = json!({"required": root, "properties": {"id": {"required": inline, "needs_background": mode}}});
+        let spec = Lua::new().create_table().unwrap();
+        let err = BackgroundOnly::from_spec(&spec, &schema)
+            .err()
+            .expect("registration must fail");
+        assert!(err.to_string().contains("'id' must be optional"));
     }
 
     const LEGACY_TEXT: &[u8] = b"caf\xe9";
