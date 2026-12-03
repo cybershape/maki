@@ -38,6 +38,7 @@ use crate::retry::RetryPolicy;
 pub(crate) mod codec;
 pub mod custom;
 pub mod plugin;
+mod repetition;
 pub mod responses;
 
 const UNMAPPED_SSE_ERROR_STATUS: u16 = 400;

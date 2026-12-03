@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, ImageSource, InputTransformation, Message,
-    Model, RequestOptions, Role, StopReason, StreamResponse, accept_sent_images,
+    Model, RepetitionChannel, RequestOptions, Role, StopReason, StreamResponse, accept_sent_images,
     forgive_refused_images, model_registry, refuse_sent_images,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts, ReasoningFrame};
@@ -65,6 +65,9 @@ const UNDELIVERED_NOTE: &str =
 const UNDELIVERED_PROMPT: &str = "Your previous reply was not delivered. The stream stalled before any text or tool arguments arrived, so nothing was executed. Continue from the last completed step. If you were about to call a tool, call it again; that call never ran. If its arguments were large, split them into a smaller call instead of sending the same one again.";
 const SPLIT_TOOL_NOTE: &str = "Asking the model to split the tool call into smaller calls.";
 const SPLIT_TOOL_PROMPT: &str = "No tool calls from this reply ran. Continue from the last completed step. Split the tool arguments across smaller calls and send the first one now.";
+const REPETITION_NOTE: &str =
+    "The previous reply entered a repetition loop. Asking the model to retry concisely.";
+const REPETITION_PROMPT: &str = "Your previous reply degenerated into a repetition loop and was interrupted; nothing from it was kept or executed. Continue from the last completed step concisely without repeating yourself.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
@@ -1239,6 +1242,15 @@ impl<'h> Agent<'h> {
                     format!("{reason}. {SPLIT_TOOL_PROMPT}"),
                 )
             }
+            AgentError::RepetitionLoop { channel, .. } => {
+                let reason = err.user_message();
+                let (note, prompt) = if matches!(channel, RepetitionChannel::Tool(_)) {
+                    (SPLIT_TOOL_NOTE, SPLIT_TOOL_PROMPT)
+                } else {
+                    (REPETITION_NOTE, REPETITION_PROMPT)
+                };
+                (format!("{reason}. {note}"), format!("{reason}. {prompt}"))
+            }
             _ => return Ok(false),
         };
         self.undelivered += 1;
@@ -1248,7 +1260,10 @@ impl<'h> Agent<'h> {
             message,
             delay_ms: 0,
         })?;
-        if matches!(err, AgentError::ToolReceiveTimeout(_)) {
+        if matches!(
+            err,
+            AgentError::ToolReceiveTimeout(_) | AgentError::RepetitionLoop { .. }
+        ) {
             self.event_tx.send(AgentEvent::Notice {
                 text: prompt.clone(),
             })?;
@@ -1885,6 +1900,14 @@ mod tests {
         AgentError::tool_receive_stalled(PARTIAL_TOOL, 1)
     }
 
+    fn tool_repetition() -> AgentError {
+        AgentError::repetition_loop(RepetitionChannel::Tool(PARTIAL_TOOL.into()), 60)
+    }
+
+    fn text_repetition() -> AgentError {
+        AgentError::repetition_loop(RepetitionChannel::Text, 60)
+    }
+
     struct StallingProvider {
         plan: Mutex<VecDeque<Result<StreamResponse, AgentError>>>,
         requests: Mutex<Vec<Vec<Message>>>,
@@ -2041,6 +2064,49 @@ mod tests {
                 .count(),
             1 + usize::from(resets)
         );
+    }
+
+    #[test_case(tool_repetition(), SPLIT_TOOL_PROMPT, true ; "tool_repetition_uses_split_prompt")]
+    #[test_case(text_repetition(), REPETITION_PROMPT, false ; "text_repetition_uses_concise_prompt")]
+    #[tokio::test]
+    async fn repetition_loop_recovers_once_and_stops_on_repeat(
+        err: AgentError,
+        expected_suffix: &str,
+        is_tool: bool,
+    ) {
+        let second = text_repetition();
+        let expected_terminal = second.user_message();
+        let provider = StallingProvider::new(vec![
+            Err(err),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut events) =
+            make_agent_with(provider.clone(), default_model(), &mut history);
+        assert_eq!(agent.run(default_input()).await.unwrap(), DoneReason::EndTurn);
+
+        let prompt = {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let recovery = requests[1].last().unwrap();
+            let prompt = recovery.first_text_content().unwrap().to_owned();
+            assert!(prompt.ends_with(expected_suffix));
+            assert_eq!(
+                tool_retry_prompt(recovery),
+                is_tool.then_some(prompt.as_str())
+            );
+            prompt
+        };
+        let events = drain_events(&mut events);
+        assert!(events.iter().any(|e| matches!(&e.event, AgentEvent::Retry { .. })));
+        assert!(events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { text } if text == &prompt)));
+
+        // Consecutive repetition loops fail after the single recovery budget.
+        let failing = StallingProvider::new(vec![Err(tool_repetition()), Err(second)]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent_with(failing, default_model(), &mut history);
+        let terminal = agent.run(default_input()).await.unwrap_err();
+        assert_eq!(terminal.user_message(), expected_terminal);
     }
 
     fn default_model() -> Model {

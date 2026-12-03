@@ -11,9 +11,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, warn};
 
-use crate::error::{TOOL_CHECKPOINT, TOOL_GROWTH_WINDOW, TOOL_MIN_GROWTH, TOOL_RESPONSE_LIMIT};
+use crate::error::{
+    REPETITION_TIMEOUT, RepetitionChannel, TOOL_CHECKPOINT, TOOL_GROWTH_WINDOW, TOOL_MIN_GROWTH,
+    TOOL_RESPONSE_LIMIT,
+};
 use crate::model::{Model, ModelInfo};
 use crate::provider::{BoxFuture, Provider};
+use crate::providers::repetition::RepetitionWatch;
 use crate::providers::{ResolvedAuth, SseBody, Timeouts, ok_sse, sse_error_status};
 use crate::types::{EffortDialect, ThinkingFields};
 use crate::{
@@ -35,6 +39,7 @@ const GPT_6_2_FRAGMENT: &[u8] = b"gpt-6.2";
 const CONFIGURATION_UPDATE: &str = "configuration_update";
 const SSE_DONE_SENTINEL: &str = "[DONE]";
 const UNKNOWN_SSE_ERROR: &str = "unknown error";
+const UNKNOWN_TOOL_NAME: &str = "tool";
 const RESPONSE_FAILED_MESSAGE: &str = "response generation failed";
 const RESPONSE_CANCELLED_MESSAGE: &str = "response cancelled";
 
@@ -926,6 +931,7 @@ struct ToolAccumulator {
     pending_deltas: Vec<String>,
     checkpoint: Option<TokioInstant>,
     growth_chars: usize,
+    repetition: RepetitionWatch,
 }
 
 impl ToolAccumulator {
@@ -1091,6 +1097,8 @@ pub(crate) async fn parse_sse_with_timeout(
     let mut progress_deadline = next_progress_deadline(stream_timeout);
     let mut delivered = false;
     let mut response_deadline = None;
+    let mut text_watch = RepetitionWatch::default();
+    let mut reasoning_watch = RepetitionWatch::default();
 
     loop {
         let mut deadline =
@@ -1164,6 +1172,12 @@ pub(crate) async fn parse_sse_with_timeout(
                         delta.to_string()
                     };
                     if !delta.is_empty() {
+                        if text_watch.observe(&delta, now) {
+                            return Err(AgentError::repetition_loop(
+                                RepetitionChannel::Text,
+                                REPETITION_TIMEOUT.as_secs(),
+                            ));
+                        }
                         text.push_str(&delta);
                         event_tx.send(ProviderEvent::TextDelta { text: delta })?;
                     }
@@ -1236,6 +1250,17 @@ pub(crate) async fn parse_sse_with_timeout(
                         if let Some(delta) = argument_text(&parsed["delta"])
                             && acc.append(&delta, now)
                         {
+                            if acc.repetition.observe(&delta, now) {
+                                let tool = if acc.name.is_empty() {
+                                    UNKNOWN_TOOL_NAME.to_owned()
+                                } else {
+                                    acc.name.clone()
+                                };
+                                return Err(AgentError::repetition_loop(
+                                    RepetitionChannel::Tool(tool),
+                                    REPETITION_TIMEOUT.as_secs(),
+                                ));
+                            }
                             made_progress = true;
                             if !acc.announced {
                                 acc.pending_deltas.push(delta.into_owned());
@@ -1279,6 +1304,12 @@ pub(crate) async fn parse_sse_with_timeout(
                 if let Some(delta) = parsed["delta"].as_str()
                     && !delta.is_empty()
                 {
+                    if reasoning_watch.observe(delta, now) {
+                        return Err(AgentError::repetition_loop(
+                            RepetitionChannel::Thinking,
+                            REPETITION_TIMEOUT.as_secs(),
+                        ));
+                    }
                     made_progress = true;
                     reasoning_text.push_str(delta);
                     event_tx.send(ProviderEvent::ThinkingDelta {
@@ -1971,6 +2002,65 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         let tools: Vec<_> = response.message.tool_uses().collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].2, &json!({"path":"complete"}));
+    }
+
+    const REPEATED_CODE: &str = "for(const x of results)console.log(x);` }));";
+    const REPEATED_CODE_SPACED: &str = "for(const x of results)console.log(x);` })); ";
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_arguments_repetition_loop_aborts_after_one_minute() {
+        let mut frames = vec![(0, announce_tool(0, TOOL_NAME))];
+        for step in 0..14 {
+            let chunk = if step % 2 == 0 {
+                REPEATED_CODE
+            } else {
+                REPEATED_CODE_SPACED
+            };
+            frames.push((1, argument_delta(0, chunk)));
+        }
+        frames.push((30, argument_delta(0, REPEATED_CODE)));
+        frames.push((62, argument_delta(0, REPEATED_CODE)));
+        frames.push((63, sse_event(COMPLETED, &json!({}))));
+
+        let error = timed_response(frames, TOOL_RESPONSE_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(matches!(
+            error,
+            AgentError::RepetitionLoop {
+                channel: RepetitionChannel::Tool(ref tool),
+                secs,
+            } if tool == TOOL_NAME && secs == REPETITION_TIMEOUT.as_secs()
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_repetition_loop_aborts_after_one_minute() {
+        let mut frames = Vec::new();
+        for _ in 0..14 {
+            frames.push((
+                1,
+                sse_event("response.output_text.delta", &json!({"delta": REPEATED_CODE})),
+            ));
+        }
+        frames.push((
+            62,
+            sse_event("response.output_text.delta", &json!({"delta": REPEATED_CODE})),
+        ));
+        frames.push((63, sse_event(COMPLETED, &json!({}))));
+
+        let error = timed_response(frames, TOOL_RESPONSE_LIMIT)
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(matches!(
+            error,
+            AgentError::RepetitionLoop {
+                channel: RepetitionChannel::Text,
+                secs,
+            } if secs == REPETITION_TIMEOUT.as_secs()
+        ));
     }
 
     #[test_case(true ; "completed_arguments")]
