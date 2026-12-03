@@ -1,5 +1,6 @@
 ---
 source: src/cli.rs
+assertion_line: 636
 expression: command.render_long_help()
 ---
 AI coding agent for the terminal
@@ -93,6 +94,9 @@ Options:
 
       --max-turns <MAX_TURNS>
           Maximum number of agent turns
+
+      --max-width <WIDTH>
+          Maximum width of the UI in terminal columns, fraction (e.g. 0.8), or negative offset (e.g. -10)
 
       --max-budget-usd <USD>
           Stop once the session has spent this many USD

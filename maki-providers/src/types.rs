@@ -2214,11 +2214,13 @@ mod tests {
                     ContentBlock::Thinking {
                         thinking: STORED_THINKING.into(),
                         signature: None,
+                        duration_ms: None,
                         reasoning_id: None,
                     },
                     ContentBlock::Thinking {
                         thinking: STORED_THINKING.into(),
                         signature: Some(STORED_SIGNATURE.into()),
+                        duration_ms: None,
                         reasoning_id: Some(STORED_REASONING_ID.into()),
                     },
                     ContentBlock::RedactedThinking {

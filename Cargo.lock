@@ -3001,6 +3001,7 @@ dependencies = [
  "getrandom 0.4.3",
  "image",
  "indexmap 2.14.2",
+ "insta",
  "inventory",
  "jiff 0.2.46",
  "maki-config",
