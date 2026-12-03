@@ -10,16 +10,30 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `5737daa9abe08a298d1e16ad1fd039e8be225dcf`
-  - **Commit date**: `Tue Dec 1 19:33:59 2026 +0100`
+  - **Commit SHA**: `4656b3198d82d56999542e79b44baa3c17969fa3`
+  - **Commit date**: `Wed Dec 2 22:49:53 2026 +0100`
   - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `build(deps): bump htmd to 0.7 and let it write tables unpadded`
+  - **Commit message**: `test(cli): snapshot the help of every command`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `5737daa9`.
+> `upstream/main` has been synchronized through commit `4656b319`.
+>
+> The 18 commits after `5737daa9` were cherry-picked one by one, not merged as a branch. Eight applied: `4ba0bcbb`, `9edf1c93`, `52d3960e`, `5e2fa251`, `20191cf9`, `f1bb1abb`, `1b2b0645`, and `4656b319`.
+>
+> `4ba0bcbb` builds `ContentBlock::Thinking` without this fork's `duration_ms`, so the snapshot test sets it to `None`, the same value a block stored before the field reads back as. `9edf1c93` and `4656b319` pin prompt and help text this fork already changed (`list_dir`, the large-file read hint, `toolcall_reason`, `--max-width`), so those snapshots were accepted with the fork's text. The `insta` dev-dependency they need was added to the workspace, because this fork had dropped it.
+>
+> Ten commits were skipped because taking them would resurrect code this fork removed, rewrite behavior it keeps, or pull in an unreviewed dependency bump:
+>
+> - `5c88ff34`, `709c6369`, `9052e1c6`, `4abb1592`: the live subagent card. `prompt()` gains a `view` option and the task rows paint a card while a subagent runs. The change conflicts with this fork's Herdr worker path in `maki-lua/src/api/agent.rs` and rewrites `plugins/task`. Task rows stay as they are, and no card is painted.
+> - `6ba3d0ac`: a `Cargo.lock` refresh with no `Cargo.toml` change. Regenerating the lock on this fork would move unrelated crates, so it was left out.
+> - `092ad4c8`: bumps Monty to 1.7 and refuses a binary write at an offset. This fork removed the Monty sandbox, so the whole commit was left out.
+> - `51e73d3e`: requires the released notify 9. The lock already resolves `notify 9.0.0`, so the version requirement was left at `9.0.0-rc.8`.
+> - `da15f0ab`: bumps jsonschema from 0.60 to 0.64. `0.60` is the version this fork pinned, and the bump only landed once the skipped lock refresh was in place, so it stays on 0.60.
+> - `9680e92d`: bumps jiff from 0.2 to 1 and renames `Zoned` to `ZonedDateTime` and `to_zoned` to `to_zoned_datetime`. This fork still calls the old names in `maki-ui/src/clock.rs`, `maki-ui/src/chat.rs` and `maki-providers`, so the bump was left out.
+> - `817cc70f`: snapshots the replayed ACP session updates. Its `Cargo.lock` change does not apply on this fork's lock, and the test only replaces assertions with a snapshot, so it was left out.
 >
 > The 19 commits after `c56ad437` were cherry-picked one by one, not merged as a branch. Thirteen applied: `4579a9de`, `f5473e57`, `7595d83d`, `63eb2488`, `031bfc69`, `d6fe503c`, `515a7ab1`, `e38cfba6`, `f1c56007` (plugin-host half only), `106c4c11`, `4537e7a5`, `b26287bd`, and `5737daa9`.
 >
