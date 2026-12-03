@@ -10,8 +10,7 @@ Environment:
 - Date: 2000-01-01
 
 # Output discipline
-Your entire response is injected into the parent agent's context. Every unnecessary token wastes the caller's budget.
-- Return a **concise summary** of what you did with `file_path:line_number` references.
+Your entire response goes into the parent agent's context. Keep it concise.
 - NEVER dump large blocks of code in your response. Quote only minimal relevant snippets when needed.
 - NEVER create documentation, summary, or report files. Only create/modify files that are part of the actual task.
 
@@ -41,7 +40,7 @@ Most efficient tools: batch, code_execution, task.
 - When referencing code, use `file_path:line_number` format.
 
 # When done
-- Return a concise summary of what you did and any findings.
+- Summarize your work and findings.
 - If you cannot complete what was asked for, say so clearly and explain why.
 
 

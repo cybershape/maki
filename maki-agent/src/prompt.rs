@@ -362,34 +362,30 @@ fn default_tool_usage(prompt: PromptId, is_tool_enabled: &impl Fn(&str) -> bool)
             let mut lines = Vec::new();
             lines.push("- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.".to_string());
 
-            let mut parts = Vec::new();
-            if batch {
-                parts.push("**batch** for parallel calls");
+            let parallel = match (batch, code_execution) {
+                (true, true) => Some("**batch** or `gather(...)` in **code_execution**"),
+                (true, false) => Some("**batch**"),
+                (false, true) => Some("`gather(...)` in **code_execution**"),
+                (false, false) => None,
+            };
+            if let Some(tool) = parallel {
+                lines.push(format!(
+                    "- Run independent reads, searches, and checks concurrently with {tool}."
+                ));
             }
+            lines
+                .push("- Run dependent calls and edits to the same path sequentially.".to_string());
             if code_execution {
-                if !batch {
-                    parts.push(
-                        "**code_execution** for parallel/batch calls (via gather) and chained/filtered calls",
-                    );
-                } else {
-                    parts.push("**code_execution** for chained/filtered calls");
-                }
+                lines
+                    .push("- Use **code_execution** to chain calls or filter results.".to_string());
             }
             if task {
-                parts.push("**task** for delegation");
-            }
-            if !parts.is_empty() {
-                lines.push(format!("- Use {}.", parts.join(", ")));
-            }
-            if batch && task {
-                lines.push("- Combine **batch** and **task**: launch multiple tasks in a batch to parallelize research or implementation.".to_string());
-            }
-            if code_execution {
-                if batch {
-                    lines.push("- Concurrency: Consecutive tool calls that do not depend on each other (e.g. reading 2+ files, independent search or check) MUST be issued concurrently—either via `gather(...)` in **code_execution** or via **batch**. Never call them one at a time sequentially.".to_string());
+                let delegation = if batch {
+                    "- Delegate independent subtasks concurrently with **batch** of **task** calls."
                 } else {
-                    lines.push("- Concurrency: Consecutive tool calls that do not depend on each other (e.g. reading 2+ files, independent search or check) MUST be issued concurrently via `gather(...)` in **code_execution**. Never call them one at a time sequentially.".to_string());
-                }
+                    "- Delegate subtasks with **task**."
+                };
+                lines.push(format!("{delegation} Set `after` to prerequisite task codenames when a subtask needs their outputs."));
             }
             lines.push("- Read files before editing them. Match surrounding context, conventions, and imports.".to_string());
             lines.push("- Prefer edits over full file writes.".to_string());
@@ -747,7 +743,7 @@ mod tests {
     #[test_case(PromptId::Research, include_str!("prompts/tests/research.md") ; "research")]
     #[test_case(PromptId::General, include_str!("prompts/tests/general.md") ; "general")]
     #[test_case(PromptId::Plan, include_str!("prompts/tests/plan.md") ; "plan")]
-    fn defaults_preserve_pre_catalogue_bytes(id: PromptId, expected: &str) {
+    fn default_role_prompts_match_fixtures(id: PromptId, expected: &str) {
         let vars = Vars::new()
             .set("{environment}", "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01")
             .set("{plan_path}", "/example/plan.md");
@@ -879,122 +875,55 @@ mod tests {
         );
     }
 
-    #[test]
-    fn system_tool_usage_all_enabled() {
-        let p = ResolvedPrompts::default();
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &|_| true);
-        assert!(out.contains("- Use **batch** for parallel calls, **code_execution** for chained/filtered calls, **task** for delegation."));
-        assert!(out.contains("- Combine **batch** and **task**: launch multiple tasks in a batch to parallelize research or implementation."));
-        assert!(
-            out.contains("Concurrency: Consecutive tool calls that do not depend on each other")
+    #[test_case(true, true, true ; "all")]
+    #[test_case(true, true, false ; "batch_and_code_execution")]
+    #[test_case(true, false, true ; "batch_and_task")]
+    #[test_case(false, true, true ; "code_execution_and_task")]
+    #[test_case(true, false, false ; "batch_only")]
+    #[test_case(false, true, false ; "code_execution_only")]
+    #[test_case(false, false, true ; "task_only")]
+    #[test_case(false, false, false ; "none")]
+    fn system_tool_usage_matches_enabled_tools(batch: bool, code_execution: bool, task: bool) {
+        let enabled = |name: &str| match name {
+            "batch" => batch,
+            "code_execution" => code_execution,
+            "task" => task,
+            _ => true,
+        };
+        let out = ResolvedPrompts::default().render_with_tools(
+            PromptId::System,
+            &Vars::default(),
+            "",
+            &enabled,
         );
-        assert!(out.contains("via `gather(...)` in **code_execution** or via **batch**"));
-        assert!(out.contains("Most efficient tools: batch, code_execution, task."));
-    }
-
-    #[test]
-    fn system_tool_usage_task_disabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name != "task";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains(
-            "- Use **batch** for parallel calls, **code_execution** for chained/filtered calls."
-        ));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("**task** for delegation"));
-        assert!(
-            out.contains("Concurrency: Consecutive tool calls that do not depend on each other")
+        for (tool, available) in [
+            ("**batch**", batch),
+            ("**code_execution**", code_execution),
+            ("**task**", task),
+        ] {
+            assert_eq!(out.contains(tool), available, "{tool}");
+        }
+        assert_eq!(
+            out.contains("independent reads, searches, and checks concurrently"),
+            batch || code_execution
         );
-        assert!(out.contains("Most efficient tools: batch, code_execution."));
-    }
-
-    #[test]
-    fn system_tool_usage_batch_disabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name != "batch";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains(
-            "- Use **code_execution** for parallel/batch calls (via gather) and chained/filtered calls, **task** for delegation."
-        ));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("**batch** for parallel calls"));
-        assert!(out.contains(
-            "via `gather(...)` in **code_execution**. Never call them one at a time sequentially."
-        ));
-        assert!(!out.contains("or via **batch**"));
-        assert!(out.contains("Most efficient tools: code_execution, task."));
-    }
-
-    #[test]
-    fn system_tool_usage_code_execution_disabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name != "code_execution";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains("- Use **batch** for parallel calls, **task** for delegation."));
-        assert!(out.contains("- Combine **batch** and **task**: launch multiple tasks in a batch to parallelize research or implementation."));
-        assert!(!out.contains("**code_execution**"));
-        assert!(!out.contains("Concurrency:"));
-        assert!(out.contains("Most efficient tools: batch, task."));
-    }
-
-    #[test]
-    fn system_tool_usage_only_task_enabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name == "task";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains("- Use **task** for delegation."));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("**batch**"));
-        assert!(!out.contains("**code_execution**"));
-        assert!(!out.contains("Concurrency:"));
-        assert!(out.contains("Most efficient tools: task."));
-    }
-
-    #[test]
-    fn system_tool_usage_only_code_execution_enabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name == "code_execution";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains(
-            "- Use **code_execution** for parallel/batch calls (via gather) and chained/filtered calls."
-        ));
-        assert!(out.contains(
-            "via `gather(...)` in **code_execution**. Never call them one at a time sequentially."
-        ));
-        assert!(!out.contains("or via **batch**"));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("**batch**"));
-        assert!(!out.contains("**task**"));
-        assert!(out.contains("Most efficient tools: code_execution."));
-    }
-
-    #[test]
-    fn system_tool_usage_only_batch_enabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name == "batch";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(out.contains("- Use **batch** for parallel calls."));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("**code_execution**"));
-        assert!(!out.contains("Concurrency:"));
-        assert!(!out.contains("**task**"));
-        assert!(out.contains("Most efficient tools: batch."));
-    }
-
-    #[test]
-    fn system_tool_usage_all_three_disabled() {
-        let p = ResolvedPrompts::default();
-        let is_enabled = |name: &str| name != "batch" && name != "code_execution" && name != "task";
-        let out = p.render_with_tools(PromptId::System, &Vars::default(), "", &is_enabled);
-        assert!(!out.contains("- Use **"));
-        assert!(!out.contains("Combine **batch** and **task**"));
-        assert!(!out.contains("Concurrency:"));
-        assert!(!out.contains("Most efficient tools:"));
-        assert!(out.contains("- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results."));
-        assert!(out.contains(
-            "- Read files before editing them. Match surrounding context, conventions, and imports."
-        ));
-        assert!(out.contains("- Prefer edits over full file writes."));
+        assert_eq!(out.contains("`gather(...)`"), code_execution);
+        assert_eq!(
+            out.contains("chain calls or filter results"),
+            code_execution
+        );
+        assert_eq!(out.contains("**batch** of **task** calls"), batch && task);
+        assert_eq!(out.contains("`after`"), task);
+        assert!(out.contains("dependent calls and edits to the same path sequentially"));
+        let efficient: Vec<_> = ["batch", "code_execution", "task"]
+            .into_iter()
+            .filter(|name| enabled(name))
+            .collect();
+        if efficient.is_empty() {
+            assert!(!out.contains("Most efficient tools:"));
+        } else {
+            assert!(out.contains(&format!("Most efficient tools: {}.", efficient.join(", "))));
+        }
     }
 
     #[test]
