@@ -21,6 +21,7 @@ local BORDER_ROWS = 2
 local PANEL_ORDER = 20
 local TICK_MS = 100
 local CLOCK_TICK_MS = 1000
+local MIN_NAME_WIDTH = 8
 local RUNNING_ICON = "· "
 local MAIN_ICON = "● "
 local RUNNING_COUNT_ICON = "● "
@@ -170,17 +171,21 @@ local function render_state(state, is_focused)
     local hint = selected and task and state.confirm and state.confirm.id == task.id and state.confirm.hint or ""
     local name = Rows.row_name(row)
     local fixed = dispw(indent) + dispw(icon) + dispw(hint)
-    local owner = task and Rows.trailer(task, state.drawn_at, 0, maki.ui.humantime, columns, dispw) or ""
+    local avail = state.width - fixed
+    local reserved = task
+      and Rows.trailer(task, state.drawn_at, avail - MIN_NAME_WIDTH, maki.ui.humantime, columns, dispw)
+      or ""
+    local reserve = reserved ~= "" and (dispw(reserved) + 1) or 0
     local spans = label_spans(task, name, base)
     local name_width = 0
-    for _, span in ipairs(ListPicker.clamp_parts(spans, state.width - fixed - dispw(owner))) do
+    for _, span in ipairs(ListPicker.clamp_parts(spans, math.max(avail - reserve, 0))) do
       line[#line + 1] = span
       name_width = name_width + dispw(span[1])
     end
     if hint ~= "" then
       line[#line + 1] = { hint, "match_selected" }
     end
-    local room = state.width - fixed - name_width
+    local room = avail - name_width
     local trailer = task and Rows.trailer(task, state.drawn_at, room, maki.ui.humantime, columns, dispw) or ""
     local trail = room - dispw(trailer)
     if trail > 0 then

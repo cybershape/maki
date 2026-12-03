@@ -300,6 +300,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
     use crate::runtime::{TaskCell, TaskScope, run_command_scoped};
     use maki_agent::cancel::CancelToken;
@@ -591,6 +592,98 @@ mod tests {
         assert!(
             widths.iter().all(|&w| w == FAKE_WIN_WIDTH),
             "every task row must fill the window, got {widths:?}"
+        );
+    }
+
+    const LONG_BASH_CMD: &str = "执行全量后端构建，检查新增队列与现有归档流程的兼容性。 in zhuhuo-wecom-sidebar/backend-app";
+    const BASH_TOOL: &str = "bash";
+    const ELLIPSIS_GAP: &str = "… ";
+    const BASH_TRAILER_FULL: &str = "100s  bash ";
+    const BASH_TRAILER_OWNER_ONLY: &str = "bash ";
+    const BASH_ELAPSED_SECS: u64 = 100;
+    const NARROW_WIN_WIDTH: usize = 20;
+
+    fn install_truncate_text(lua: &Lua) {
+        let ui: Table = lua
+            .globals()
+            .get::<Table>("maki")
+            .unwrap()
+            .get("ui")
+            .unwrap();
+        ui.set(
+            "truncate_text",
+            lua.create_function(|lua, (text, max_width): (String, usize)| {
+                let mut width = 0;
+                let mut idx = 0;
+                for (i, c) in text.char_indices() {
+                    let w = UnicodeWidthChar::width(c).unwrap_or(0);
+                    if width + w > max_width {
+                        break;
+                    }
+                    width += w;
+                    idx = i + c.len_utf8();
+                }
+                let tbl = lua.create_table()?;
+                tbl.set("head", &text[..idx])?;
+                tbl.set("tail", &text[idx..])?;
+                Ok(tbl)
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test_case(FAKE_WIN_WIDTH, BASH_TRAILER_FULL ; "wide_row_keeps_time")]
+    #[test_case(NARROW_WIN_WIDTH, BASH_TRAILER_OWNER_ONLY ; "narrow_row_keeps_owner_only")]
+    fn tasks_picker_truncated_bash_row_keeps_gap_before_trailer(
+        width: usize,
+        expected_trailer: &str,
+    ) {
+        let lua = picker_lua(None, &[ESC], &[TASK_ID], false);
+        install_truncate_text(&lua);
+        lua.load(format!(
+            "local orig_open = maki.ui.open_win
+             maki.ui.open_win = function(buf, opts)
+                 local w = orig_open(buf, opts)
+                 w.width = {width}
+                 return w
+             end
+             tasks[2].name = '{LONG_BASH_CMD}'
+             tasks[2].tool = '{BASH_TOOL}'
+             tasks[2].started_at = os.time() - {BASH_ELAPSED_SECS}
+             open_tasks()"
+        ))
+        .exec()
+        .unwrap();
+
+        let bash_row: String = lua
+            .load(format!(
+                "for _, line in ipairs(drawn) do
+                     local parts = {{}}
+                     for _, span in ipairs(line) do
+                         parts[#parts + 1] = span[1]
+                     end
+                     local text = table.concat(parts)
+                     if text:find('{BASH_TOOL}', 1, true) then
+                         return text
+                     end
+                 end
+                 return ''"
+            ))
+            .eval()
+            .unwrap();
+
+        assert_eq!(
+            bash_row.width(),
+            width,
+            "row must match window width: {bash_row:?}"
+        );
+        let prefix = bash_row
+            .strip_suffix(expected_trailer)
+            .unwrap_or_else(|| panic!("expected trailer {expected_trailer:?} in {bash_row:?}"));
+        assert!(
+            prefix.contains(ELLIPSIS_GAP) && prefix.ends_with(' '),
+            "expected ellipsis and space gap before trailer in {bash_row:?}"
         );
     }
 
