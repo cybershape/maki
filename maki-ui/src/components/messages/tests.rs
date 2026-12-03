@@ -2,7 +2,9 @@ use super::segment::{self, GUTTER_COLS};
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
-use crate::components::tool_display::{BACKGROUND_INDICATOR, REPORT_INDICATOR, TOOL_INDICATOR};
+use crate::components::tool_display::{
+    ASSISTANT_MARKER, BACKGROUND_INDICATOR, REPORT_INDICATOR, TOOL_INDICATOR,
+};
 use crate::markdown::{EXPAND_HINT, TRUNCATION_PREFIX};
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{DocPos, Selection, SelectionZone};
@@ -928,8 +930,8 @@ fn search_text_includes_role_label() {
     rebuild(&mut panel);
     let texts = panel.segment_search_texts();
     assert_eq!(texts[0], "❯ hello");
-    assert_eq!(texts[2], format!("● {md}"));
-    assert_eq!(texts[4], "● thinking> hmm");
+    assert_eq!(texts[2], format!("{ASSISTANT_MARKER}{md}"));
+    assert_eq!(texts[4], format!("{ASSISTANT_MARKER}thinking> hmm"));
 }
 
 #[test]
@@ -3875,7 +3877,11 @@ fn spinner_updates_preserve_display_mode(compact: bool) {
         for &(line, span) in &segment.spinner_lines {
             let indicator = &segment.lines()[line].spans[span];
             if compact {
-                assert!(["· ", "• ", "● "].contains(&indicator.content.as_ref()));
+                assert!(
+                    tool_group::BUSY_FRAMES
+                        .iter()
+                        .any(|frame| indicator.content.as_ref() == format!("{frame} "))
+                );
             } else {
                 assert!(
                     ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "]
@@ -5627,7 +5633,7 @@ fn screen_rows(panel: &mut MessagesPanel) -> Vec<String> {
 const USER_MARKER_TEXT: &str = "❯ ";
 
 #[test_case(DisplayRole::User, USER_MARKER_TEXT ; "user")]
-#[test_case(DisplayRole::Assistant, TOOL_INDICATOR ; "assistant")]
+#[test_case(DisplayRole::Assistant, ASSISTANT_MARKER ; "assistant")]
 #[test_case(DisplayRole::Error, GUTTER_INDENT ; "error")]
 fn wrapped_prose_hangs_behind_the_marker(role: DisplayRole, marker: &str) {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -5664,7 +5670,7 @@ fn thinking_starting_with_heading_keeps_markdown() {
         .collect();
     let label = thinking_style().label;
     assert!(
-        rows[0].starts_with(&format!("{TOOL_INDICATOR}{label}Plan")),
+        rows[0].starts_with(&format!("{ASSISTANT_MARKER}{label}Plan")),
         "{rows:?}"
     );
     assert!(

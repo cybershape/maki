@@ -51,20 +51,12 @@ const OPAQUE_NOTE_PREFIXES: [&str; 2] = ["exit ", "timeout "];
 /// Formatted token usage ("1.2k↑ 345↓") is rounded text, not a summand.
 const USAGE_NOTE_MARKERS: [char; 2] = ['↑', '↓'];
 
-const BUSY_FRAMES: [&str; 4] = ["·", "•", "●", "•"];
-const BUSY_INTERVAL_MS: u128 = 140;
+pub(crate) const BUSY_FRAMES: [&str; 10] = ["⠋", "⠙", "⠚", "⠞", "⠖", "⠦", "⠴", "⠲", "⠳", "⠓"];
+const BUSY_INTERVAL_MS: u128 = 80;
 
 pub fn busy_spinner_frame(elapsed_ms: u128) -> (&'static str, Style) {
-    let theme = theme::current();
-    let idx = ((elapsed_ms / BUSY_INTERVAL_MS) % 4) as usize;
-    let frame = BUSY_FRAMES[idx];
-    let style = match idx {
-        0 => theme.tool_dim,
-        1 | 3 => theme.status_dim,
-        2 => theme.accent,
-        _ => theme.tool_dim,
-    };
-    (frame, style)
+    let idx = ((elapsed_ms / BUSY_INTERVAL_MS) as usize) % BUSY_FRAMES.len();
+    (BUSY_FRAMES[idx], theme::current().spinner)
 }
 
 pub fn format_tool_duration(dur: Duration) -> String {
@@ -1395,10 +1387,16 @@ mod tests {
 
     #[test]
     fn busy_spinner_frames_and_styles() {
-        assert_eq!(busy_spinner_frame(0).0, "·");
-        assert_eq!(busy_spinner_frame(140).0, "•");
-        assert_eq!(busy_spinner_frame(280).0, "●");
-        assert_eq!(busy_spinner_frame(420).0, "•");
+        let spinner_style = theme::current().spinner;
+        for (i, &expected) in BUSY_FRAMES.iter().enumerate() {
+            let (frame, style) = busy_spinner_frame(i as u128 * BUSY_INTERVAL_MS);
+            assert_eq!(frame, expected);
+            assert_eq!(style, spinner_style);
+        }
+        assert_eq!(
+            busy_spinner_frame(BUSY_FRAMES.len() as u128 * BUSY_INTERVAL_MS).0,
+            BUSY_FRAMES[0]
+        );
     }
 
     #[test]
@@ -1814,11 +1812,12 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
+        let first = BUSY_FRAMES[0];
         assert!(
-            busy_line.contains("· bash"),
+            busy_line.contains(&format!("{first} bash")),
             "busy row should have 1 space: {busy_line}"
         );
-        assert!(!busy_line.contains("·  bash"));
+        assert!(!busy_line.contains(&format!("{first}  bash")));
 
         // When updated by update_spinners
         let (frame, style) = busy_spinner_frame(BUSY_INTERVAL_MS);
@@ -1835,11 +1834,12 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
+        let second = BUSY_FRAMES[1];
         assert!(
-            updated_busy_line.contains("• bash"),
+            updated_busy_line.contains(&format!("{second} bash")),
             "updated busy row should still have 1 space: {updated_busy_line}"
         );
-        assert!(!updated_busy_line.contains("•  bash"));
+        assert!(!updated_busy_line.contains(&format!("{second}  bash")));
     }
 
     #[test]
