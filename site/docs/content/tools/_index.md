@@ -240,7 +240,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 |-----------|------|----------|-------------|
 | `after` | array | no | Task codenames that must finish successfully before this subagent starts (can name tasks launched in the same turn or batch). Their final outputs are prepended to this task's prompt; if any fails or is stopped, this task fails without running. |
 | `description` | string | yes | Short (3-5 words) description of the task |
-| `name` | string | yes | Single-line codename, at most 40 bytes and unique among running tasks in this session. |
+| `name` | string | yes | Cool, task-inspired codename (3-8 letters, e.g. Forge, Atlas, Nyx, Hawk) from myth, sci-fi, nature, or tools, not a role label. Unique among running tasks. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |

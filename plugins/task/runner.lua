@@ -51,7 +51,7 @@ local schema = {
   properties = {
     name = {
       type = "string",
-      description = "Single-line codename, at most 40 bytes and unique among running tasks in this session.",
+      description = "Cool, task-inspired codename (3-8 letters, e.g. Forge, Atlas, Nyx, Hawk) from myth, sci-fi, nature, or tools, not a role label. Unique among running tasks.",
     },
     description = {
       type = "string",
