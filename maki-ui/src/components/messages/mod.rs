@@ -285,6 +285,11 @@ impl MessagesPanel {
         self.cache.clear();
     }
 
+    pub fn insert(&mut self, index: usize, msg: DisplayMessage) {
+        self.messages.insert(index.min(self.messages.len()), msg);
+        self.cache.clear();
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.cache.clear();

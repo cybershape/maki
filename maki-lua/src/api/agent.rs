@@ -1560,6 +1560,7 @@ async fn session(
         description,
         dones: RunDones::new(done_rx),
         background,
+        is_worker: false,
     };
 
     if state.background.is_some() {
@@ -1826,6 +1827,7 @@ struct SessionState {
     description: Option<String>,
     dones: RunDones,
     background: Option<Background>,
+    is_worker: bool,
 }
 
 /// Every run that ends `Ok` leaves exactly one `Done` on the relay's channel,
@@ -2021,7 +2023,7 @@ pub(super) struct LuaSession {
 
 impl LuaSession {
     pub(super) fn worker(&self, base: &str, prompt: String) -> Result<Worker, String> {
-        let s = self
+        let mut s = self
             .inner
             .try_lock()
             .map_err(|_| "session already running")?;
@@ -2029,9 +2031,10 @@ impl LuaSession {
             .params
             .session_id
             .as_ref()
-            .ok_or("missing parent session id")?;
+            .ok_or("missing parent session id")?
+            .id();
         let call = &self.cancellation.ui_id;
-        if crate::herdr::key(&session.id().to_string(), call) != base {
+        if crate::herdr::key(&session.to_string(), call) != base {
             return Err("worker key does not match the session and call".into());
         }
         if let Some(reason) = self.cancellation.control.ended() {
@@ -2041,7 +2044,7 @@ impl LuaSession {
             parent_tool_use_id: call.clone(),
             name: s.name.clone(),
             description: s.description.clone(),
-            prompt: Some(prompt),
+            prompt: Some(prompt.clone()),
             model: Some(s.params.model.spec()),
             opts: Some(s.opts),
             answer_tx: None,
@@ -2051,10 +2054,12 @@ impl LuaSession {
         s.subagent_info
             .set(info)
             .map_err(|_| "session already started")?;
+        s.is_worker = true;
+        s.history.push(Message::user(prompt));
         self.cancellation.control.set_activity(Activity::Running);
         let _ = s.sub_event_tx.send(AgentEvent::QueueDrained);
         Ok(Worker {
-            session: session.id(),
+            session,
             call: call.clone(),
             receipt: self
                 .cancellation
@@ -2461,19 +2466,32 @@ async fn close(
     this: mlua::UserDataRef<LuaSession>,
     result: Option<Table>,
 ) -> LuaResult<()> {
-    if let Some(result) = result {
+    let worker_output = if let Some(result) = result {
         let text = result.opt::<String>("llm_output")?.unwrap_or_default();
-        let result = if result.opt_bool("is_error") == Some(true) {
-            Err(text)
+        let is_error = result.opt_bool("is_error") == Some(true);
+        this.cancellation.control.report(if is_error {
+            Err(text.clone())
         } else {
-            Ok(text)
-        };
-        this.cancellation.control.report(result);
-    }
+            Ok(text.clone())
+        });
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
     this.cancellation.close();
     let inner = Arc::clone(&this.inner);
     drop(this);
     let mut s = inner.lock().await;
+    if s.stream_guard.is_some()
+        && s.is_worker
+        && let Some(text) = worker_output
+    {
+        s.history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text }],
+            ..Default::default()
+        });
+    }
     s.close();
     Ok(())
 }
@@ -2745,6 +2763,45 @@ mod tests {
             .control
             .result();
         assert_eq!(reported, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn worker_close_records_prompt_and_output_in_subagent_history() {
+        let lua = Lua::new();
+        let parent = MakiId::generate();
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, RUN_ID);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
+        ctx.session_id = Some(SessionRef::from(parent));
+        let sess = native_session(&lua, &ctx).await;
+        let base = crate::herdr::key(&parent.to_string(), PARENT_ID);
+        let _worker = sess
+            .borrow::<LuaSession>()
+            .unwrap()
+            .worker(&base, SESSION_PROMPT.into())
+            .unwrap();
+        let result = lua.create_table().unwrap();
+        result.set("llm_output", TOOL_OUTPUT).unwrap();
+
+        close(lua.clone(), sess.borrow().unwrap(), Some(result))
+            .await
+            .unwrap();
+
+        while let Ok(env) = events.try_recv() {
+            if let AgentEvent::SubagentHistory {
+                tool_use_id,
+                messages,
+            } = env.event
+            {
+                assert_eq!(tool_use_id, PARENT_ID);
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0].user_text(), Some(SESSION_PROMPT));
+                assert!(matches!(messages[1].role, Role::Assistant));
+                assert_eq!(messages[1].first_text_content(), Some(TOOL_OUTPUT));
+                return;
+            }
+        }
+        panic!("expected SubagentHistory from closed worker");
     }
 
     #[test_case(false ; "close_during_prompt")]

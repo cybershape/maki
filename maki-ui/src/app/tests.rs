@@ -3028,6 +3028,117 @@ fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role
     assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
 }
 
+#[test_case(false ; "history_before_close")]
+#[test_case(true  ; "close_before_history")]
+fn worker_subagent_history_populates_output_above_done(close_first: bool) {
+    const WORKER_PROMPT: &str = "inspect the backend";
+    const WORKER_OUTPUT: &str = "final turn answer";
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(TASK_ID, SLOW_TOOL)));
+    receive_receipt(&mut app);
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.prompt = Some(WORKER_PROMPT.into());
+    app.deliver(
+        Envelope {
+            event: AgentEvent::QueueDrained,
+            subagent: Some(info),
+            run_id: 0,
+        },
+        Some(Arc::from(SLOW_TOOL)),
+    );
+
+    let send_history = |app: &mut App| {
+        moved_subagent_event(
+            app,
+            TASK_ID,
+            AgentEvent::SubagentHistory {
+                tool_use_id: TASK_ID.into(),
+                messages: vec![
+                    Message::user(WORKER_PROMPT.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: WORKER_OUTPUT.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+            },
+        );
+    };
+    let send_close = |app: &mut App| {
+        moved_subagent_event(app, TASK_ID, AgentEvent::StreamClosed);
+    };
+    if close_first {
+        send_close(&mut app);
+        send_history(&mut app);
+    } else {
+        send_history(&mut app);
+        send_close(&mut app);
+    }
+    moved_subagent_event(
+        &mut app,
+        TASK_ID,
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            call: None,
+            id: TASK_ID.into(),
+            tool: SLOW_TOOL.into(),
+            output: Arc::new(ToolOutput::Markdown(WORKER_OUTPUT.into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        })),
+    );
+
+    app.focus_task(TASK_ID).unwrap();
+    let view = rendered(&mut app);
+    assert!(view.contains(WORKER_OUTPUT), "{view}");
+    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[1].last_message_role(), Some(&DisplayRole::Done));
+    let assistant_count = app.chats[1]
+        .messages()
+        .iter()
+        .filter(|m| matches!(m.role, DisplayRole::Assistant))
+        .count();
+    assert_eq!(assistant_count, 1);
+
+    reload(&mut app);
+    app.focus_task(TASK_ID).unwrap();
+    assert!(rendered(&mut app).contains(WORKER_OUTPUT));
+    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+}
+
+#[test]
+fn streamed_subagent_does_not_duplicate_assistant_on_subagent_history() {
+    const STREAMED: &str = "already streamed";
+    let mut app = streaming_app();
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: STREAMED.into(),
+        },
+        TASK_ID,
+        Some(RESEARCH_NAME),
+    ));
+    app.update(agent_msg(AgentEvent::SubagentHistory {
+        tool_use_id: TASK_ID.into(),
+        messages: vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: STREAMED.into(),
+            }],
+            ..Default::default()
+        }],
+    }));
+
+    let assistant_count = app.chats[1]
+        .messages()
+        .iter()
+        .filter(|m| matches!(m.role, DisplayRole::Assistant))
+        .count();
+    assert_eq!(assistant_count, 1);
+}
+
 pub(crate) fn streaming_app() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;

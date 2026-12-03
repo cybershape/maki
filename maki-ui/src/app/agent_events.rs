@@ -252,6 +252,9 @@ impl App {
             messages,
         } = envelope.event
         {
+            if let Ok(sub_idx) = self.chat_of_task(&tool_use_id) {
+                self.chats[sub_idx].backfill_assistant_from_history(&messages);
+            }
             // Workflow sessions use synthetic ids that no ToolDone will match,
             // so we finish them here on SubagentHistory. This event only knows
             // that the transcript closed, so say Unknown and leave the verdict

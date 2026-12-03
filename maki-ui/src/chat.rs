@@ -611,6 +611,36 @@ impl Chat {
         self.finish.map(|(outcome, _)| outcome)
     }
 
+    pub(crate) fn backfill_assistant_from_history(&mut self, messages: &[Message]) {
+        self.messages_panel.flush();
+        if self
+            .messages_panel
+            .messages()
+            .iter()
+            .any(|msg| matches!(msg.role, DisplayRole::Assistant))
+        {
+            return;
+        }
+        for msg in messages {
+            if !matches!(msg.role, Role::Assistant) {
+                continue;
+            }
+            for block in &msg.content {
+                if let ContentBlock::Text { text } = block
+                    && !text.is_empty()
+                {
+                    let display = DisplayMessage::new(DisplayRole::Assistant, text.clone());
+                    if let Some((outcome, bubble)) = self.finish {
+                        self.messages_panel.insert(bubble, display);
+                        self.finish = Some((outcome, bubble + 1));
+                    } else {
+                        self.messages_panel.push(display);
+                    }
+                }
+            }
+        }
+    }
+
     /// The call this tab is a part of, see [`TaskParent::Part`].
     pub(crate) fn part_of(&self) -> Option<&Arc<str>> {
         match &self.parent {
