@@ -10,16 +10,18 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `4656b3198d82d56999542e79b44baa3c17969fa3`
-  - **Commit date**: `Wed Dec 2 22:49:53 2026 +0100`
-  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `test(cli): snapshot the help of every command`
+  - **Commit SHA**: `c840e4a8e069ed1c849d835f5c436b24ace34251`
+  - **Commit date**: `Thu Dec 3 22:26:23 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `fix(ui): show background task results at 75% opacity, up from 30%`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `4656b319`.
+> `upstream/main` has been synchronized through commit `c840e4a8`.
+>
+> All 3 commits after `4656b319` were cherry-picked: `c86e5446`, `97fda52f`, and `c840e4a8`. In `c840e4a8`, the `NOTICE_DETAIL_DIM` update (`0.7` → `0.25`) was resolved beside this fork's `SCROLL_TO_BOTTOM_CHAR` constant in `maki-ui/src/components/messages/mod.rs`.
 >
 > The 18 commits after `5737daa9` were cherry-picked one by one, not merged as a branch. Eight applied: `4ba0bcbb`, `9edf1c93`, `52d3960e`, `5e2fa251`, `20191cf9`, `f1bb1abb`, `1b2b0645`, and `4656b319`.
 >
