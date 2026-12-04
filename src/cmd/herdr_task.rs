@@ -1,5 +1,6 @@
 mod mail;
 
+use std::borrow::Cow;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use maki_config::project::{self, TrustMode};
 use maki_config::{Effect, PermissionRule, ProjectConfig, ToolKey};
 use maki_lua::herdr::{self, Core};
 use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
-use maki_providers::{Model, RequestOptions, Timeouts, provider};
+use maki_providers::{Model, RequestOptions, ThinkingConfig, Timeouts, provider};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredThinking;
 use maki_ui::chat::Chat;
@@ -26,6 +27,23 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::unbounded_channel;
+
+const OFF_LABEL: &str = "off";
+
+fn task_title(
+    name: &str,
+    description: &str,
+    model_spec: &str,
+    thinking: ThinkingConfig,
+    model: &Model,
+) -> String {
+    let level = thinking
+        .clamped(model)
+        .shown(model)
+        .status_label()
+        .unwrap_or(Cow::Borrowed(OFF_LABEL));
+    format!("{name} · {description} · {model_spec} [{level}]")
+}
 
 #[derive(Deserialize)]
 struct Request {
@@ -158,6 +176,7 @@ async fn execute(
     let timeouts = Timeouts::from(&config.provider);
     let mut model = Model::from_spec_with_policy(&model_spec, &policy).await?;
     let provider = provider::from_model_async(&mut model, timeouts).await?;
+    let opts = opts.clamped(&model);
     let file_access = FileAccess::delegated(delegation.file_history.clone());
     let mut agent_config = config.agent;
     agent_config.stale_read_check = delegation.stale_read_check;
@@ -189,7 +208,13 @@ async fn execute(
     let mut chat = Chat::new(
         id.id(),
         Some(&call_id),
-        format!("{} · {} · {}", input.name, input.description, model_spec),
+        task_title(
+            &input.name,
+            &input.description,
+            &model_spec,
+            opts.thinking,
+            &model,
+        ),
         config.ui.clone(),
         host.event_handle(),
     );
@@ -349,4 +374,29 @@ pub(super) async fn run(base: &str) -> Result<()> {
         output.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::task_title;
+    use maki_providers::{Effort, Model, ThinkingConfig, ThinkingSupport};
+    use test_case::test_case;
+
+    #[test_case(ThinkingConfig::Effort(Effort::High), ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [high]" ; "effort_shown")]
+    #[test_case(ThinkingConfig::Adaptive, ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [adaptive]" ; "adaptive_shown")]
+    #[test_case(ThinkingConfig::Budget(8192), ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [8192 tokens]" ; "budget_shown")]
+    #[test_case(ThinkingConfig::Off, ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [off]" ; "off_shown")]
+    #[test_case(ThinkingConfig::Effort(Effort::High), ThinkingSupport::No, None => "Lynx · find bugs · responses/default [off]" ; "unsupported_clamps_to_off")]
+    #[test_case(ThinkingConfig::Effort(Effort::High), ThinkingSupport::Yes, Some(r#"{"low":{"reasoning_effort":"low"}}"#) => "Lynx · find bugs · responses/default [low]" ; "snaps_to_supported_level")]
+    #[test_case(ThinkingConfig::Effort(Effort::High), ThinkingSupport::Yes, Some(r#"{"adaptive":{"enable_thinking":true}}"#) => "Lynx · find bugs · responses/default [adaptive]" ; "toggle_only_shows_adaptive")]
+    fn task_title_includes_effective_thinking(
+        thinking: ThinkingConfig,
+        support: ThinkingSupport,
+        fields_json: Option<&str>,
+    ) -> String {
+        let mut model = Model::from_spec("responses/default").unwrap();
+        model.thinking_override = Some(support);
+        model.thinking_fields = fields_json.map(|s| Box::new(serde_json::from_str(s).unwrap()));
+        task_title("Lynx", "find bugs", "responses/default", thinking, &model)
+    }
 }

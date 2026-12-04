@@ -189,6 +189,9 @@ class TerminalTests(unittest.TestCase):
                 s.wait('running child tool', lambda: pidfile.exists() and pidfile.stat().st_size)
                 pid = int(pidfile.read_text())
                 s.keys(term, 'esc')
+                s.visible(term, 'Press esc again to stop...')
+                os.kill(pid, 0)
+                s.keys(term, 'esc')
                 s.finish(*run)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)

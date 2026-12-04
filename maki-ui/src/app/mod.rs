@@ -119,7 +119,7 @@ const EXIT_COMMAND: &str = "/exit";
 /// Bypasses the per-run staleness filter because re-bake replies
 /// don't belong to any real agent run.
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
-const FLASH_CANCEL: &str = "Press esc again to stop...";
+pub(crate) const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 // Short, because the flash shares the status bar with the model and cost.
 const ESC_ONE_RUNNING: &str = "1 task in background";

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use color_eyre::{Result, eyre::OptionExt};
 use crossterm::event::{
@@ -21,6 +22,7 @@ use ratatui::widgets::Block;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::sleep;
 
+use crate::app::FLASH_CANCEL;
 use crate::chat::{Chat, ChatEventResult};
 use crate::components::compact_detail::CompactDetailModal;
 use crate::components::input::{InputAction, InputBox, Placeholder};
@@ -52,6 +54,8 @@ struct Pane {
     replies: VecDeque<UnboundedSender<String>>,
     detail: CompactDetailModal,
     session: Option<(Arc<SessionControl>, RequestOptions, AgentMode)>,
+    last_esc: Option<Instant>,
+    flash_duration: Duration,
 }
 
 impl Pane {
@@ -65,7 +69,34 @@ impl Pane {
             replies: VecDeque::new(),
             detail: CompactDetailModal::new(),
             session: None,
+            last_esc: None,
+            flash_duration: config.flash_duration(),
         }
+    }
+
+    fn is_esc_armed(&self) -> bool {
+        self.last_esc
+            .is_some_and(|t| t.elapsed() < self.flash_duration)
+    }
+
+    fn clear_expired_esc(&mut self) -> Dirty {
+        if self
+            .last_esc
+            .is_some_and(|t| t.elapsed() >= self.flash_duration)
+        {
+            self.last_esc = None;
+            return Dirty::YES;
+        }
+        Dirty::NO
+    }
+
+    fn handle_esc(&mut self) -> bool {
+        if self.is_esc_armed() {
+            self.last_esc = None;
+            return true;
+        }
+        self.last_esc = Some(Instant::now());
+        false
     }
 
     fn event(&mut self, event: TaskTerminalEvent) {
@@ -85,6 +116,7 @@ impl Pane {
                 reason,
             } => {
                 if let Some(tx) = answers {
+                    self.last_esc = None;
                     self.detail.close();
                     self.permission
                         .push(id, tool, scopes, None, ProjectAnswers::OnceOnly, reason);
@@ -138,36 +170,40 @@ impl Pane {
 
     fn key(&mut self, key: KeyEvent) -> bool {
         if self.permission.is_open() {
+            self.last_esc = None;
             if let Some(answer) = self.permission.handle_key(key)
                 && let Some(tx) = self.replies.pop_front()
             {
                 let _ = tx.send(TaggedAnswer::new(&answer.id, answer.answer).encode());
             }
         } else if self.detail.is_open() {
+            self.last_esc = None;
             self.detail.handle_key(key, self.chat.messages());
         } else if key::QUIT.matches(key) {
             return true;
-        } else if key::SCROLL_PAGE_UP.matches(key) {
-            self.chat.scroll(self.chat.page());
-        } else if key::SCROLL_PAGE_DOWN.matches(key) {
-            self.chat.scroll(-self.chat.page());
-        } else if key::SCROLL_HALF_UP.matches(key) {
-            self.chat.scroll(self.chat.half_page());
-        } else if key::SCROLL_HALF_DOWN.matches(key) {
-            self.chat.scroll(-self.chat.half_page());
-        } else if key::SCROLL_TOP.matches(key) {
-            self.chat.scroll_to_top();
-        } else if key::SCROLL_BOTTOM.matches(key) {
-            self.chat.enable_auto_scroll();
-        } else if key::STEER.matches(key) {
-            self.submit(Delivery::Interrupt);
-        } else if key::UNDO.matches(key) {
-            self.input.undo();
+        } else if key.code == KeyCode::Esc {
+            self.input.buffer.deselect();
+            return self.handle_esc();
         } else {
-            match self.input.handle_key(key, InputMode::Insert) {
-                InputAction::Submit => self.submit(Delivery::NextTurn),
-                InputAction::Passthrough(key) if key.code == KeyCode::Esc => return true,
-                _ => {}
+            self.last_esc = None;
+            if key::SCROLL_PAGE_UP.matches(key) {
+                self.chat.scroll(self.chat.page());
+            } else if key::SCROLL_PAGE_DOWN.matches(key) {
+                self.chat.scroll(-self.chat.page());
+            } else if key::SCROLL_HALF_UP.matches(key) {
+                self.chat.scroll(self.chat.half_page());
+            } else if key::SCROLL_HALF_DOWN.matches(key) {
+                self.chat.scroll(-self.chat.half_page());
+            } else if key::SCROLL_TOP.matches(key) {
+                self.chat.scroll_to_top();
+            } else if key::SCROLL_BOTTOM.matches(key) {
+                self.chat.enable_auto_scroll();
+            } else if key::STEER.matches(key) {
+                self.submit(Delivery::Interrupt);
+            } else if key::UNDO.matches(key) {
+                self.input.undo();
+            } else if let InputAction::Submit = self.input.handle_key(key, InputMode::Insert) {
+                self.submit(Delivery::NextTurn);
             }
         }
         false
@@ -216,17 +252,19 @@ impl Pane {
         let caret = if self.permission.is_open() {
             self.permission.view(frame, bottom)
         } else {
-            let hint = if self.session.is_some() {
-                INPUT_HINT
+            let hint = if self.is_esc_armed() {
+                Line::styled(FLASH_CANCEL, t.status_notice)
+            } else if self.session.is_some() {
+                Line::raw(INPUT_HINT)
             } else {
-                WAIT_HINT
+                Line::raw(WAIT_HINT)
             };
             self.input.view(
                 frame,
                 bottom,
                 Placeholder::SubagentQueue,
                 t.input_border,
-                Some(Line::raw(hint)),
+                Some(hint),
             )
         };
         if self.detail.is_open() {
@@ -255,6 +293,7 @@ impl Pane {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.detail.is_open() => {
+                self.last_esc = None;
                 if !self.detail.contains(pos) {
                     self.detail.close();
                 }
@@ -262,6 +301,7 @@ impl Pane {
             MouseEventKind::Down(MouseButton::Left)
                 if log.contains(pos) && !self.permission.is_open() =>
             {
+                self.last_esc = None;
                 if self
                     .chat
                     .is_scroll_to_bottom_hit(event.row, event.column, log)
@@ -282,6 +322,7 @@ impl Pane {
             MouseEventKind::Down(MouseButton::Left)
                 if bottom.contains(pos) && !self.permission.is_open() =>
             {
+                self.last_esc = None;
                 self.input.handle_click(bottom, event.row, event.column)
             }
             MouseEventKind::Moved => {
@@ -327,7 +368,7 @@ pub async fn interact_with_task(
             .map_or(0, |(control, _, _)| control.len());
         dirty |= (pending != queue_len).into();
         queue_len = pending;
-        dirty |= pane.chat.tick() | pane.input.poll_decor().into();
+        dirty |= pane.chat.tick() | pane.input.poll_decor().into() | pane.clear_expired_esc();
         if dirty.take() {
             terminal.draw(|frame| areas = pane.view(frame, ui_config))?;
         }
@@ -356,9 +397,11 @@ pub async fn interact_with_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{Pane, TaskTerminalEvent};
+    use super::{INPUT_HINT, Pane, TaskTerminalEvent, WAIT_HINT};
+    use crate::app::FLASH_CANCEL;
     use crate::app::tests::subagent_info;
     use crate::chat::Chat;
+    use crate::repaint::Dirty;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::{
         AgentEvent, AgentMode, EndReason, Envelope,
@@ -367,7 +410,43 @@ mod tests {
     use maki_config::{ToolKey, UiConfig};
     use maki_lua::EventHandle;
     use maki_storage::id::MakiId;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::{Duration, Instant};
     use tokio::sync::mpsc::unbounded_channel;
+
+    fn test_pane() -> (Pane, UiConfig) {
+        let config = UiConfig {
+            flash_duration_ms: 60_000,
+            ..UiConfig::default()
+        };
+        let chat = Chat::new(
+            MakiId::generate(),
+            None,
+            "Lynx · inspect · responses/default [high]".into(),
+            config.clone(),
+            EventHandle::disconnected_for_test(),
+        );
+        (Pane::new(chat, "initial task", &config), config)
+    }
+
+    fn render_text(pane: &mut Pane, config: &UiConfig) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                pane.view(frame, config);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn permission_answers_and_guidance_reach_separate_channels() {
@@ -421,5 +500,51 @@ mod tests {
         assert!(!pane.key(key(KeyCode::Enter)));
         assert_eq!(pane.input.draft_text(), GUIDANCE);
         assert!(pane.chat.last_message_text().contains("session closed"));
+    }
+
+    #[test]
+    fn double_esc_confirms_stop_and_single_esc_shows_hint() {
+        let (mut pane, config) = test_pane();
+        pane.event(TaskTerminalEvent::Ready(
+            subagent_info("task-1", "Lynx").control,
+            Default::default(),
+            AgentMode::Build,
+        ));
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(render_text(&mut pane, &config).contains(INPUT_HINT));
+        assert!(!pane.key(esc));
+        assert!(pane.is_esc_armed());
+        let armed_screen = render_text(&mut pane, &config);
+        assert!(armed_screen.contains(FLASH_CANCEL));
+        assert!(!armed_screen.contains(INPUT_HINT));
+
+        // Another key disarms the pending Esc.
+        assert!(!pane.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
+        assert!(!pane.is_esc_armed());
+        assert!(render_text(&mut pane, &config).contains(INPUT_HINT));
+
+        // First Esc arms, second within flash_duration stops the task.
+        assert!(!pane.key(esc));
+        assert!(pane.is_esc_armed());
+        assert!(pane.key(esc));
+    }
+
+    #[test]
+    fn stale_esc_expires_without_stopping() {
+        let (mut pane, config) = test_pane();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!pane.key(esc));
+        assert_eq!(pane.clear_expired_esc(), Dirty::NO);
+
+        pane.last_esc = Instant::now().checked_sub(pane.flash_duration + Duration::from_secs(1));
+        assert!(!pane.is_esc_armed());
+        assert_eq!(pane.clear_expired_esc(), Dirty::YES);
+        assert_eq!(pane.clear_expired_esc(), Dirty::NO);
+        assert!(render_text(&mut pane, &config).contains(WAIT_HINT));
+
+        pane.last_esc = Instant::now().checked_sub(pane.flash_duration + Duration::from_secs(1));
+        assert!(!pane.key(esc));
+        assert!(pane.is_esc_armed());
     }
 }
