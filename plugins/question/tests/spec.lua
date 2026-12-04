@@ -262,6 +262,16 @@ case("render_selecting_wraps_long_question_within_width", function()
   assert_all_within(QuestionForm._render(s, 40).lines, 40, "selecting")
 end)
 
+case("render_editing_custom_wraps_long_cjk_within_width", function()
+  local s = editing_custom_single()
+  s.custom_input:insert_text(string.rep("中文测试", 15))
+  local base_rows = #QuestionForm._render(selecting_single(), 40).lines
+  local r = QuestionForm._render(s, 40)
+  assert_all_within(r.lines, 40, "editing_custom")
+  assert(#r.lines > base_rows, "long Chinese custom input must wrap across multiple rows")
+  assert(r.focus_row > base_rows and r.focus_row <= #r.lines, "focus_row must follow wrapped cursor row")
+end)
+
 case("render_selecting_uses_radio_for_single_and_check_for_multiple", function()
   local function line_text(line)
     local parts = {}

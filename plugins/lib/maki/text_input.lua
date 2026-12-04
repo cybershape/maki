@@ -405,13 +405,44 @@ function TextInput.handle_key(self: TextInput, key: string): Result
   return result
 end
 
+local function display_width(s: string): number
+  local maki_tbl: any = maki
+  if maki_tbl and maki_tbl.ui and maki_tbl.ui.display_width then
+    return maki_tbl.ui.display_width(s)
+  end
+  return utf8.len(s) or #s
+end
+
+local function next_chunk_end(ln: string, pos: number, max_cols: number): number
+  local maki_tbl: any = maki
+  if maki_tbl and maki_tbl.ui and maki_tbl.ui.truncate_text then
+    local head: string = maki_tbl.ui.truncate_text(ln:sub(pos + 1), max_cols).head
+    if head == "" and pos < #ln then
+      return next_codepoint_boundary(ln, pos)
+    end
+    return pos + #head
+  end
+  local chunk_end = pos
+  local cols = 0
+  while chunk_end < #ln do
+    local next_end = next_codepoint_boundary(ln, chunk_end)
+    local cw = display_width(ln:sub(chunk_end + 1, next_end))
+    if chunk_end > pos and cols + cw > max_cols then
+      break
+    end
+    chunk_end = next_end
+    cols = cols + cw
+  end
+  return chunk_end
+end
+
 -- Wrap lines to {width} with {prefix} before the first row. Returns
 -- { lines = styled lines, cursor_row = 1-based row holding the cursor }.
 function TextInput.render(self: TextInput, prefix: string, prefix_width: number?, width: number?)
   local result: { { { string } } } = {}
-  local pw = prefix_width or #prefix
+  local pw = prefix_width or display_width(prefix)
   local pad = string.rep(" ", pw)
-  local usable = math.max((width or 0x40000000) - pw, 1)
+  local usable = width and math.max(width - pw, 1) or nil
   local cursor_row = 1
   local first = true
 
@@ -421,12 +452,7 @@ function TextInput.render(self: TextInput, prefix: string, prefix_width: number?
 
     repeat
       local chunk_start = pos + 1
-      local chunk_end = pos
-      local chars = 0
-      while chunk_end < #ln and chars < usable do
-        chunk_end = (utf8.offset(ln, 2, chunk_end + 1) or (#ln + 1)) - 1
-        chars = chars + 1
-      end
+      local chunk_end = usable and next_chunk_end(ln, pos, usable) or #ln
 
       local pfx_str = first and prefix or pad
       first = false
