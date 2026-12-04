@@ -684,9 +684,16 @@ impl UserData for LuaCtx {
             },
         );
 
-        methods.add_method("is_instruction_file", |_, this, name: String| {
+        methods.add_method("is_instruction_file", |_, this, path_or_name: String| {
             Ok(this.agent().is_some_and(|agent| {
-                maki_agent::is_instruction_file(&agent.instruction_files, &name)
+                let p = Path::new(&path_or_name);
+                if p.parent()
+                    .is_some_and(|parent| !parent.as_os_str().is_empty())
+                {
+                    maki_agent::is_instruction_path(&agent.instruction_files, p)
+                } else {
+                    maki_agent::is_instruction_file(&agent.instruction_files, &path_or_name)
+                }
             }))
         });
 

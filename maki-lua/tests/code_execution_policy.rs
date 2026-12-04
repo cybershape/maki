@@ -2087,3 +2087,74 @@ fn output_past_the_budget_names_the_log_and_the_read_offset() {
     );
     assert_eq!(recovered, lines[offset - 1]);
 }
+
+const GATHER_BRACKET_HINT_SUBSTR: &str =
+    "`gather(...)` takes comma-separated arguments closed with `)`, not `])`";
+const OBJECT_KEY_HINT_SUBSTR: &str = "Never pass bare positional values inside `{ ... }`.";
+
+#[test_case::test_case(
+    "const out = await gather(interp_echo({ msg: 'a' }), interp_echo({ msg: 'b' })]);",
+    true
+    ; "single_line_gather_extra_bracket"
+)]
+#[test_case::test_case(
+    "const out = await gather(\n  interp_echo({ msg: 'a' }),\n  interp_echo({ msg: '中文参数' })\n]);",
+    true
+    ; "multiline_utf8_gather_extra_bracket"
+)]
+#[test_case::test_case(
+    "const x = [1]];\nawait gather([interp_echo({ msg: 'a' })]);",
+    false
+    ; "stray_bracket_outside_gather_is_not_misattributed"
+)]
+#[test_case::test_case(
+    "const out = await gather([interp_echo({ msg: 'a' })]);",
+    false
+    ; "valid_array_gather_succeeds"
+)]
+fn gather_closing_bracket_syntax_hint(code: &str, expect_hint: bool) {
+    let res = run_code(code);
+    if !expect_hint && res.is_ok() {
+        return;
+    }
+    let err = res.expect_err("broken syntax must fail");
+    assert_eq!(
+        err.contains(GATHER_BRACKET_HINT_SUBSTR),
+        expect_hint,
+        "unexpected gather hint state for {code:?}: {err}"
+    );
+    assert!(
+        !err.contains("ES module `import`"),
+        "bracket error must not emit import hint: {err}"
+    );
+}
+
+#[test_case::test_case(
+    "await interp_echo({ 'hi' });",
+    true
+    ; "single_line_bare_positional_value"
+)]
+#[test_case::test_case(
+    "await interp_echo({\n  'a.rs',\n  'old',\n});",
+    true
+    ; "multiline_bare_positional_values"
+)]
+#[test_case::test_case(
+    "const r = await gather(...['a'].map(async d => [d, await interp_echo({ msg: d }).then(s => s)}]));",
+    false
+    ; "single_line_array_brace_mismatch_after_valid_tool_call"
+)]
+#[test_case::test_case(
+    "for (const [o, n] of [['a', 'b']}) { await interp_echo({ msg: o + n }); }",
+    false
+    ; "mismatched_array_brace_before_valid_tool_call"
+)]
+fn object_key_syntax_hint_precision(code: &str, expect_hint: bool) {
+    let err = run_code(code).expect_err("broken syntax must fail");
+    assert!(err.contains("SyntaxError:"), "got: {err}");
+    assert_eq!(
+        err.contains(OBJECT_KEY_HINT_SUBSTR),
+        expect_hint,
+        "unexpected object-key hint state for {code:?}: {err}"
+    );
+}

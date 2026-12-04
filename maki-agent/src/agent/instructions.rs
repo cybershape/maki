@@ -26,6 +26,7 @@ const INSTRUCTION_FILES: &[&str] = &[
 
 const LOCAL_INSTRUCTION_FILE: &str = "AGENTS.local.md";
 const GLOBAL_INSTRUCTION_FILE: &str = "AGENTS.md";
+const MAX_SUBDIR_INSTRUCTION_BYTES: usize = 32 * 1024;
 
 /// Instruction files the model has seen this session. Startup inserts the
 /// root files; a subdirectory file is inserted by the dispatcher only once its
@@ -95,6 +96,47 @@ pub fn is_instruction_file(files: &[String], name: &str) -> bool {
         || files
             .iter()
             .any(|f| f == name || Path::new(f).file_name().is_some_and(|n| n == name))
+}
+
+#[cfg(unix)]
+fn paths_match_on_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
+#[cfg(not(unix))]
+fn paths_match_on_disk(a: &Path, b: &Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) else {
+        return false;
+    };
+    ca == cb
+}
+
+/// Checks whether `path` names or resolves on this filesystem to an instruction
+/// file (handling case-insensitive filesystems without assuming them on all OSes).
+pub fn is_instruction_path(files: &[String], path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_instruction_file(files, name)
+    {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    files
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(LOCAL_INSTRUCTION_FILE))
+        .any(|entry| {
+            let candidate = Path::new(entry)
+                .file_name()
+                .map(|name| parent.join(name))
+                .unwrap_or_else(|| parent.join(entry));
+            paths_match_on_disk(path, &candidate)
+        })
 }
 
 /// Plan mode is left out on purpose. It reaches the model as a context update,
@@ -257,6 +299,21 @@ pub(crate) fn load_instructions_with_global_dir(
     instr
 }
 
+fn cap_instruction_content(path: &Path, content: String) -> String {
+    let total = content.len();
+    if total <= MAX_SUBDIR_INSTRUCTION_BYTES {
+        return content;
+    }
+    let footer = format!(
+        "\n\n[truncated: kept first of {total} bytes; use `read` with offset and limit on {} to read further]",
+        path.display()
+    );
+    let budget = MAX_SUBDIR_INSTRUCTION_BYTES.saturating_sub(footer.len());
+    let char_cut = content.floor_char_boundary(budget);
+    let cut = content[..char_cut].rfind('\n').unwrap_or(char_cut);
+    format!("{}{footer}", &content[..cut])
+}
+
 /// Read-only against `loaded`: the dispatcher marks a file seen when it
 /// attaches the block, not when it is found.
 pub fn find_subdirectory_instructions(
@@ -281,6 +338,7 @@ pub fn find_subdirectory_instructions(
     while current != cwd {
         for filename in files {
             if let Some((canonical, content)) = read_unseen(&current.join(filename), loaded) {
+                let content = cap_instruction_content(&canonical, content);
                 results.push(InstructionBlock {
                     path: canonical.display().to_string(),
                     content,
@@ -781,5 +839,55 @@ mod tests {
                 .loaded
                 .contains_or_insert(agents_path.canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn is_instruction_path_respects_on_disk_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        let sibling = dir.path().join("sibling.md");
+        let alias = dir.path().join("alias.md");
+        fs::write(&agents, "upper").unwrap();
+        fs::write(&sibling, "other").unwrap();
+        fs::hard_link(&agents, &alias).unwrap();
+
+        let files = default_instruction_files();
+        assert!(is_instruction_path(&files, &agents));
+        assert!(is_instruction_path(&files, &alias));
+        assert!(!is_instruction_path(&files, &sibling));
+
+        let lower = dir.path().join("agents.md");
+        if !lower.exists() {
+            fs::write(&lower, "lower").unwrap();
+            assert!(!is_instruction_path(&files, &lower));
+        }
+    }
+
+    #[test]
+    fn find_subdirectory_instructions_caps_oversized_files() {
+        const LINE: &str = "指令内容 line with utf-8 中文 padding to reach budget cleanly.\n";
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let agents = sub.join("AGENTS.md");
+        let mut big = String::new();
+        while big.len() <= MAX_SUBDIR_INSTRUCTION_BYTES + 4096 {
+            big.push_str(LINE);
+        }
+        fs::write(&agents, &big).unwrap();
+
+        let loaded = LoadedInstructions::new();
+        let results =
+            find_subdirectory_instructions(&sub, dir.path(), &loaded, &file_list(&["AGENTS.md"]));
+        assert_eq!(results.len(), 1);
+        let content = &results[0].content;
+        assert!(
+            content.len() <= MAX_SUBDIR_INSTRUCTION_BYTES,
+            "capped size {} exceeded {}",
+            content.len(),
+            MAX_SUBDIR_INSTRUCTION_BYTES
+        );
+        assert!(content.contains("[truncated:"));
+        assert!(content.contains("use `read` with offset and limit"));
     }
 }

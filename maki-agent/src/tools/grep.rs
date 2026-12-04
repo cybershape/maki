@@ -17,8 +17,24 @@ pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES: usize = 500;
 
+const INVALID_REGEX_BACKSPACE_HINT: &str = "pattern contains backspace control character U+0008 (unescaped '\\b' in a JS/JSON string); use String.raw or '\\\\b' for a word boundary";
+
 fn needs_multiline(pattern: &str) -> bool {
     pattern.contains("\\n") || pattern.contains("(?s)") || pattern.contains("(?m)")
+}
+
+fn validate_pattern(pattern: &str) -> Result<(), String> {
+    for byte in pattern.bytes() {
+        if byte == b'\x08' {
+            return Err(format!("{INVALID_REGEX}: {INVALID_REGEX_BACKSPACE_HINT}"));
+        }
+        if (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r')) || byte == 0x7f {
+            return Err(format!(
+                "{INVALID_REGEX}: pattern contains control character U+{byte:04X}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub struct GrepParams {
@@ -78,6 +94,10 @@ fn search_files<T: Send>(
     search_file: impl Fn(&mut Searcher, &RegexMatcher, Option<&Regex>, &Path) -> Option<T> + Sync,
 ) -> Result<(PathBuf, Vec<(String, T)>), String> {
     let search_path = resolve_search_path(params.path.as_deref())?;
+    validate_pattern(&params.pattern)?;
+    if let Some(exclude) = params.exclude.as_deref() {
+        validate_pattern(exclude)?;
+    }
     let is_multiline = needs_multiline(&params.pattern);
     debug!(
         pattern = %params.pattern,
@@ -473,5 +493,50 @@ mod tests {
             ..GrepParams::new(NEEDLE.into())
         };
         assert!(grep_search(params).unwrap_err().starts_with(INVALID_REGEX));
+    }
+
+    #[test_case("\x08",         true  ; "bare_backspace")]
+    #[test_case("os\x08error",  true  ; "embedded_backspace")]
+    #[test_case("foo\x0cbar",   true  ; "form_feed")]
+    #[test_case("foo\x0bbar",   true  ; "vertical_tab")]
+    #[test_case("foo\\bbar",    false ; "escaped_word_boundary")]
+    #[test_case("foo\tbar",     false ; "literal_tab_allowed")]
+    #[test_case("foo\nbar",     false ; "literal_newline_allowed")]
+    fn validate_pattern_control_chars(pattern: &str, expect_err: bool) {
+        let res = validate_pattern(pattern);
+        assert_eq!(res.is_err(), expect_err);
+        if pattern.contains('\x08') {
+            assert!(res.unwrap_err().contains(INVALID_REGEX_BACKSPACE_HINT));
+        }
+    }
+
+    #[test]
+    fn grep_rejects_backspace_in_pattern_and_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "os error\n").unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+
+        let err = grep_search(GrepParams {
+            path: Some(dir_str.clone()),
+            ..GrepParams::new("os\x08error".into())
+        })
+        .unwrap_err();
+        assert!(err.starts_with(INVALID_REGEX));
+        assert!(err.contains(INVALID_REGEX_BACKSPACE_HINT));
+
+        let count_err = grep_count(&GrepParams {
+            path: Some(dir_str.clone()),
+            ..GrepParams::new("os\x08error".into())
+        })
+        .unwrap_err();
+        assert!(count_err.contains(INVALID_REGEX_BACKSPACE_HINT));
+
+        let exclude_err = grep_search(GrepParams {
+            path: Some(dir_str),
+            exclude: Some("skip\x08me".into()),
+            ..GrepParams::new(NEEDLE.into())
+        })
+        .unwrap_err();
+        assert!(exclude_err.contains(INVALID_REGEX_BACKSPACE_HINT));
     }
 }

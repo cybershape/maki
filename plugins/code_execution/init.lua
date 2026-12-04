@@ -50,6 +50,8 @@ local JS_IMPORT_HINT =
   "\n\nHint: ES module `import` statements are not supported in script mode. Built-ins (`fs`, `path`, `process`, `env`, `gather`, `sleep`), tools, and external libraries are already pre-bound globals; use them directly without importing."
 local JS_OBJECT_KEY_HINT =
   '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
+local JS_GATHER_BRACKET_HINT =
+  "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_EXISTS_HINT =
@@ -177,40 +179,260 @@ local function js_missing_global_hint(tools, err)
   )
 end
 
-local function js_error_lines(code, err)
-  local line_str = err:match("agent%.js:(%d+)")
+local function js_error_location(code, err)
+  local line_str, col_str = err:match("agent%.js:(%d+):(%d+)")
+  if not line_str then
+    line_str = err:match("agent%.js:(%d+)")
+  end
   local line_nr = tonumber(line_str)
   if not line_nr then
     return nil
   end
   local lines = maki.split(code, "\n")
+  local line_starts = {}
+  local offset = 1
+  for i, line in ipairs(lines) do
+    line_starts[i] = offset
+    offset = offset + #line + 1
+  end
+  local col_nr = tonumber(col_str)
   local candidates = {}
-  if lines[line_nr] then
-    candidates[#candidates + 1] = lines[line_nr]
+  local err_positions = {}
+  local function push_line(nr)
+    if lines[nr] then
+      candidates[#candidates + 1] = lines[nr]
+      if col_nr then
+        err_positions[#err_positions + 1] = line_starts[nr] + math.min(col_nr - 1, #lines[nr])
+      end
+    end
   end
+  push_line(line_nr)
   -- Top-level `return` triggers an async IIFE wrapper `(async () => {\n...\n})()`, shifting stack lines by +1.
-  if line_nr > 1 and code:find("return", 1, true) and lines[line_nr - 1] then
-    candidates[#candidates + 1] = lines[line_nr - 1]
+  if line_nr > 1 and code:find("return", 1, true) then
+    push_line(line_nr - 1)
   end
-  return #candidates > 0 and candidates or nil
+  if #candidates == 0 then
+    return nil
+  end
+  return candidates, err_positions
+end
+
+local REGEX_PREFIX_BYTES = {
+  [string.byte("(")] = true,
+  [string.byte("[")] = true,
+  [string.byte("{")] = true,
+  [string.byte(",")] = true,
+  [string.byte(";")] = true,
+  [string.byte(":")] = true,
+  [string.byte("=")] = true,
+  [string.byte("!")] = true,
+  [string.byte("?")] = true,
+  [string.byte("&")] = true,
+  [string.byte("|")] = true,
+  [string.byte("~")] = true,
+  [string.byte("^")] = true,
+  [string.byte("+")] = true,
+  [string.byte("-")] = true,
+  [string.byte("*")] = true,
+  [string.byte("%")] = true,
+  [string.byte("<")] = true,
+  [string.byte(">")] = true,
+}
+
+local function is_ident_byte(b)
+  return b and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 36)
+end
+
+local function enclosing_bracket_at(code, stop_pos)
+  local stack = {}
+  local i = 1
+  local len = math.min(stop_pos - 1, #code)
+  local in_template = false
+  local prev_sig_byte = nil
+  local prev_ident = nil
+  local regex_allowed = true
+
+  local function skip_quoted(quote, start_idx)
+    local j = start_idx + 1
+    while j <= len do
+      local b = code:byte(j)
+      if b == 92 then
+        j = j + 2
+      elseif b == quote then
+        return j + 1
+      else
+        j = j + 1
+      end
+    end
+    return len + 1
+  end
+
+  local function skip_regex(start_idx)
+    local j = start_idx + 1
+    local in_class = false
+    while j <= len do
+      local b = code:byte(j)
+      if b == 92 then
+        j = j + 2
+      elseif b == 91 then
+        in_class = true
+        j = j + 1
+      elseif b == 93 then
+        in_class = false
+        j = j + 1
+      elseif b == 47 and not in_class then
+        return j + 1
+      elseif b == 10 then
+        return j + 1
+      else
+        j = j + 1
+      end
+    end
+    return len + 1
+  end
+
+  while i <= len do
+    if in_template then
+      local b = code:byte(i)
+      if b == 92 then
+        i = i + 2
+      elseif b == 96 then
+        in_template = false
+        prev_sig_byte = 96
+        prev_ident = nil
+        regex_allowed = false
+        i = i + 1
+      elseif b == 36 and i < len and code:byte(i + 1) == 123 then
+        stack[#stack + 1] = { kind = "${" }
+        in_template = false
+        prev_sig_byte = 123
+        prev_ident = nil
+        regex_allowed = true
+        i = i + 2
+      else
+        i = i + 1
+      end
+    else
+      local b = code:byte(i)
+      if b == 32 or b == 9 or b == 10 or b == 13 then
+        i = i + 1
+      elseif b == 47 and i < len and code:byte(i + 1) == 47 then
+        local nl = code:find("\n", i + 2, true)
+        i = nl and (nl + 1) or (len + 1)
+      elseif b == 47 and i < len and code:byte(i + 1) == 42 then
+        local close = code:find("*/", i + 2, true)
+        i = close and (close + 2) or (len + 1)
+      elseif b == 47 and regex_allowed then
+        i = skip_regex(i)
+        prev_sig_byte = 47
+        prev_ident = nil
+        regex_allowed = false
+      elseif b == 39 or b == 34 then
+        i = skip_quoted(b, i)
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = false
+      elseif b == 96 then
+        in_template = true
+        i = i + 1
+      elseif b >= 48 and b <= 57 then
+        while i <= len and is_ident_byte(code:byte(i)) do
+          i = i + 1
+        end
+        prev_ident = nil
+        prev_sig_byte = code:byte(i - 1)
+        regex_allowed = false
+      elseif is_ident_byte(b) then
+        local start_i = i
+        while i <= len and is_ident_byte(code:byte(i)) do
+          i = i + 1
+        end
+        prev_ident = code:sub(start_i, i - 1)
+        prev_sig_byte = code:byte(i - 1)
+        regex_allowed = prev_ident == "return"
+      elseif b == 40 then
+        local is_call = prev_ident ~= nil
+        stack[#stack + 1] = { kind = "(", is_gather = prev_ident == "gather", is_call = is_call }
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = true
+        i = i + 1
+      elseif b == 91 then
+        stack[#stack + 1] = { kind = "[" }
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = true
+        i = i + 1
+      elseif b == 123 then
+        local top = stack[#stack]
+        local is_call_options = prev_sig_byte == 40 and top and top.kind == "(" and top.is_call
+        stack[#stack + 1] = { kind = "{", is_call_options = is_call_options }
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = true
+        i = i + 1
+      elseif b == 41 then
+        if stack[#stack] and stack[#stack].kind == "(" then
+          stack[#stack] = nil
+        end
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = false
+        i = i + 1
+      elseif b == 93 then
+        if stack[#stack] and stack[#stack].kind == "[" then
+          stack[#stack] = nil
+        end
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = false
+        i = i + 1
+      elseif b == 125 then
+        local top = stack[#stack]
+        if top and top.kind == "${" then
+          stack[#stack] = nil
+          in_template = true
+        elseif top and top.kind == "{" then
+          stack[#stack] = nil
+        end
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = false
+        i = i + 1
+      else
+        prev_sig_byte = b
+        prev_ident = nil
+        regex_allowed = REGEX_PREFIX_BYTES[b] == true
+        i = i + 1
+      end
+    end
+  end
+
+  return stack[#stack]
 end
 
 local function js_syntax_hints(code, err)
   if not err:find("SyntaxError:", 1, true) then
     return ""
   end
-  local candidates = js_error_lines(code, err)
+  local candidates, err_positions = js_error_location(code, err)
   if not candidates then
     return ""
   end
 
+  if err:find("Unexpected token ']'", 1, true) then
+    for _, pos in ipairs(err_positions) do
+      local top = enclosing_bracket_at(code, pos)
+      if top and top.kind == "(" and top.is_gather then
+        return JS_GATHER_BRACKET_HINT
+      end
+    end
+  end
+
   if err:find("Unexpected token '}'", 1, true) or err:find("Unexpected token ','", 1, true) then
-    local has_obj_call = code:match("[%a_][%w_%.]*%s*%(%s*%{") ~= nil
-    for _, line in ipairs(candidates) do
-      if
-        line:match("[%a_][%w_%.]*%s*%(%s*%{")
-        or (has_obj_call and (line:match("^%s*}%s*%)") or line:match("^%s*['\"`%d]")))
-      then
+    for _, pos in ipairs(err_positions) do
+      local top = enclosing_bracket_at(code, pos)
+      if top and top.kind == "{" and top.is_call_options then
         return JS_OBJECT_KEY_HINT
       end
     end
@@ -223,6 +445,7 @@ local function js_syntax_hints(code, err)
   end
 
   local is_obj_or_str_tok = err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ']'", 1, true)
     or err:find("Unexpected token ','", 1, true)
     or err:find("Unexpected string", 1, true)
     or err:find("unexpected end of string", 1, true)
@@ -245,7 +468,7 @@ local function js_runtime_hints(err)
 end
 
 local function js_stack_line_calls(code, err, lib_name, known_fns)
-  local candidates = js_error_lines(code, err)
+  local candidates = js_error_location(code, err)
   if not candidates then
     return nil
   end
@@ -280,6 +503,7 @@ local function mcp_library_hint(libs, code, err)
 
   local allow_import_scan = not (
     err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ']'", 1, true)
     or err:find("Unexpected token ','", 1, true)
     or err:find("Unexpected string", 1, true)
     or err:find("unexpected end of string", 1, true)

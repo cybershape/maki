@@ -427,3 +427,39 @@ fn near_limit_exact_fit_does_not_falsely_truncate() {
         "exact fit should not emit truncation footer: {out}"
     );
 }
+
+#[test]
+fn read_of_aliased_instruction_file_skips_reinjecting_instructions() {
+    let (reg, _host) = setup("");
+    let dir = tempfile::Builder::new()
+        .prefix(".read-instr-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
+    let agents = dir.path().join("AGENTS.md");
+    let alias = dir.path().join("alias.md");
+    fs::write(&agents, "line 1\nline 2\nline 3\n").unwrap();
+    fs::hard_link(&agents, &alias).unwrap();
+
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    let entry = reg.get("read").expect("read tool registered");
+    let input = json!({
+        "path": alias.to_str().unwrap(),
+        "offset": 1,
+        "limit": 1,
+    });
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let out = runtime()
+        .block_on(inv.execute(&ctx))
+        .output
+        .map(|o| match o {
+            ToolOutput::Plain(s) => s.text,
+            other => panic!("unexpected output: {other:?}"),
+        })
+        .unwrap();
+    assert!(out.contains("1: line 1"));
+    assert!(
+        ctx.call_instructions.take().is_empty(),
+        "reading an aliased instruction file must not inject AGENTS.md again"
+    );
+}

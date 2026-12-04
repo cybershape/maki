@@ -21,7 +21,7 @@ pub use hook::{AgentCall, AgentHook, AgentHooks, AgentSlot};
 pub use instructions::{
     CallInstructions, Instructions, LoadedInstructions, build_system_prompt,
     default_instruction_files, find_subdirectory_instructions, is_instruction_file,
-    load_instruction_text, load_instructions,
+    is_instruction_path, load_instruction_text, load_instructions,
 };
 #[cfg(test)]
 pub(crate) use run::testing;

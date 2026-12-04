@@ -230,6 +230,13 @@ local function cut_note(
   return note
 end
 
+local function maybe_load_instructions(path, ctx)
+  local parent = maki.fs.dirname(path)
+  if parent and not ctx:is_instruction_file(path) then
+    ctx:load_instructions(parent)
+  end
+end
+
 local function read_file(path, offset, limit, ctx)
   local start, start_err = first_line(path, offset, ctx)
   if not start then
@@ -311,11 +318,7 @@ local function read_file(path, offset, limit, ctx)
         end
         view:finish()
 
-        local basename = path:match("([^/]+)$")
-        local parent = maki.fs.dirname(path)
-        if parent and not ctx:is_instruction_file(basename) then
-          ctx:load_instructions(parent)
-        end
+        maybe_load_instructions(path, ctx)
 
         return {
           llm_output = warning,
@@ -365,11 +368,7 @@ local function read_file(path, offset, limit, ctx)
   local annotation = shown < total_lines and string.format("%d of %d lines", shown, total_lines)
     or string.format("%d lines", shown)
 
-  local basename = path:match("([^/]+)$")
-  local parent = maki.fs.dirname(path)
-  if parent and not ctx:is_instruction_file(basename) then
-    ctx:load_instructions(parent)
-  end
+  maybe_load_instructions(path, ctx)
 
   return {
     llm_output = llm_output,
