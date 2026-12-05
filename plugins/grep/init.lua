@@ -14,6 +14,7 @@ local MIN_PER_CALL_LIMIT = 1
 local MAX_PER_CALL_LIMIT = 1000
 local DIM_FACTOR = 0.3
 local INVALID_REGEX_SUBSTR = "invalid regex pattern"
+local CONTROL_CHAR_SUBSTR = "pattern contains"
 local INVALID_REGEX_HINT =
   "\n\nHint: Check balanced parentheses and backslash escapes (in JS strings, escape backslashes as `\\\\` or use `String.raw` template literals)."
 
@@ -23,9 +24,13 @@ end
 
 local function grep_error(err, ctx)
   local msg = "error: " .. tostring(err)
-  -- A direct call has no JS string to escape. The hint only helps a pattern
-  -- written inside a code_execution script, which arrives as a nested call.
-  if ctx and ctx:nested() and msg:find(INVALID_REGEX_SUBSTR, 1, true) then
+  -- A direct call has no JS string to escape; control-char errors already carry their own escaping note.
+  if
+    ctx
+    and ctx:nested()
+    and msg:find(INVALID_REGEX_SUBSTR, 1, true)
+    and not msg:find(CONTROL_CHAR_SUBSTR, 1, true)
+  then
     msg = msg .. INVALID_REGEX_HINT
   end
   return { llm_output = msg, is_error = true }

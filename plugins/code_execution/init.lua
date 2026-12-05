@@ -54,6 +54,10 @@ local JS_GATHER_BRACKET_HINT =
   "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
+local JS_OCTAL_TEMPLATE_HINT =
+  "\n\nHint: JS template literals forbid octal escapes like `\\000`. Use `\\x00`, `String.raw` / `\\\\000`, or single quotes instead."
+local JS_SLEEP_TIMEOUT_HINT =
+  "\n\nHint: `sleep()` counts toward the %ds script execution budget. Do NOT poll files or background tasks in a loop; end your turn so background results wake you automatically."
 local JS_EXISTS_HINT =
   "\n\nHint: Use `fs.existsSync(path)` (or `glob`) to check whether a file exists without throwing."
 local READ_CALL_ERR_PREFIX = "Error: read:"
@@ -70,7 +74,7 @@ local JS_MISSING_GLOBAL_NOTES = {
 local MCP_CALL_ERR_HINT =
   "\n\nHint: Parameter or runtime error in external library '%s'. Please inspect its schema using `%s` before retrying."
 local NON_SCHEMA_MCP_ERR_PATTERNS = {
-  "timed out after %d+ms",
+  "timed out after %d+%s*ms",
   "TimeoutError:",
   "execute%.js:%d+",
   "The page navigated to ",
@@ -415,6 +419,9 @@ local function js_syntax_hints(code, err)
   if not err:find("SyntaxError:", 1, true) then
     return ""
   end
+  if err:find("Octal escape sequences are not allowed", 1, true) then
+    return JS_OCTAL_TEMPLATE_HINT
+  end
   local candidates, err_positions = js_error_location(code, err)
   if not candidates then
     return ""
@@ -641,9 +648,15 @@ end
 local function common_description_parts(batch_disabled, mcp_lib_names)
   local use_prefix = batch_disabled and "Use for parallel/batch calls (the batch tool is disabled; use gather), "
     or "Use for "
-  local concurrency = batch_disabled
-      and "- Concurrency / Batch execution: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot. The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-    or "- Concurrency: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (or `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot."
+  local concurrency_label = batch_disabled and "Concurrency / Batch execution" or "Concurrency"
+  local batch_note = batch_disabled
+      and " The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
+    or ""
+  local concurrency = string.format(
+    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
+    concurrency_label,
+    batch_note
+  )
   local single_call = batch_disabled
       and "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly (batching 2+ independent calls via gather is allowed when batch is disabled)."
     or "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly."
@@ -1149,7 +1162,11 @@ local function handler(input, ctx)
       return cut("cancelled")
     end
     if err:find(TIME_LIMIT_SUBSTR, 1, true) then
-      return cut("timeout")
+      local reply = cut("timeout")
+      if input.code:match("%f[%w_$]sleep%s*%(") then
+        reply.llm_output = reply.llm_output .. JS_SLEEP_TIMEOUT_HINT:format(timeout)
+      end
+      return reply
     end
     if waiting then
       view:clear()

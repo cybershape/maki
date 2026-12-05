@@ -17,7 +17,17 @@ pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES: usize = 500;
 
-const INVALID_REGEX_BACKSPACE_HINT: &str = "pattern contains backspace control character U+0008 (unescaped '\\b' in a JS/JSON string); use String.raw or '\\\\b' for a word boundary";
+const INVALID_REGEX_CTRL_PREFIX: &str = "pattern contains";
+const INVALID_REGEX_ESCAPING_NOTE: &str = "use String.raw or double-escaped '\\\\' (inside JSON tool arguments, backslashes inside String.raw must still be written '\\\\')";
+
+fn control_char_hint(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'\x08' => Some("backspace control character U+0008 (unescaped '\\b' in a JS/JSON string)"),
+        b'\x0c' => Some("form-feed control character U+000C (unescaped '\\f' in a JS/JSON string)"),
+        b'\x0b' => Some("vertical-tab control character U+000B (unescaped '\\v' in a JS string)"),
+        _ => None,
+    }
+}
 
 fn needs_multiline(pattern: &str) -> bool {
     pattern.contains("\\n") || pattern.contains("(?s)") || pattern.contains("(?m)")
@@ -25,12 +35,14 @@ fn needs_multiline(pattern: &str) -> bool {
 
 fn validate_pattern(pattern: &str) -> Result<(), String> {
     for byte in pattern.bytes() {
-        if byte == b'\x08' {
-            return Err(format!("{INVALID_REGEX}: {INVALID_REGEX_BACKSPACE_HINT}"));
+        if let Some(desc) = control_char_hint(byte) {
+            return Err(format!(
+                "{INVALID_REGEX}: {INVALID_REGEX_CTRL_PREFIX} {desc}; {INVALID_REGEX_ESCAPING_NOTE}"
+            ));
         }
         if (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r')) || byte == 0x7f {
             return Err(format!(
-                "{INVALID_REGEX}: pattern contains control character U+{byte:04X}"
+                "{INVALID_REGEX}: {INVALID_REGEX_CTRL_PREFIX} control character U+{byte:04X}"
             ));
         }
     }
@@ -495,23 +507,34 @@ mod tests {
         assert!(grep_search(params).unwrap_err().starts_with(INVALID_REGEX));
     }
 
-    #[test_case("\x08",         true  ; "bare_backspace")]
-    #[test_case("os\x08error",  true  ; "embedded_backspace")]
-    #[test_case("foo\x0cbar",   true  ; "form_feed")]
-    #[test_case("foo\x0bbar",   true  ; "vertical_tab")]
-    #[test_case("foo\\bbar",    false ; "escaped_word_boundary")]
-    #[test_case("foo\tbar",     false ; "literal_tab_allowed")]
-    #[test_case("foo\nbar",     false ; "literal_newline_allowed")]
-    fn validate_pattern_control_chars(pattern: &str, expect_err: bool) {
+    #[test_case("\x08",         Some("U+0008") ; "bare_backspace")]
+    #[test_case("os\x08error",  Some("U+0008") ; "embedded_backspace")]
+    #[test_case("foo\x0cbar",   Some("U+000C") ; "form_feed")]
+    #[test_case("foo\x0bbar",   Some("U+000B") ; "vertical_tab")]
+    #[test_case("foo\x01bar",   Some("U+0001") ; "other_control_char")]
+    #[test_case("foo\\bbar",    None           ; "escaped_word_boundary")]
+    #[test_case("foo\tbar",     None           ; "literal_tab_allowed")]
+    #[test_case("foo\nbar",     None           ; "literal_newline_allowed")]
+    fn validate_pattern_control_chars(pattern: &str, expected_codepoint: Option<&str>) {
         let res = validate_pattern(pattern);
-        assert_eq!(res.is_err(), expect_err);
-        if pattern.contains('\x08') {
-            assert!(res.unwrap_err().contains(INVALID_REGEX_BACKSPACE_HINT));
+        match expected_codepoint {
+            Some(cp) => {
+                let err = res.unwrap_err();
+                assert!(err.starts_with(INVALID_REGEX), "got: {err}");
+                assert!(err.contains(cp), "expected {cp} in: {err}");
+                if matches!(cp, "U+0008" | "U+000C" | "U+000B") {
+                    assert!(
+                        err.contains(INVALID_REGEX_ESCAPING_NOTE),
+                        "expected escaping note in: {err}"
+                    );
+                }
+            }
+            None => assert!(res.is_ok(), "unexpected error: {res:?}"),
         }
     }
 
     #[test]
-    fn grep_rejects_backspace_in_pattern_and_exclude() {
+    fn grep_rejects_control_chars_in_pattern_and_exclude() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "os error\n").unwrap();
         let dir_str = dir.path().to_string_lossy().into_owned();
@@ -522,14 +545,15 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.starts_with(INVALID_REGEX));
-        assert!(err.contains(INVALID_REGEX_BACKSPACE_HINT));
+        assert!(err.contains(INVALID_REGEX_ESCAPING_NOTE));
 
         let count_err = grep_count(&GrepParams {
             path: Some(dir_str.clone()),
-            ..GrepParams::new("os\x08error".into())
+            ..GrepParams::new("foo\x0cbar".into())
         })
         .unwrap_err();
-        assert!(count_err.contains(INVALID_REGEX_BACKSPACE_HINT));
+        assert!(count_err.contains("U+000C"));
+        assert!(count_err.contains(INVALID_REGEX_ESCAPING_NOTE));
 
         let exclude_err = grep_search(GrepParams {
             path: Some(dir_str),
@@ -537,6 +561,6 @@ mod tests {
             ..GrepParams::new(NEEDLE.into())
         })
         .unwrap_err();
-        assert!(exclude_err.contains(INVALID_REGEX_BACKSPACE_HINT));
+        assert!(exclude_err.contains(INVALID_REGEX_ESCAPING_NOTE));
     }
 }

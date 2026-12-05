@@ -1919,6 +1919,11 @@ const BROWSE_ERR_HOOK: &str = r#"maki.api.set_slot("tool.browse__execute.input",
     ; "in_page_execute_js_runtime_error"
 )]
 #[test_case::test_case(
+    "server browse returned error -1: tab: 518086468\n\nError: execute timed out after 12000 ms (pass a larger timeoutMs, or split the work into several calls)",
+    false
+    ; "execute_timeout_with_space_before_ms"
+)]
+#[test_case::test_case(
     "server browse returned error -32602: Invalid params: missing field `code`",
     true
     ; "schema_invalid_params_still_hints"
@@ -2156,5 +2161,82 @@ fn object_key_syntax_hint_precision(code: &str, expect_hint: bool) {
         err.contains(OBJECT_KEY_HINT_SUBSTR),
         expect_hint,
         "unexpected object-key hint state for {code:?}: {err}"
+    );
+}
+
+const OCTAL_TEMPLATE_HINT_SUBSTR: &str = "JS template literals forbid octal escapes";
+const SLEEP_TIMEOUT_HINT_SUBSTR: &str = "counts toward the 1s script execution budget";
+const NESTED_GREP_BALANCED_HINT: &str = "Check balanced parentheses and backslash escapes";
+const NESTED_GREP_ESCAPING_NOTE: &str = "inside JSON tool arguments, backslashes inside String.raw";
+
+#[test]
+fn octal_escape_in_template_string_emits_hint() {
+    let err = run_code(r#"const s = `tr "\000" "\n"`;"#)
+        .expect_err("octal escape in template string must fail");
+    assert!(
+        err.contains("Octal escape sequences are not allowed"),
+        "got: {err}"
+    );
+    assert!(
+        err.contains(OCTAL_TEMPLATE_HINT_SUBSTR),
+        "expected octal template hint, got: {err}"
+    );
+    assert!(
+        !err.contains(GATHER_HINT_SUBSTR),
+        "must not stack gather hint: {err}"
+    );
+}
+
+#[test_case::test_case("await sleep(5000);", true  ; "sleep_polling_timeout_hints")]
+#[test_case::test_case("while (true) {}",    false ; "cpu_loop_timeout_skips_sleep_hint")]
+fn timeout_emits_sleep_hint_only_when_script_calls_sleep(code: &str, expect_hint: bool) {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({ "code": code, "timeout": 1 }),
+    )
+    .expect_err("timed out script must fail");
+    assert!(err.contains("[timed out after 1s"), "got: {err}");
+    assert_eq!(
+        err.contains(SLEEP_TIMEOUT_HINT_SUBSTR),
+        expect_hint,
+        "unexpected sleep timeout hint state for {code:?}: {err}"
+    );
+}
+
+#[test_case::test_case("os\x08error",  Some("U+0008"), false ; "backspace_deduplicates_hint")]
+#[test_case::test_case("foo\x0cbar",   Some("U+000C"), false ; "form_feed_deduplicates_hint")]
+#[test_case::test_case("foo\x0bbar",   Some("U+000B"), false ; "vertical_tab_deduplicates_hint")]
+#[test_case::test_case("(unclosed",    None,           true  ; "regex_syntax_still_gets_lua_hint")]
+fn nested_grep_control_char_hint_does_not_stack_generic_hint(
+    pattern: &str,
+    expected_codepoint: Option<&str>,
+    expect_lua_hint: bool,
+) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let code = format!(
+        "await grep({{ pattern: {} }});",
+        serde_json::to_string(pattern).unwrap()
+    );
+    let err = exec_code(&reg, &ctx, &code).expect_err("invalid nested grep pattern must fail");
+    if let Some(cp) = expected_codepoint {
+        assert!(err.contains(cp), "expected {cp} in: {err}");
+        assert!(
+            err.contains(NESTED_GREP_ESCAPING_NOTE),
+            "expected JSON escaping note in: {err}"
+        );
+    }
+    assert_eq!(
+        err.contains(NESTED_GREP_BALANCED_HINT),
+        expect_lua_hint,
+        "unexpected generic grep hint stacking for {pattern:?}: {err}"
     );
 }
