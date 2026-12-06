@@ -8,11 +8,32 @@ return function(U)
   local simple_import = U.simple_import
   local format_range = U.format_range
   local ranged = U.ranged
-  local extract_fields_truncated = U.extract_fields_truncated
+  local truncated_msg = U.truncated_msg
+  local FIELD_TRUNCATE_THRESHOLD = U.FIELD_TRUNCATE_THRESHOLD
   local format_skeleton = U.format_skeleton
   local SECTION = U.SECTION
-  local CHILD_BRIEF = U.CHILD_BRIEF
-  local CHILD_DETAILED = U.CHILD_DETAILED
+  local CHILD_BRIEF = "brief"
+  local CHILD_DETAILED = "detailed"
+
+  local function extract_fields_truncated(body, source, field_kinds, format_fn)
+    if type(field_kinds) == "string" then
+      field_kinds = { field_kinds }
+    end
+    local fields = {}
+    local total = 0
+    for _, child in ipairs(body:children()) do
+      if table.find(field_kinds, child:type()) then
+        total = total + 1
+        if total <= FIELD_TRUNCATE_THRESHOLD then
+          fields[#fields + 1] = format_fn(child, source)
+        end
+      end
+    end
+    if total > FIELD_TRUNCATE_THRESHOLD then
+      fields[#fields + 1] = truncated_msg(total)
+    end
+    return fields
+  end
 
   local function is_doc_comment(node, source)
     local k = node:type()

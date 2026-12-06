@@ -349,10 +349,18 @@ return function(U)
       return {}
     end
     local root = parser:parse()[1]:root()
-    local ts_extractor = require("lang.typescript")(U)
+    local ts_lang = require("lang.typescript")(U)
+    local queried = U.query_entries(ts_lang, "tsx", masked, root)
+    local next_queried = 1
 
     local entries = {}
     for _, child in ipairs(root:children()) do
+      local _, _, _, _, _, last = child:range(true)
+      local ts_extracted = {}
+      while queried[next_queried] and queried[next_queried].first < last do
+        ts_extracted[#ts_extracted + 1] = queried[next_queried].entry
+        next_queried = next_queried + 1
+      end
       local macro_entry = extract_vue_macro(child, masked)
       if macro_entry then
         entries[#entries + 1] = macro_entry
@@ -363,8 +371,7 @@ return function(U)
             entries[#entries + 1] = e
           end
         else
-          local extracted = ts_extractor.extract_nodes(child, masked, {})
-          for _, e in ipairs(extracted or {}) do
+          for _, e in ipairs(ts_extracted) do
             entries[#entries + 1] = e
           end
         end

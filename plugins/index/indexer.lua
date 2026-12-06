@@ -1029,6 +1029,7 @@ local function query_entries(lang, parser, source, root)
   table.sort(entries, by_first)
   return entries, marked
 end
+U.query_entries = query_entries
 
 local function matching_attrs(attrs, source, words)
   local texts = {}
