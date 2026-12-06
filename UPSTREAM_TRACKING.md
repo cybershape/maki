@@ -10,16 +10,27 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `c840e4a8e069ed1c849d835f5c436b24ace34251`
-  - **Commit date**: `Thu Dec 3 22:26:23 2026 +0200`
-  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `fix(ui): show background task results at 75% opacity, up from 30%`
+  - **Commit SHA**: `4c0dbbb139e30a75c1682a18a54aa2ed0ca2adbb`
+  - **Commit date**: `Sun Dec 6 19:19:00 2026 +0000`
+  - **Commit author**: `Claude <noreply@anthropic.com>`
+  - **Commit message**: `site: cut AI-slop smells from the landing and docs`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `c840e4a8`.
+> `upstream/main` has been synchronized through commit `4c0dbbb1`.
+>
+> Twenty-eight of the 29 commits after `c840e4a8` were cherry-picked (`b1f61719`, `d0cc5caa`, `a740ad3d`, the 24 query-based `index` refactoring commits `159c21b6..04b390cc`, and `4c0dbbb1`), followed by a local fork-compatibility fix (`1539643e`).
+>
+> One commit was skipped because it contradicts fork behavior:
+>
+> - `cf5ea8e3`: adds a `default_tier` option for subagents. This fork removed the `strong`/`medium`/`weak` tier system (`b6990c61`) and rewrote `plugins/task` around Herdr and model combos, so tier defaults were left out.
+>
+> Conflict and fork-compatibility resolutions in `plugins/index`:
+>
+> - `73506036`: resolved `plugins/index/lang/c_sharp.lua` by adding `scopes` (`namespace_declaration`, `file_scoped_namespace_declaration`, `declaration_list`) so C# namespace bodies still recurse into members, and kept both `csharp_block_namespace_members` and `csharp_generics_modifiers_and_alias_imports` in `plugins/index/tests/lang/c_sharp.lua`.
+> - `1539643e`: after `04b390cc` removed the legacy tree-walk helpers from `indexer.lua`, kept local `CHILD_BRIEF` and `extract_fields_truncated` in `plugins/index/lang/fsharp.lua`, exposed `U.query_entries` in `plugins/index/indexer.lua`, and updated `plugins/index/lang/vue.lua` to consume `U.query_entries` for TypeScript items outside Vue macros and Options API blocks.
 >
 > All 3 commits after `4656b319` were cherry-picked: `c86e5446`, `97fda52f`, and `c840e4a8`. In `c840e4a8`, the `NOTICE_DETAIL_DIM` update (`0.7` → `0.25`) was resolved beside this fork's `SCROLL_TO_BOTTOM_CHAR` constant in `maki-ui/src/components/messages/mod.rs`.
 >
