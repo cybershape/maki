@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::{Duration, Instant};
 
 use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
-    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
+    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role, TaskAnswer,
 };
+use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -18,6 +19,7 @@ use super::hook::{AgentHooks, AgentSlot};
 use super::streaming::{
     StreamError, StreamRequest, StreamedResponse, min_output, stream_with_retry,
 };
+use crate::live_session::SessionMailbox;
 use crate::mcp::McpSession;
 use crate::prompt::COMPACTION_USER;
 use crate::tools::hook::Verdict;
@@ -26,7 +28,17 @@ use crate::{
     AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
 };
 
-const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If the summary lists running sub-tasks or background tasks, keep track of them and wait for or coordinate with them rather than duplicating their work. If you learned important project context during this session, consider saving it to memory before it's lost.";
+const ACTIVE_TASKS_HEADER: &str = "Active or unsettled sub-tasks and background tasks at the time of compaction (MUST be listed in the summary with each task's assignment and current progress):";
+const TASK_TOOL: &str = "task";
+const BASH_TOOL: &str = "bash";
+const POWERSHELL_TOOL: &str = "powershell";
+const BATCH_TOOL: &str = "batch";
+const REPORT_PREFIX: &str = "[Report from ";
+const FUNCTIONS_PREFIX: &str = "functions.";
+const MAX_TASK_TEXT_BYTES: usize = 200;
+const MAX_RECEIPT_TEXT_BYTES: usize = 240;
+const MAX_BATCH_CHILD_BYTES: usize = 60;
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
@@ -203,6 +215,261 @@ pub(super) fn continue_message(added: Option<&str>) -> String {
     }
 }
 
+fn compact_preview(text: &str, max_bytes: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_bytes(&normalized, max_bytes)
+}
+
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    normalize(value.get(key).and_then(Value::as_str))
+}
+
+fn format_batch_children(tool_calls: &[Value]) -> String {
+    tool_calls
+        .iter()
+        .map(|entry| {
+            let raw_tool = entry
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let tool = raw_tool.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(raw_tool);
+            let params = entry.get("parameters").unwrap_or(entry);
+            match tool {
+                TASK_TOOL => match (
+                    non_empty_str(params, "name"),
+                    non_empty_str(params, "description"),
+                ) {
+                    (Some(name), Some(desc)) => {
+                        format!(
+                            "{tool}({name}: {})",
+                            compact_preview(desc, MAX_BATCH_CHILD_BYTES)
+                        )
+                    }
+                    (Some(name), None) => format!("{tool}({name})"),
+                    _ => tool.to_owned(),
+                },
+                BASH_TOOL | POWERSHELL_TOOL => match non_empty_str(params, "command") {
+                    Some(cmd) => format!("{tool}({})", compact_preview(cmd, MAX_BATCH_CHILD_BYTES)),
+                    None => tool.to_owned(),
+                },
+                _ => tool.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_active_task_line(
+    id: &str,
+    status: &str,
+    call: Option<(&str, &Value)>,
+    receipt_text: Option<&str>,
+    parts: Option<&Vec<String>>,
+    reports: &HashMap<&str, &str>,
+) -> String {
+    let Some((raw_tool, input)) = call else {
+        let mut line = format!("- [{status}] unknown (id: {id})");
+        if let Some(receipt) = receipt_text.and_then(|t| normalize(Some(t))) {
+            line.push_str(&format!(
+                " — status: {}",
+                compact_preview(receipt, MAX_RECEIPT_TEXT_BYTES)
+            ));
+        }
+        return line;
+    };
+    let tool = raw_tool.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(raw_tool);
+    let mut details = Vec::new();
+    match tool {
+        TASK_TOOL => {
+            let name = non_empty_str(input, "name");
+            if let Some(name) = name {
+                details.push(format!("name: {name}"));
+            }
+            if let Some(kind) = non_empty_str(input, "subagent_type") {
+                details.push(format!("type: {kind}"));
+            }
+            if let Some(desc) = non_empty_str(input, "description") {
+                details.push(format!(
+                    "task: {}",
+                    compact_preview(desc, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Some(after) = input.get("after").and_then(Value::as_array) {
+                let deps: Vec<_> = after.iter().filter_map(|v| normalize(v.as_str())).collect();
+                if !deps.is_empty() {
+                    details.push(format!("after: [{}]", deps.join(", ")));
+                }
+            }
+            if let Some(prompt) = non_empty_str(input, "prompt") {
+                details.push(format!(
+                    "prompt: {}",
+                    compact_preview(prompt, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Some(report) = name.and_then(|n| reports.get(n)) {
+                details.push(format!(
+                    "latest_report: {}",
+                    compact_preview(report, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+        }
+        BASH_TOOL | POWERSHELL_TOOL => {
+            if let Some(reason) = non_empty_str(input, "toolcall_reason")
+                .or_else(|| non_empty_str(input, "description"))
+            {
+                details.push(format!(
+                    "purpose: {}",
+                    compact_preview(reason, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Some(cmd) = non_empty_str(input, "command") {
+                details.push(format!(
+                    "command: {}",
+                    compact_preview(cmd, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Some(workdir) = non_empty_str(input, "workdir") {
+                details.push(format!("workdir: {workdir}"));
+            }
+            if let Some(receipt) = receipt_text.and_then(|t| normalize(Some(t))) {
+                details.push(format!(
+                    "receipt: {}",
+                    compact_preview(receipt, MAX_RECEIPT_TEXT_BYTES)
+                ));
+            }
+        }
+        BATCH_TOOL => {
+            if let Some(calls) = input.get("tool_calls").and_then(Value::as_array) {
+                details.push(format!("calls: [{}]", format_batch_children(calls)));
+            }
+            if let Some(completed) = parts.filter(|p| !p.is_empty()) {
+                details.push(format!("completed_parts: [{}]", completed.join("; ")));
+            }
+        }
+        _ => {
+            if let Some(reason) = non_empty_str(input, "toolcall_reason") {
+                details.push(format!(
+                    "purpose: {}",
+                    compact_preview(reason, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Ok(raw) = serde_json::to_string(input) {
+                details.push(format!(
+                    "input: {}",
+                    compact_preview(&raw, MAX_TASK_TEXT_BYTES)
+                ));
+            }
+            if let Some(receipt) = receipt_text.and_then(|t| normalize(Some(t))) {
+                details.push(format!(
+                    "receipt: {}",
+                    compact_preview(receipt, MAX_RECEIPT_TEXT_BYTES)
+                ));
+            }
+        }
+    }
+    if details.is_empty() {
+        format!("- [{status}] {tool} (id: {id})")
+    } else {
+        format!("- [{status}] {tool} (id: {id}) — {}", details.join(" | "))
+    }
+}
+
+/// Captures unsettled background tasks from the summarized prefix before tool
+/// result collapse can hide dynamic receipts (such as foreground bash calls
+/// moved to background).
+fn active_background_tasks_note(
+    history: &[Message],
+    summarized: usize,
+    session_id: Option<&SessionRef>,
+) -> Option<String> {
+    let prefix = history.get(..summarized).filter(|p| !p.is_empty())?;
+    let settled: HashSet<&str> = history
+        .iter()
+        .filter_map(Message::settles)
+        .map(|s| s.task.as_str())
+        .collect();
+    let outstanding: Option<HashSet<String>> = session_id
+        .and_then(|s| SessionMailbox::open(s.id()).ok())
+        .map(|m| m.outstanding_receipts().into_iter().collect());
+
+    let mut active_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in prefix
+        .iter()
+        .flat_map(|msg| msg.receipts.iter().map(String::as_str))
+    {
+        if !settled.contains(id) && seen.insert(id) {
+            active_ids.push(id);
+        }
+    }
+    if let Some(live) = &outstanding {
+        for (call_id, _, _) in prefix.iter().flat_map(Message::tool_uses) {
+            if live.contains(call_id) && !settled.contains(call_id) && seen.insert(call_id) {
+                active_ids.push(call_id);
+            }
+        }
+    }
+    if active_ids.is_empty() {
+        return None;
+    }
+
+    let tool_uses: HashMap<&str, (&str, &Value)> = prefix
+        .iter()
+        .flat_map(Message::tool_uses)
+        .map(|(id, name, input)| (id, (name, input)))
+        .collect();
+    let receipts: HashMap<&str, &str> = prefix
+        .iter()
+        .flat_map(|msg| &msg.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => Some((tool_use_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut parts: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut reports: HashMap<&str, &str> = HashMap::new();
+    for msg in history {
+        if let Some(TaskAnswer::Part(part)) = &msg.answers
+            && let Some(text) = msg.first_text_content()
+        {
+            let head = text.lines().next().unwrap_or(text).trim_end_matches(':');
+            parts
+                .entry(part.task.as_str())
+                .or_default()
+                .push(compact_preview(head, MAX_BATCH_CHILD_BYTES));
+        }
+        if let Some(text) = msg.first_text_content()
+            && let Some(rest) = text.strip_prefix(REPORT_PREFIX)
+            && let Some((name, body)) = rest.split_once("]\n")
+        {
+            reports.insert(name, body);
+        }
+    }
+
+    let mut lines = Vec::with_capacity(active_ids.len() + 1);
+    lines.push(ACTIVE_TASKS_HEADER.to_owned());
+    for id in active_ids {
+        let status = match &outstanding {
+            Some(live) if live.contains(id) => "running",
+            Some(_) => "pending delivery",
+            None => "unsettled",
+        };
+        lines.push(format_active_task_line(
+            id,
+            status,
+            tool_uses.get(id).copied(),
+            receipts.get(id).copied(),
+            parts.get(id),
+            &reports,
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 pub(super) struct Compacted {
     pub summary: String,
     pub duration: Duration,
@@ -234,13 +501,19 @@ pub(super) async fn compact_history(
     let compact_start = Instant::now();
     event_tx.send(AgentEvent::CompactionStarted)?;
     let summarized = history.len().saturating_sub(carry_len);
+    let active_tasks =
+        active_background_tasks_note(history.as_slice(), summarized, hooks.session_id);
     let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
     remove_orphaned_tool_results(&mut compaction_history);
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
     strip_reasoning_effort(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    compaction_history.push(Message::user(summary_prompt(config, instructions)));
+    let prompt = match active_tasks {
+        Some(note) => format!("{}\n\n{note}", summary_prompt(config, instructions)),
+        None => summary_prompt(config, instructions),
+    };
+    compaction_history.push(Message::user(prompt));
 
     let empty_tools = serde_json::json!([]);
     let mut retried_empty = false;
@@ -757,7 +1030,7 @@ mod tests {
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         ContentBlock, Effort, Message, Model, ProviderEvent, RequestOptions, Role, StopReason,
-        StreamResponse, TokenUsage,
+        StreamResponse, TaskEnd, TaskSettled, TokenUsage,
     };
     use maki_storage::id::{MakiId, SessionRef};
     use serde_json::Value;
@@ -2257,5 +2530,212 @@ mod tests {
         assert!(
             matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
         );
+    }
+
+    const ACTIVE_SUBAGENT_NAME: &str = "Hawk";
+    const ACTIVE_BASH_CMD: &str = "cargo test --workspace";
+    const SUBAGENT_REPORT: &str = "Found two slow queries in db.rs";
+
+    fn receipt_message(id: &str, content: &str) -> Message {
+        Message {
+            role: Role::User,
+            receipts: vec![id.to_owned()],
+            content: vec![ContentBlock::tool_result(id, content, false)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compaction_prompts_require_subtask_and_background_task_summaries() {
+        for prompt in [crate::prompt::COMPACTION_SYSTEM, COMPACTION_USER] {
+            assert!(prompt.contains("sub-tasks"));
+            assert!(prompt.contains("background"));
+            assert!(prompt.contains("subagent"));
+            assert!(prompt.contains("bash"));
+            assert!(prompt.contains("progress"));
+        }
+        assert!(COMPACTION_USER.contains("## Sub-tasks / Background tasks"));
+    }
+
+    #[test]
+    fn active_background_tasks_note_none_when_empty_or_all_settled() {
+        assert!(active_background_tasks_note(&[], 0, None).is_none());
+
+        let settled_in_tail = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    "call-1",
+                    "bash",
+                    json!({ "command": ACTIVE_BASH_CMD, "background": true }),
+                )],
+                ..Default::default()
+            },
+            receipt_message("call-1", "Running in the background."),
+            Message {
+                answers: Some(TaskAnswer::Settles(TaskSettled {
+                    task: "call-1".into(),
+                    end: TaskEnd::Finished,
+                })),
+                ..Message::observation("Background bash call-1 finished:\n\nok".into())
+            },
+        ];
+        assert!(active_background_tasks_note(&settled_in_tail, 2, None).is_none());
+    }
+
+    #[test]
+    fn active_background_tasks_note_lists_subagent_bash_and_batch_progress() {
+        let session = MakiId::generate();
+        let mailbox = SessionMailbox::register(session);
+        assert!(mailbox.track("call-task"));
+        assert!(mailbox.track("call-bash"));
+        // Simulate a task that finished in the mailbox whose notice is not yet in history.
+        assert!(mailbox.track("call-batch"));
+        mailbox.settle("call-batch", None);
+
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::tool_use(
+                        "call-task",
+                        "task",
+                        json!({
+                            "name": ACTIVE_SUBAGENT_NAME,
+                            "subagent_type": "research",
+                            "description": "Audit db queries",
+                            "after": ["Seed"],
+                            "prompt": "Inspect db.rs for N+1 queries",
+                        }),
+                    ),
+                    ContentBlock::tool_use(
+                        "call-bash",
+                        "bash",
+                        json!({
+                            "command": ACTIVE_BASH_CMD,
+                            "workdir": "/repo",
+                            "toolcall_reason": "Run full test suite",
+                        }),
+                    ),
+                    ContentBlock::tool_use(
+                        "call-batch",
+                        "batch",
+                        json!({
+                            "tool_calls": [
+                                { "tool": "task", "parameters": { "name": "Finch", "description": "Check API" } },
+                                { "tool": "bash", "parameters": { "command": "cargo clippy" } },
+                            ]
+                        }),
+                    ),
+                    ContentBlock::tool_use(
+                        "call-done",
+                        "task",
+                        json!({ "name": "DoneTask", "description": "Already done", "prompt": "noop" }),
+                    ),
+                ],
+                ..Default::default()
+            },
+            receipt_message("call-task", "Subagent Hawk"),
+            receipt_message(
+                "call-bash",
+                "Moved to the background by the user (task call-bash).",
+            ),
+            receipt_message("call-batch", "Still running in the background"),
+            receipt_message("call-done", "Subagent DoneTask"),
+            Message::observation(format!(
+                "[Report from {ACTIVE_SUBAGENT_NAME}]\n{SUBAGENT_REPORT}"
+            )),
+            Message {
+                answers: Some(TaskAnswer::Part(TaskSettled {
+                    task: "call-batch".into(),
+                    end: TaskEnd::Finished,
+                })),
+                ..Message::observation(
+                    "Background task call-batch (Finch) finished:\n\nall good".into(),
+                )
+            },
+            Message {
+                answers: Some(TaskAnswer::Settles(TaskSettled {
+                    task: "call-done".into(),
+                    end: TaskEnd::Finished,
+                })),
+                ..Message::observation(
+                    "Background task call-done (DoneTask) finished:\n\ndone".into(),
+                )
+            },
+        ];
+
+        let session_ref = SessionRef::from_id(session);
+        let note = active_background_tasks_note(&history, history.len(), Some(&session_ref))
+            .expect("expected active background tasks note");
+
+        assert!(note.contains("[running] task (id: call-task)"));
+        assert!(note.contains(ACTIVE_SUBAGENT_NAME));
+        assert!(note.contains("Audit db queries"));
+        assert!(note.contains("after: [Seed]"));
+        assert!(note.contains(SUBAGENT_REPORT));
+
+        assert!(note.contains("[running] bash (id: call-bash)"));
+        assert!(note.contains(ACTIVE_BASH_CMD));
+        assert!(note.contains("Run full test suite"));
+        assert!(note.contains("Moved to the background by the user"));
+
+        assert!(note.contains("[pending delivery] batch (id: call-batch)"));
+        assert!(note.contains("task(Finch: Check API)"));
+        assert!(note.contains("bash(cargo clippy)"));
+        assert!(note.contains("completed_parts: [Background task call-batch (Finch) finished]"));
+
+        assert!(!note.contains("DoneTask"));
+    }
+
+    #[tokio::test]
+    async fn compact_history_preserves_collapsed_active_task_context_in_prompt() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let tail_filler = "x".repeat(RECENT_TOOL_RESULT_BUDGET - 10);
+        let mut history = History::new(vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    "bg-bash",
+                    "bash",
+                    json!({ "command": ACTIVE_BASH_CMD }),
+                )],
+                ..Default::default()
+            },
+            receipt_message(
+                "bg-bash",
+                "Moved to the background by the user (task bg-bash).",
+            ),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use("big-read", "read", json!({}))],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("big-read", tail_filler, false)],
+                ..Default::default()
+            },
+        ]);
+
+        summarize_history(&provider, &mut history, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        let summary_request = &requests[0];
+        let collapsed_receipt = summary_request[1]
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(collapsed_receipt, TOOL_RESULT_PLACEHOLDER);
+
+        let prompt = summary_request.last().unwrap().user_text().unwrap();
+        assert!(prompt.starts_with(COMPACTION_USER));
+        assert!(prompt.contains("[unsettled] bash (id: bg-bash)"));
+        assert!(prompt.contains(ACTIVE_BASH_CMD));
+        assert!(prompt.contains("Moved to the background by the user"));
     }
 }
