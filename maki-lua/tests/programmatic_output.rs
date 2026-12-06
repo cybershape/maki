@@ -20,13 +20,13 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolContext, ToolRegistry};
 use maki_agent::{AgentEvent, AgentMode, EventSender};
 use maki_config::{
-    DEFAULT_BUILTINS, Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig,
-    ProjectConfig, ToolKey,
+    Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig, ProjectConfig,
+    ToolKey, DEFAULT_BUILTINS,
 };
 use maki_lua::test_support::runtime;
-use maki_lua::{PluginHost, set_allowed_private_hosts};
+use maki_lua::{set_allowed_private_hosts, PluginHost};
 use maki_storage::id::SessionRef;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 
 const TOOLS: &[&str] = &[
@@ -287,29 +287,36 @@ fn grep_tells_the_model_which_lines_it_cut() {
     assert!(model_output.ends_with(GREP_NOTE_ONE_CUT), "{model_output}");
 }
 
-#[test_case::test_case(3, 1, GREP_NOTE_TWO_LEFT ; "plural")]
-#[test_case::test_case(2, 1, GREP_NOTE_ONE_LEFT ; "singular")]
-#[test_case::test_case(3, 0, GREP_NOTE_TWO_LEFT ; "zero_limit_still_shows_one")]
-fn grep_tells_the_model_what_the_limit_cut(files: usize, limit: i64, expected: &str) {
+#[test_case::test_case(3, 1, "glob", GREP_NOTE_TWO_LEFT ; "plural")]
+#[test_case::test_case(2, 1, "glob", GREP_NOTE_ONE_LEFT ; "singular")]
+#[test_case::test_case(3, 0, "glob", GREP_NOTE_TWO_LEFT ; "zero_limit_still_shows_one")]
+#[test_case::test_case(2, 1, "include", GREP_NOTE_ONE_LEFT ; "include_alias")]
+fn grep_tells_the_model_what_the_limit_cut(
+    files: usize,
+    limit: i64,
+    glob_key: &str,
+    expected: &str,
+) {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     for name in &GREP_FILES[..files] {
         fs::write(dir.path().join(name), "needle\n").unwrap();
     }
     let input = json!({ "pattern": "needle", "path": dir.path(),
-        "include": "*.{rs,toml,md}", "limit": limit });
+        glob_key: "*.{rs,toml,md}", "limit": limit });
     let model_output = run(&ctx, "grep", input).unwrap();
     assert!(model_output.ends_with(expected), "{model_output}");
 }
 
-#[test_case::test_case(false, "needle one" ; "lines")]
-#[test_case::test_case(true, GREP_COUNT_EXCLUDED_TOTAL ; "count")]
-fn grep_exclude_drops_matching_lines(count: bool, expected: &str) {
+#[test_case::test_case(false, "exclude_lines", "needle one" ; "lines")]
+#[test_case::test_case(true, "exclude_lines", GREP_COUNT_EXCLUDED_TOTAL ; "count")]
+#[test_case::test_case(false, "exclude", "needle one" ; "exclude_alias")]
+fn grep_exclude_drops_matching_lines(count: bool, exclude_key: &str, expected: &str) {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.rs"), "needle one\n// needle two\n").unwrap();
     let input = json!({ "pattern": "needle", "path": dir.path(),
-        "exclude": r"^\s*//", "count": count });
+        exclude_key: r"^\s*//", "count": count });
     let model_output = run(&ctx, "grep", input).unwrap();
     assert!(model_output.contains(expected), "{model_output}");
     assert!(!model_output.contains("two"), "{model_output}");
@@ -404,15 +411,13 @@ fn script_glob_preserves_all_results_beyond_compact_limit() {
         dir.path().to_str().unwrap()
     );
     assert_eq!(script(&ctx, &code).unwrap().trim(), count.to_string());
-    assert!(
-        run(
-            &ctx,
-            "glob",
-            json!({ "pattern": "*.txt", "path": dir.path() })
-        )
-        .unwrap()
-        .contains("[truncated")
-    );
+    assert!(run(
+        &ctx,
+        "glob",
+        json!({ "pattern": "*.txt", "path": dir.path() })
+    )
+    .unwrap()
+    .contains("[truncated"));
     ctx.config.max_output_lines = count;
     ctx.config.max_output_bytes = count * MODEL_BYTES;
     let compact = run(

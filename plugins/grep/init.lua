@@ -15,8 +15,27 @@ local MAX_PER_CALL_LIMIT = 1000
 local DIM_FACTOR = 0.3
 local INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local CONTROL_CHAR_SUBSTR = "pattern contains"
+local EXCLUDE_LINES_ERR_SUBSTR = "in exclude_lines"
+local DELIMITER_ERR_SUBSTRS = {
+  "unclosed group",
+  "unopened group",
+  "unclosed character class",
+  "unclosed counted repetition",
+  "repetition quantifier expects a valid decimal",
+}
 local INVALID_REGEX_HINT =
   "\n\nHint: Check balanced parentheses and backslash escapes (in JS strings, escape backslashes as `\\\\` or use `String.raw` template literals)."
+local DELIMITER_REGEX_HINT =
+  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(`; use `String.raw` (e.g. ``String.raw`foo\\(|bar\\{` ``) or double-escape `\\\\(`."
+
+local function has_delimiter_error(msg)
+  for _, substr in ipairs(DELIMITER_ERR_SUBSTRS) do
+    if msg:find(substr, 1, true) then
+      return true
+    end
+  end
+  return false
+end
 
 local function plural(n, word)
   return n == 1 and word or word .. "s"
@@ -24,14 +43,15 @@ end
 
 local function grep_error(err, ctx)
   local msg = "error: " .. tostring(err)
-  -- A direct call has no JS string to escape; control-char errors already carry their own escaping note.
+  -- A direct call has no JS string to escape; control-char and exclude_lines errors carry their own guidance.
   if
     ctx
     and ctx:nested()
     and msg:find(INVALID_REGEX_SUBSTR, 1, true)
     and not msg:find(CONTROL_CHAR_SUBSTR, 1, true)
+    and not msg:find(EXCLUDE_LINES_ERR_SUBSTR, 1, true)
   then
-    msg = msg .. INVALID_REGEX_HINT
+    msg = msg .. (has_delimiter_error(msg) and DELIMITER_REGEX_HINT or INVALID_REGEX_HINT)
   end
   return { llm_output = msg, is_error = true }
 end
@@ -253,7 +273,7 @@ maki.api.register_tool({
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. Do NOT double-escape (e.g. `\[` not `\\[`).
+- Do NOT wrap the pattern in quotes. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` JS strings use `String.raw` (e.g. ``String.raw`foo\(` ``) so JS does not strip `\`.
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
   schema = {
@@ -261,14 +281,15 @@ maki.api.register_tool({
     properties = {
       pattern = { type = "string", description = "Regex pattern", required = true },
       path = { type = "string", description = "Directory to search in (default: cwd)" },
-      include = {
+      glob = {
         type = "string",
         description = "File glob filter (e.g. *.c, or !**/tests/** to leave files out)",
-        alias = "glob",
+        alias = "include",
       },
-      exclude = {
+      exclude_lines = {
         type = "string",
         description = "Regex; skip matching lines that also match it (e.g. ^\\s*//)",
+        alias = "exclude",
       },
       context_before = { type = "integer", description = "Context lines before match" },
       context_after = { type = "integer", description = "Context lines after match" },
@@ -281,8 +302,9 @@ maki.api.register_tool({
     local buf = maki.ui.buf()
     local pattern = (input.pattern or ""):gsub('"$', "")
     local spans = { { pattern, "tool" } }
-    if input.include then
-      spans[#spans + 1] = { " [" .. input.include .. "]", "dim" }
+    local glob = input.glob or input.include
+    if glob then
+      spans[#spans + 1] = { " [" .. glob .. "]", "dim" }
     end
     if input.path then
       spans[#spans + 1] = { " " .. shorten_path(input.path), "path" }
@@ -305,11 +327,13 @@ maki.api.register_tool({
       return { llm_output = "error: pattern is required", is_error = true }
     end
 
+    local glob = input.glob or input.include
+    local exclude_lines = input.exclude_lines or input.exclude
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
     if input.count then
       local counts, count_err =
-        maki.fs.grep_count(pattern, { path = input.path, include = input.include, exclude = input.exclude })
+        maki.fs.grep_count(pattern, { path = input.path, include = glob, exclude = exclude_lines })
       if not counts then
         return grep_error(count_err, ctx)
       end
@@ -326,8 +350,8 @@ maki.api.register_tool({
 
     local entries, err, omitted = maki.fs.grep(pattern, {
       path = input.path,
-      include = input.include,
-      exclude = input.exclude,
+      include = glob,
+      exclude = exclude_lines,
       context_before = input.context_before or 0,
       context_after = input.context_after or 0,
       limit = limit,

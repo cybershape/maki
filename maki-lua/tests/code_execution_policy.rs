@@ -2167,6 +2167,8 @@ fn object_key_syntax_hint_precision(code: &str, expect_hint: bool) {
 const OCTAL_TEMPLATE_HINT_SUBSTR: &str = "JS template literals forbid octal escapes";
 const SLEEP_TIMEOUT_HINT_SUBSTR: &str = "counts toward the 1s script execution budget";
 const NESTED_GREP_BALANCED_HINT: &str = "Check balanced parentheses and backslash escapes";
+const NESTED_GREP_DELIMITER_HINT: &str = "silently stripped to `(`";
+const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
 const NESTED_GREP_ESCAPING_NOTE: &str = "inside JSON tool arguments, backslashes inside String.raw";
 
 #[test]
@@ -2238,5 +2240,52 @@ fn nested_grep_control_char_hint_does_not_stack_generic_hint(
         err.contains(NESTED_GREP_BALANCED_HINT),
         expect_lua_hint,
         "unexpected generic grep hint stacking for {pattern:?}: {err}"
+    );
+}
+
+#[test_case::test_case("watch(|flush", true ; "unclosed_paren_gets_delimiter_hint")]
+#[test_case::test_case("Knowledge{", true ; "unclosed_brace_gets_delimiter_hint")]
+#[test_case::test_case("methods: []", true ; "unclosed_bracket_gets_delimiter_hint")]
+#[test_case::test_case("foo)", true ; "unopened_paren_gets_delimiter_hint")]
+#[test_case::test_case("*foo", false ; "other_regex_error_keeps_generic_hint")]
+fn nested_grep_delimiter_hint_targets_literal_brackets(pattern: &str, expect_delimiter_hint: bool) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let code = format!(
+        "await grep({{ pattern: {} }});",
+        serde_json::to_string(pattern).unwrap()
+    );
+    let err = exec_code(&reg, &ctx, &code).expect_err("invalid nested grep pattern must fail");
+    assert!(
+        err.contains(NESTED_GREP_BALANCED_HINT),
+        "expected base hint in: {err}"
+    );
+    assert_eq!(
+        err.contains(NESTED_GREP_DELIMITER_HINT),
+        expect_delimiter_hint,
+        "unexpected delimiter hint for {pattern:?}: {err}"
+    );
+}
+
+#[test]
+fn nested_grep_exclude_lines_error_skips_generic_hint() {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(
+        &reg,
+        &ctx,
+        "await grep({ pattern: 'needle', exclude_lines: '*.test.ts' });",
+    )
+    .expect_err("glob in exclude_lines must fail");
+    assert!(err.contains(NESTED_GREP_EXCLUDE_HINT), "got: {err}");
+    assert!(
+        !err.contains(NESTED_GREP_BALANCED_HINT),
+        "exclude_lines error should not stack pattern escaping hint: {err}"
     );
 }

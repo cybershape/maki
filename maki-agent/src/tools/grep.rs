@@ -14,6 +14,7 @@ use tracing::debug;
 use super::{mtime, resolve_search_path, truncate_bytes, walk_builder};
 
 pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
+const INVALID_EXCLUDE_PREFIX: &str = "invalid regex pattern in exclude_lines (filters line content, not file paths; to exclude files use glob: '!*.ext'):";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES: usize = 500;
 
@@ -135,7 +136,7 @@ fn search_files<T: Send>(
         .as_deref()
         .map(Regex::new)
         .transpose()
-        .map_err(|e| format!("{INVALID_REGEX}: {e}"))?;
+        .map_err(|e| format!("{INVALID_EXCLUDE_PREFIX} {e}"))?;
 
     let patterns: Vec<&str> = params.include.as_deref().into_iter().collect();
     let walker = walk_builder(&search_path, &patterns)?;
@@ -498,13 +499,15 @@ mod tests {
         assert_eq!(groups, expected);
     }
 
-    #[test]
-    fn invalid_exclude_is_reported() {
+    #[test_case("(" ; "unclosed_group")]
+    #[test_case("*.test.ts" ; "glob_passed_to_exclude")]
+    fn invalid_exclude_is_reported(exclude: &str) {
         let params = GrepParams {
-            exclude: Some("(".into()),
+            exclude: Some(exclude.into()),
             ..GrepParams::new(NEEDLE.into())
         };
-        assert!(grep_search(params).unwrap_err().starts_with(INVALID_REGEX));
+        let err = grep_search(params).unwrap_err();
+        assert!(err.starts_with(INVALID_EXCLUDE_PREFIX), "got: {err}");
     }
 
     #[test_case("\x08",         Some("U+0008") ; "bare_backspace")]

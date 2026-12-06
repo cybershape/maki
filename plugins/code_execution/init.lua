@@ -685,7 +685,7 @@ Purpose:
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
 - All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- Preserve regex backslashes in nested grep calls with String.raw, e.g. ``grep({ pattern: String.raw`foo\(` })`` to find `foo(`.
+- Preserve regex backslashes in nested grep calls with String.raw, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
 - Tool results are complete. Only what you print/return is capped.
 %s
 - Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
@@ -715,8 +715,8 @@ local schema = {
 local examples = {
   {
     code = [[const [definitions, callers] = await gather(
-  grep({ pattern: String.raw`fn parse_config\(`, include: '*.rs', limit: 5 }),
-  grep({ pattern: String.raw`parse_config\(`, include: '*test*.rs', limit: 5 })
+  grep({ pattern: String.raw`fn parse_config\(`, glob: '*.rs', limit: 5 }),
+  grep({ pattern: String.raw`parse_config\(`, glob: '*test*.rs', limit: 5 })
 );
 console.log(definitions, callers);]],
   },

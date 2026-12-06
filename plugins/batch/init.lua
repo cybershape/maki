@@ -103,7 +103,7 @@ local examples = {
   {
     tool_calls = {
       { tool = "glob", parameters = { pattern = "src/**/*.ts" } },
-      { tool = "grep", parameters = { pattern = "import", include = "*.ts" } },
+      { tool = "grep", parameters = { pattern = "import", glob = "*.ts" } },
       { tool = "index", parameters = { path = "/project/index.ts" } },
     },
   },
