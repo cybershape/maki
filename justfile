@@ -25,6 +25,9 @@ test *ARGS:
 lint:
     cargo clippy --all --all-targets -- -D warnings
 
+check-clippy-allowlist:
+    scripts/check_clippy_allowlist.sh
+
 # Narrow it down, e.g. `just bench -p maki-ui --bench input`.
 bench *ARGS:
     cargo bench {{ARGS}}
