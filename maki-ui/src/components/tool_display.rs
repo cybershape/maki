@@ -75,7 +75,7 @@ const SCOPE_BOX_ML: &str = "├";
 const SCOPE_BOX_MR: &str = "┤";
 const SCOPE_BOX_BL: &str = "╰";
 const SCOPE_BOX_BR: &str = "╯";
-const SCOPE_LABEL_PREFIX: &str = "scope: ";
+const SCOPE_LABEL: &str = "Scope";
 const MIN_SCOPE_TITLE_WIDTH: usize = 8;
 
 pub struct RoleStyle {
@@ -189,7 +189,7 @@ fn build_scope_top_border(
     let t = theme::current();
     let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
     let tail_w = tail.width();
-    let fixed_left_w = SCOPE_BOX_TL.width() + SCOPE_LABEL_PREFIX.width();
+    let fixed_left_w = SCOPE_BOX_TL.width() + SCOPE_LABEL.width() + ANNOTATION_SEP.width();
     let avail_for_title = total_w
         .saturating_sub(fixed_left_w + right_w + tail_w + 1)
         .max(MIN_SCOPE_TITLE_WIDTH);
@@ -198,8 +198,9 @@ fn build_scope_top_border(
 
     let mut spans = vec![
         Span::styled(SCOPE_BOX_TL, t.horizontal_rule),
-        Span::styled(SCOPE_LABEL_PREFIX, t.tool_dim),
-        Span::styled(format!("{shown_title} "), t.panel_title),
+        Span::styled(SCOPE_LABEL, t.panel_title),
+        Span::styled(ANNOTATION_SEP, t.tool_dim),
+        Span::styled(format!("{shown_title} "), t.assistant),
     ];
 
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();

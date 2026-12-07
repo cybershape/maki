@@ -5808,7 +5808,7 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     let open_rows = rows_at(&mut panel);
     let open_top = open_rows
         .iter()
-        .find(|r| r.starts_with("╭─ scope: run parser tests"))
+        .find(|r| r.starts_with("╭─ Scope · run parser tests"))
         .expect("open scope top border");
     assert!(open_top.ends_with("─╮"), "{open_top:?}");
     assert!(
@@ -5855,7 +5855,7 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     let closed_rows = rows_at(&mut panel);
     let closed_top = closed_rows
         .iter()
-        .find(|r| r.starts_with("╭─ scope: run parser tests"))
+        .find(|r| r.starts_with("╭─ Scope · run parser tests"))
         .expect("closed scope top border");
     assert!(closed_top.ends_with("─╮"), "{closed_top:?}");
     assert!(
@@ -5887,10 +5887,20 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
         "expected closed bottom border: {closed_rows:?}"
     );
 
-    let div_row = buffer_text(&render(&mut panel, width, height))
+    let closed_term = render(&mut panel, width, height);
+    let div_row = buffer_text(&closed_term)
         .lines()
-        .position(|r| r.contains("scope: run parser tests"))
+        .position(|r| r.contains("Scope · run parser tests"))
         .unwrap() as u16;
+    let buf = closed_term.backend().buffer();
+    let t = theme::current();
+    let row_cells: Vec<_> = (0..width).map(|x| &buf[(x, div_row)]).collect();
+    let scope_x = (0..width)
+        .find(|&x| buf[(x, div_row)].symbol() == "S")
+        .expect("Scope cell");
+    let goal_x = (scope_x + "Scope · ".len() as u16) as usize;
+    assert_eq!(row_cells[scope_x as usize].fg, t.panel_title.fg.unwrap());
+    assert_eq!(row_cells[goal_x].fg, t.assistant.fg.unwrap());
     assert_eq!(panel.handle_click(div_row, 0, area), ClickOutcome::None);
     assert!(
         rows_at(&mut panel)
