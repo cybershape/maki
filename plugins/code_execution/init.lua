@@ -47,7 +47,7 @@ local JS_WORKFLOW_TOOLS_NOTE =
 local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
-  "\n\nHint: ES module `import` statements are not supported in script mode. Built-ins (`fs`, `path`, `process`, `env`, `gather`, `sleep`), tools, and external libraries are already pre-bound globals; use them directly without importing."
+  "\n\nHint: ES module `import` statements are not supported in script mode. Built-ins (`vars`, `fs`, `path`, `process`, `env`, `gather`, `sleep`), tools, and external libraries are already pre-bound globals; use them directly without importing."
 local JS_OBJECT_KEY_HINT =
   '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
 local JS_GATHER_BRACKET_HINT =
@@ -55,7 +55,7 @@ local JS_GATHER_BRACKET_HINT =
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_STRING_QUOTE_HINT =
-  "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Use backticks (`` `...` ``), escape inner quotes, or call the `bash` tool directly."
+  "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Pass complex commands/strings via the `vars` parameter (`vars.cmd`), use backticks (`` `...` ``), or call the `bash` tool directly."
 local JS_OCTAL_TEMPLATE_HINT =
   "\n\nHint: JS template literals forbid octal escapes like `\\000`. Use `\\x00`, `String.raw` / `\\\\000`, or single quotes instead."
 local JS_SLEEP_TIMEOUT_HINT =
@@ -65,7 +65,7 @@ local JS_EXISTS_HINT =
 local JS_BROWSE_DEAD_TAB_HINT =
   "\n\nHint: That browser tab is closed or detached; do not retry the same `tab` ID. Call `browse.tabs({ action: 'list' })` or `browse.tabs({ action: 'new', url })` to get a live tab."
 local JS_BROWSE_NEWLINE_HINT =
-  "\n\nHint: Outer JS expanded `\\n` into a literal newline inside the `browse.execute` string. Use `String.fromCharCode(10)` or `String.raw` (or `\\\\n` inside normal JS strings) instead."
+  "\n\nHint: Outer JS expanded `\\n` into a literal newline inside the `browse.execute` string. Pass the script via `vars` (`vars.script`), use `String.fromCharCode(10)`, or use `String.raw` (or `\\\\n` inside normal JS strings) instead."
 local BROWSE_ERR_MARKER = "browse__"
 local BROWSE_DEAD_TAB_PATTERNS = {
   "Detached while handling command",
@@ -766,6 +766,16 @@ end
 -- One body builder for every path (start preview, handler, restore), so the
 -- script renders the same no matter which lifecycle callbacks ran. The
 -- header is always rebuilt from scratch; nothing mutates existing lines.
+local function body_source(input)
+  if type(input.vars) == "table" and next(input.vars) ~= nil then
+    local vars_json = maki.json.encode(input.vars)
+    if vars_json then
+      return "const vars = " .. vars_json .. ";\n" .. input.code
+    end
+  end
+  return input.code
+end
+
 local function build_body(ctx, code)
   local lines = maki.split(code:gsub("\n+$", ""), "\n")
   local hl
@@ -848,10 +858,10 @@ Purpose:
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
 - All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\` and wrap nested patterns in `String.raw` so JS keeps backslashes, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
+- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\` and wrap nested patterns in `String.raw` (or pass them via `vars`, e.g. `vars.pat`) so JS keeps backslashes, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
 - Tool results are complete. Only what you print/return is capped.
 %s
-- Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
+- Built-in globals (no import needed): `vars` (optional JSON object from the tool's `vars` parameter, `{}` when omitted — pass complex regexes, shell commands, or multiline strings here to avoid nested JS escaping), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
 - Fresh sandbox each run: no state persists between executions.
 %s
 - NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
@@ -867,6 +877,10 @@ local schema = {
     code = {
       type = "string",
       description = "JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`.",
+    },
+    vars = {
+      type = "object",
+      description = "Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS string escaping.",
     },
     timeout = {
       type = "integer",
@@ -1022,7 +1036,7 @@ end
 -- awaited inline: an async task from here could outlive ToolDone on fast
 -- auto-allowed runs and bake a stale script-only snapshot.
 local function start(input, ctx)
-  local buf, _, highlight = build_body(ctx, input.code)
+  local buf, _, highlight = build_body(ctx, body_source(input))
   ctx:live_buf(buf)
   highlight()
 end
@@ -1135,7 +1149,7 @@ local function handler(input, ctx)
   local started_at = os.time()
   local timeout = input.timeout or opts.timeout_secs
 
-  local buf, view, highlight = build_body(ctx, input.code)
+  local buf, view, highlight = build_body(ctx, body_source(input))
   ctx:live_buf(buf)
   maki.async.run(highlight)
 
@@ -1264,6 +1278,22 @@ local function handler(input, ctx)
   end
 
   local preamble_parts = {}
+  if input.vars ~= nil then
+    if type(input.vars) ~= "table" then
+      return { llm_output = "error: vars must be an object", is_error = true }
+    end
+    local vars_json, enc_err = maki.json.encode(input.vars)
+    if not vars_json then
+      return { llm_output = "error: invalid vars: " .. tostring(enc_err), is_error = true }
+    end
+    local vars_literal, lit_err = maki.json.encode(vars_json)
+    if not vars_literal then
+      return { llm_output = "error: invalid vars: " .. tostring(lit_err), is_error = true }
+    end
+    table.insert(preamble_parts, string.format("globalThis.vars = JSON.parse(%s);\n", vars_literal))
+  else
+    table.insert(preamble_parts, "globalThis.vars = {};\n")
+  end
   local libs = maki.agent.mcp_libraries(ctx)
   if libs and #libs > 0 then
     local ns_lines = {}
@@ -1384,11 +1414,14 @@ end
 
 local function header(input)
   local lines = select(2, input.code:gsub("\n", "\n")) + 1
+  if type(input.vars) == "table" and next(input.vars) ~= nil then
+    return lines .. " lines · vars"
+  end
   return lines .. " lines"
 end
 
 local function restore(input, output, is_error, ctx)
-  local buf, view, highlight = build_body(ctx, input.code)
+  local buf, view, highlight = build_body(ctx, body_source(input))
   local st = ctx:state()
   if st and type(st.calls) == "table" then
     for _, record in ipairs(st.calls) do

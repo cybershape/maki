@@ -1505,6 +1505,10 @@ fn describe_names_the_js_sandbox_and_signatures() {
         "concurrency example should use String.raw for grep: {desc}"
     );
     assert!(
+        desc.contains("`vars`"),
+        "JS description should advertise built-in vars global: {desc}"
+    );
+    assert!(
         !desc.contains("Monty sandbox"),
         "JS description must not mention Monty sandbox"
     );
@@ -2419,6 +2423,138 @@ fn browse_runtime_errors_emit_targeted_hints_without_mcp_hint(
         !err.contains(STRING_QUOTE_HINT_SUBSTR),
         "runtime browse error must not trigger JS syntax hint: {err}"
     );
+}
+
+#[test]
+fn vars_binds_payload_without_js_escaping_or_line_shift() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let out = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": {
+                "pat": r"foo\(|bar\{",
+                "cmd": "python3 -c 'import sys'\n\"AGENTS.md\"",
+                "items": ["a", "b"],
+                "nul": "x\0y",
+                "__proto__": "safe",
+                "empty": null,
+            },
+            "code": r#"
+                return JSON.stringify({
+                    pat: vars.pat,
+                    cmd: vars.cmd,
+                    second: vars.items[1],
+                    nulLen: vars.nul.length,
+                    nulMid: vars.nul.charCodeAt(1),
+                    protoOwn: Object.prototype.hasOwnProperty.call(vars, "__proto__"),
+                    protoVal: vars["__proto__"],
+                    emptyUndefined: vars.empty === undefined,
+                });
+            "#,
+        }),
+    )
+    .expect("vars script should succeed");
+
+    let json_line = out
+        .strip_prefix("return: ")
+        .and_then(|s| serde_json::from_str::<String>(s.trim()).ok())
+        .expect("return line should be a JSON string");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_line).expect("inner return JSON should parse");
+    assert_eq!(parsed["pat"], r"foo\(|bar\{");
+    assert_eq!(parsed["cmd"], "python3 -c 'import sys'\n\"AGENTS.md\"");
+    assert_eq!(parsed["second"], "b");
+    assert_eq!(parsed["nulLen"], 3);
+    assert_eq!(parsed["nulMid"], 0);
+    assert_eq!(parsed["protoOwn"], true);
+    assert_eq!(parsed["protoVal"], "safe");
+    assert_eq!(parsed["emptyUndefined"], true);
+
+    let err = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "cmd": "line1\nline2" },
+            "code": "boom_on_line_1();",
+        }),
+    )
+    .expect_err("error should report user line 1");
+    assert!(
+        err.contains("agent.js:1:"),
+        "vars preamble must not shift user line numbers: {err}"
+    );
+}
+
+#[test]
+fn vars_defaults_to_empty_object_and_can_be_shadowed() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let empty = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({ "code": "return JSON.stringify(vars);" }),
+    )
+    .expect("omitted vars should default to empty object");
+    assert!(empty.contains(r#""{}""#), "got: {empty}");
+
+    let shadowed = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "x": 1 },
+            "code": "const vars = 42; return vars;",
+        }),
+    )
+    .expect("local const vars should shadow globalThis.vars");
+    assert!(shadowed.contains("return: 42"), "got: {shadowed}");
+}
+
+#[test]
+fn vars_passes_regex_patterns_to_nested_grep_without_string_raw() {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "fn parse_config() {}\n").unwrap();
+
+    let out = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": {
+                "pat": r"fn parse_config\(",
+                "dir": dir.path().to_string_lossy(),
+            },
+            "code": "return await grep({ pattern: vars.pat, path: vars.dir });",
+        }),
+    )
+    .expect("nested grep with vars pattern must succeed");
+    assert!(out.contains("fn parse_config()"), "got: {out}");
+}
+
+#[test_case::test_case(serde_json::json!(["not", "an", "object"]) ; "array_rejected")]
+#[test_case::test_case(serde_json::json!("not_json_object") ; "plain_string_rejected")]
+fn vars_rejects_non_object_values(bad_vars: serde_json::Value) {
+    let (reg, _host) = setup();
+    let entry = reg.get(CODE_EXECUTION).expect("code_execution registered");
+    let err = match entry.tool.parse(&serde_json::json!({
+        "vars": bad_vars,
+        "code": "return vars;",
+    })) {
+        Ok(_) => panic!("non-object vars must fail schema validation"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("object"), "got: {err}");
 }
 
 #[test]
