@@ -14,8 +14,8 @@ use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, S
 use crate::components::tool_display::append_annotation;
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
-    GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeClosedInfo, ScopeDividerKind,
-    ScopeDividerRole, ToolGroupRole, ToolRole, ToolStatus,
+    GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
+    ToolGroupRole, ToolRole, ToolStatus,
 };
 use crate::markdown::truncate_output;
 
@@ -113,6 +113,7 @@ pub struct Chat {
     /// Wall-clock and token counters for the current user turn, filled from
     /// each live `TurnComplete` and rendered once on `Done`/`Error`.
     pending_turn_stats: PendingTurnStats,
+    scope_turn_stats: Option<PendingTurnStats>,
     messages_panel: MessagesPanel,
     /// The ending and the index of the bubble announcing it, so a later, better
     /// informed outcome can fix that bubble instead of appending a second one.
@@ -154,6 +155,7 @@ impl Chat {
             draft: Draft::default(),
             pending_turn_usage: None,
             pending_turn_stats: PendingTurnStats::default(),
+            scope_turn_stats: None,
             messages_panel,
             finish: None,
             running_calls: Vec::new(),
@@ -255,10 +257,38 @@ impl Chat {
             }
             AgentEvent::ToolDone(e) => {
                 self.running_calls.retain(|call| call.id != e.id);
-                self.messages_panel.tool_done(*e);
+                let tool = e.tool.as_ref();
+                if tool == SCOPE_OPEN_TOOL {
+                    if e.is_error && !self.messages_panel.has_open_scope() {
+                        self.scope_turn_stats = None;
+                    } else if !e.is_error {
+                        self.scope_turn_stats.get_or_insert_default();
+                    }
+                    self.messages_panel.tool_done(*e);
+                } else if (tool == SCOPE_CLOSE_TOOL || tool == SCOPE_NEXT_TOOL) && !e.is_error {
+                    let is_next = tool == SCOPE_NEXT_TOOL;
+                    let scope_stats = self.scope_turn_stats.take().and_then(|stats| {
+                        stats.format_line(self.messages_panel.open_scope_thinking_ms())
+                    });
+                    self.messages_panel
+                        .tool_done_with_scope_stats(*e, scope_stats);
+                    if is_next {
+                        self.scope_turn_stats = Some(PendingTurnStats::default());
+                    }
+                } else {
+                    self.messages_panel.tool_done(*e);
+                }
             }
             AgentEvent::TurnComplete(turn) => {
                 self.pending_turn_stats.observe(&turn);
+                let opens_scope = !self.messages_panel.has_open_scope()
+                    && turn
+                        .message
+                        .tool_uses()
+                        .any(|(_, name, _)| name == SCOPE_OPEN_TOOL);
+                if self.messages_panel.has_open_scope() || opens_scope {
+                    self.scope_turn_stats.get_or_insert_default().observe(&turn);
+                }
                 for block in turn.message.content {
                     if let ContentBlock::Image { source } = block {
                         self.messages_panel.flush();
@@ -1022,11 +1052,13 @@ pub fn history_to_display(
                                 && let Some(closed) = closed_by_close_id.get(id.as_str())
                             {
                                 seal_last_group(&mut display);
-                                let info = restored_scope_closed_info(closed, tool_outputs);
                                 display.push(DisplayMessage::new(
                                     DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
                                         scope_id: closed.open_call_id.clone(),
-                                        kind: ScopeDividerKind::End { closed: info },
+                                        kind: ScopeDividerKind::End {
+                                            outcome: closed.outcome.clone(),
+                                            stats_line: None,
+                                        },
                                     })),
                                     String::new(),
                                 ));
@@ -1045,9 +1077,7 @@ pub fn history_to_display(
                                     .map(str::trim)
                                     .unwrap_or_default()
                                     .to_owned();
-                                let closed = closed_by_open_id
-                                    .get(id.as_str())
-                                    .map(|c| restored_scope_closed_info(c, tool_outputs));
+                                let closed = closed_by_open_id.contains_key(id.as_str());
                                 let started_at = spine
                                     .active
                                     .as_ref()
@@ -1060,7 +1090,6 @@ pub fn history_to_display(
                                             goal,
                                             started_at,
                                             closed,
-                                            expanded: false,
                                         },
                                     })),
                                     String::new(),
@@ -1209,36 +1238,6 @@ pub fn history_to_display(
     }
     seal_last_group(&mut display);
     display
-}
-
-fn restored_scope_closed_info(
-    closed: &ClosedScope,
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
-) -> ScopeClosedInfo {
-    let duration = match (closed.started_at_ms, closed.ended_at_ms) {
-        (Some(start), Some(end)) if end >= start => Some(Duration::from_millis(end - start)),
-        _ => None,
-    };
-    let stopped_bg = tool_outputs
-        .get(closed.close_call_id.as_str())
-        .and_then(|out| match out.as_ref() {
-            ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t) => {
-                t.state.as_ref()
-            }
-            _ => None,
-        })
-        .and_then(|s| s.get("stopped_bg"))
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    ScopeClosedInfo {
-        duration,
-        turn_count: closed.turn_count,
-        tool_count: closed.tool_count,
-        saved_tokens: closed.saved_tokens,
-        stopped_bg,
-        outcome: closed.outcome.clone(),
-    }
 }
 
 fn restored_instant_from_ms(started_at_ms: Option<u64>) -> Instant {
@@ -1405,6 +1404,14 @@ impl PendingTurnStats {
                 .then(|| self.ttft_sum_ms / u64::from(self.ttft_samples)),
         }
     }
+
+    fn format_line(&self, compact_thinking_ms: Option<u64>) -> Option<String> {
+        let mut timing = self.timing();
+        if let Some(compact_ms) = compact_thinking_ms {
+            timing.thinking_ms = compact_ms.max(timing.thinking_ms);
+        }
+        turn_stats_line(&self.usage, timing)
+    }
 }
 
 /// The one-line timing and token readout a turn ends with. `None` when the
@@ -1546,6 +1553,156 @@ mod tests {
         );
         let last_msg = chat.message_at(chat.message_count() - 1).unwrap();
         assert!(last_msg.created_at.is_some());
+    }
+
+    #[test]
+    fn scope_stats_line_sums_all_turns_inside_scope_and_resets_on_next() {
+        let mut chat = chat();
+        let make_turn = |tool: &str, elapsed_ms, input, output| {
+            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: format!("call_{tool}"),
+                        name: tool.into(),
+                        input: serde_json::json!({}),
+                        input_error: None,
+                        thought_signature: None,
+                    }],
+                    ..Default::default()
+                },
+                usage: TokenUsage {
+                    input,
+                    output,
+                    ..Default::default()
+                },
+                model: String::new(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: None,
+                context_window: 0,
+                timing: TurnTiming {
+                    elapsed_ms,
+                    ttft_ms: Some(1_000),
+                    thinking_ms: 100,
+                },
+            }))
+        };
+
+        chat.handle_event(make_turn(SCOPE_OPEN_TOOL, 3_000, 100, 40));
+        chat.handle_event(AgentEvent::ToolPending {
+            id: "s1".into(),
+            name: SCOPE_OPEN_TOOL.into(),
+        });
+        chat.handle_event(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "s1".into(),
+            tool: SCOPE_OPEN_TOOL.into(),
+            summary: String::new(),
+            annotation: None,
+            input: None,
+            raw_input: Some(serde_json::json!({ "goal": "phase 1" })),
+            output: None,
+            render_header: None,
+        })));
+        chat.handle_event(tool_done(
+            "s1",
+            SCOPE_OPEN_TOOL,
+            ToolOutput::Plain("ok".into()),
+        ));
+
+        chat.handle_event(make_turn("bash", 4_000, 150, 60));
+        chat.handle_event(make_turn(SCOPE_NEXT_TOOL, 2_000, 50, 25));
+        chat.handle_event(AgentEvent::ToolPending {
+            id: "s2".into(),
+            name: SCOPE_NEXT_TOOL.into(),
+        });
+        chat.handle_event(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "s2".into(),
+            tool: SCOPE_NEXT_TOOL.into(),
+            summary: String::new(),
+            annotation: None,
+            input: None,
+            raw_input: Some(serde_json::json!({ "outcome": "phase 1 done", "goal": "phase 2" })),
+            output: None,
+            render_header: None,
+        })));
+        chat.handle_event(tool_done(
+            "s2",
+            SCOPE_NEXT_TOOL,
+            ToolOutput::Plain(maki_agent::TextOutput {
+                text: "next".into(),
+                instructions: None,
+                state: Some(serde_json::json!({ "outcome": "phase 1 done" })),
+                loaded_tools: Vec::new(),
+                duration_ms: None,
+            }),
+        ));
+
+        let end_msg = (0..chat.message_count())
+            .filter_map(|i| chat.message_at(i))
+            .find_map(|m| match &m.role {
+                DisplayRole::ScopeDivider(div) => match &div.kind {
+                    ScopeDividerKind::End {
+                        outcome,
+                        stats_line,
+                    } => Some((outcome.clone(), stats_line.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("closed scope end divider");
+        assert_eq!(end_msg.0, "phase 1 done");
+        assert_eq!(
+            end_msg.1.as_deref(),
+            Some("◷ 9.0s / 0.3s · ↑ 300 ↓ 125 · » 14 t/s · t₁ 1.0s · ⛁ 0%")
+        );
+
+        chat.handle_event(make_turn(SCOPE_CLOSE_TOOL, 2_000, 80, 20));
+        chat.handle_event(AgentEvent::ToolPending {
+            id: "s3".into(),
+            name: SCOPE_CLOSE_TOOL.into(),
+        });
+        chat.handle_event(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "s3".into(),
+            tool: SCOPE_CLOSE_TOOL.into(),
+            summary: String::new(),
+            annotation: None,
+            input: None,
+            raw_input: Some(serde_json::json!({ "outcome": "phase 2 done" })),
+            output: None,
+            render_header: None,
+        })));
+        chat.handle_event(tool_done(
+            "s3",
+            SCOPE_CLOSE_TOOL,
+            ToolOutput::Plain(maki_agent::TextOutput {
+                text: "closed".into(),
+                instructions: None,
+                state: Some(serde_json::json!({ "outcome": "phase 2 done" })),
+                loaded_tools: Vec::new(),
+                duration_ms: None,
+            }),
+        ));
+
+        let second_end = (0..chat.message_count())
+            .filter_map(|i| chat.message_at(i))
+            .filter_map(|m| match &m.role {
+                DisplayRole::ScopeDivider(div) => match &div.kind {
+                    ScopeDividerKind::End {
+                        outcome,
+                        stats_line,
+                    } => Some((outcome.clone(), stats_line.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .next_back()
+            .expect("second closed scope end divider");
+        assert_eq!(second_end.0, "phase 2 done");
+        assert_eq!(
+            second_end.1.as_deref(),
+            Some("◷ 2.0s / 0.1s · ↑ 80 ↓ 20 · » 10 t/s · t₁ 1.0s · ⛁ 0%")
+        );
     }
 
     #[test]

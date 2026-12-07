@@ -9,7 +9,7 @@ pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
-use self::segment::{Segment, SegmentCache, body_width};
+use self::segment::{Segment, SegmentCache, body_width, scope_inner_width};
 
 use super::compact_detail::CompactTarget;
 use super::tool_display::{
@@ -22,7 +22,7 @@ use super::tool_display::{
 use super::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, IMAGE_PLACEHOLDER, NoticeDetail, PluginItemRole,
-    ScopeClosedInfo, ScopeDividerKind, ScopeDividerRole, ToolGroupRole, ToolRole, ToolStatus,
+    ScopeDividerKind, ScopeDividerRole, ToolGroupRole, ToolRole, ToolStatus,
     code_view::SectionFlags, tool_group,
 };
 use crate::animation::spinner_str;
@@ -869,7 +869,18 @@ impl MessagesPanel {
     }
 
     pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        if is_scope_tool(&event.tool) && !event.is_error && self.handle_scope_tool_done(&event) {
+        self.tool_done_with_scope_stats(event, None);
+    }
+
+    pub fn tool_done_with_scope_stats(
+        &mut self,
+        event: ToolDoneEvent,
+        scope_stats: Option<String>,
+    ) {
+        if is_scope_tool(&event.tool)
+            && !event.is_error
+            && self.handle_scope_tool_done(&event, scope_stats)
+        {
             return;
         }
         if self.compact_tools {
@@ -1238,12 +1249,17 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(&inst_id) else {
             return;
         };
+        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
         let exp = self
             .expanded_tools
             .get(&inst_id)
             .copied()
             .unwrap_or_default();
-        let tl = build_instructions_lines(blocks, body_width(self.viewport_width), exp.output);
+        let tl = build_instructions_lines(
+            blocks,
+            body_width(scope_inner_width(self.viewport_width, scope_framed)),
+            exp.output,
+        );
 
         // The spacer gets its line only now. Empty means no rows, so a tool
         // that never sends instructions leaves no gap behind.
@@ -1426,16 +1442,25 @@ impl MessagesPanel {
                 break;
             }
             if let DisplayRole::ToolGroup(g) = &msg.role {
-                for entry in &g.entries {
-                    if let GroupEntry::Thinking(th) = entry {
-                        has_thinking = true;
-                        let dur = th
-                            .duration
-                            .or_else(|| th.started_at.map(|st| st.elapsed()))
-                            .map_or(0, |d| d.as_millis() as u64);
-                        sum_ms += dur;
-                    }
-                }
+                collect_group_thinking_ms(g, &mut has_thinking, &mut sum_ms);
+            }
+        }
+        if has_thinking { Some(sum_ms) } else { None }
+    }
+
+    pub fn open_scope_thinking_ms(&self) -> Option<u64> {
+        let start_idx = self.messages.iter().rposition(|m| {
+            matches!(
+                &m.role,
+                DisplayRole::ScopeDivider(div)
+                    if matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
+            )
+        })?;
+        let mut sum_ms = 0u64;
+        let mut has_thinking = false;
+        for msg in &self.messages[start_idx + 1..] {
+            if let DisplayRole::ToolGroup(g) = &msg.role {
+                collect_group_thinking_ms(g, &mut has_thinking, &mut sum_ms);
             }
         }
         if has_thinking { Some(sum_ms) } else { None }
@@ -1755,7 +1780,7 @@ impl MessagesPanel {
         let seg = self.cache.get(pos.seg)?;
         let line_idx = seg.source_line_at(pos.row, self.viewport_width)?;
         let line = seg.lines().get(line_idx)?;
-        let col_in_line = col.checked_sub(area.x + seg.gutter_cols(area.width))?;
+        let col_in_line = col.checked_sub(area.x + seg.left_cols(area.width))?;
         let is_hovered = self.hovered_compact.as_ref() == Some(&target);
         let click_cols = if is_hovered {
             tool_group::compact_interactive_columns(line)?
@@ -1820,7 +1845,7 @@ impl MessagesPanel {
         if let Some(badge) = &msg.background {
             return Some(ClickOutcome::OpenTask(badge.id.clone()));
         }
-        let col = col.checked_sub(area.x + seg.gutter_cols(area.width))?;
+        let col = col.checked_sub(area.x + seg.left_cols(area.width))?;
         (pos.row == 0 && hint_columns(seg.lines().first()?)?.contains(&col))
             .then(|| ClickOutcome::MoveCall(tool_id.to_owned()))
     }
@@ -1846,8 +1871,7 @@ impl MessagesPanel {
             return false;
         }
         let Some(tool_id) = seg.tool_id.as_deref() else {
-            return self.try_toggle_cached_scope(pos.seg)
-                || self.try_toggle_cached_thinking(pos.seg, width)
+            return self.try_toggle_cached_thinking(pos.seg, width)
                 || self.try_toggle_cached_notice(pos.seg, width);
         };
         // A moved row unfolds in its task's tab, not here.
@@ -2213,10 +2237,11 @@ impl MessagesPanel {
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
-        // Live segments draw with the same gutter as flushed messages, so the
-        // markdown (tables, code) must be laid out at the body width, not the
-        // full pane width, or paint-time wrapping breaks the box borders.
-        let body = body_width(width);
+        // Live segments draw with the same gutter (and optional scope frame) as
+        // flushed messages, so markdown/tables/code must be laid out at the body
+        // width, not the full pane width.
+        let in_scope = self.has_open_scope();
+        let body = body_width(scope_inner_width(width, in_scope));
         if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
@@ -2231,11 +2256,11 @@ impl MessagesPanel {
             let drawn_collapsed = collapsed.is_some();
             let lines =
                 collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(body).to_vec());
-            self.push_live_segment(lines, drawn_collapsed, thinking_style().gutter());
+            self.push_live_segment(lines, drawn_collapsed, thinking_style().gutter(), in_scope);
         }
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(body).to_vec();
-            self.push_live_segment(lines, false, assistant_style().gutter());
+            self.push_live_segment(lines, false, assistant_style().gutter(), in_scope);
         }
     }
 
@@ -2244,10 +2269,12 @@ impl MessagesPanel {
         lines: Vec<Line<'static>>,
         collapsed: bool,
         gutter: Span<'static>,
+        in_scope: bool,
     ) {
-        self.cache.push_spacer_if_needed();
+        self.cache.push_spacer_if_needed(in_scope);
         let mut seg = Segment::with_lines(lines, None);
         seg.gutter = Some(gutter);
+        seg.scope_framed = in_scope;
         seg.truncation.output = collapsed;
         self.cache.push(seg);
     }
@@ -2621,10 +2648,10 @@ impl MessagesPanel {
             .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
     }
 
-    fn rctx(&self) -> RenderCtx<'_> {
+    fn rctx_for(&self, scope_framed: bool) -> RenderCtx<'_> {
         RenderCtx {
             started_at: self.started_at,
-            width: body_width(self.viewport_width),
+            width: body_width(scope_inner_width(self.viewport_width, scope_framed)),
             tool_output_lines: &self.tool_output_lines,
         }
     }
@@ -2729,7 +2756,9 @@ impl MessagesPanel {
         self.messages.iter().rev().find_map(|msg| match &msg.role {
             DisplayRole::ScopeDivider(div) => match &div.kind {
                 ScopeDividerKind::Start {
-                    goal, closed: None, ..
+                    goal,
+                    closed: false,
+                    ..
                 } => Some(goal.as_str()),
                 _ => None,
             },
@@ -2737,40 +2766,15 @@ impl MessagesPanel {
         })
     }
 
-    fn has_open_scope(&self) -> bool {
+    pub fn has_open_scope(&self) -> bool {
         self.active_scope_goal().is_some()
     }
 
-    fn try_toggle_cached_scope(&mut self, seg_idx: usize) -> bool {
-        let Some(msg_idx) = self.cache.get(seg_idx).and_then(|s| s.msg_index) else {
-            return false;
-        };
-        let Some(scope_id) = (match self.messages.get(msg_idx).map(|m| &m.role) {
-            Some(DisplayRole::ScopeDivider(div)) => match &div.kind {
-                ScopeDividerKind::Start {
-                    closed: Some(_), ..
-                }
-                | ScopeDividerKind::End { .. } => Some(div.scope_id.clone()),
-                ScopeDividerKind::Start { closed: None, .. } => None,
-            },
-            _ => None,
-        }) else {
-            return false;
-        };
-        for msg in &mut self.messages {
-            if let DisplayRole::ScopeDivider(div) = &mut msg.role
-                && div.scope_id == scope_id
-                && let ScopeDividerKind::Start { expanded, .. } = &mut div.kind
-            {
-                *expanded = !*expanded;
-                self.cache.clear();
-                return true;
-            }
-        }
-        false
-    }
-
-    fn handle_scope_tool_done(&mut self, event: &ToolDoneEvent) -> bool {
+    fn handle_scope_tool_done(
+        &mut self,
+        event: &ToolDoneEvent,
+        scope_stats: Option<String>,
+    ) -> bool {
         let Some(idx) = self
             .messages
             .iter()
@@ -2791,8 +2795,7 @@ impl MessagesPanel {
                     kind: ScopeDividerKind::Start {
                         goal,
                         started_at: Some(Instant::now()),
-                        closed: None,
-                        expanded: false,
+                        closed: false,
                     },
                 })),
                 String::new(),
@@ -2805,14 +2808,12 @@ impl MessagesPanel {
                 matches!(
                     &m.role,
                     DisplayRole::ScopeDivider(div)
-                        if matches!(div.kind, ScopeDividerKind::Start { closed: None, .. })
+                        if matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
                 )
             }) else {
                 return false;
             };
-            let (turn_count, tool_count, saved_tokens) =
-                estimate_scope_stats(&self.messages[start_idx + 1..idx]);
-            let (outcome, stopped_bg) = extract_scope_outcome(&self.messages[idx], event);
+            let outcome = extract_scope_outcome(&self.messages[idx], event);
             let next_goal = (tool == SCOPE_NEXT_TOOL).then(|| {
                 scope_string_arg(
                     self.messages[idx].tool_raw_input.as_deref(),
@@ -2826,50 +2827,19 @@ impl MessagesPanel {
                 else {
                     return false;
                 };
-                let ScopeDividerKind::Start {
-                    started_at,
-                    closed,
-                    expanded,
-                    ..
-                } = &mut start_div.kind
-                else {
+                let ScopeDividerKind::Start { closed, .. } = &mut start_div.kind else {
                     return false;
                 };
-                let duration = started_at.map(|s| s.elapsed());
-                *closed = Some(ScopeClosedInfo {
-                    duration,
-                    turn_count,
-                    tool_count,
-                    saved_tokens,
-                    stopped_bg,
-                    outcome: outcome.clone(),
-                });
-                *expanded = false;
+                *closed = true;
                 start_div.scope_id.clone()
-            };
-
-            let closed_info = ScopeClosedInfo {
-                duration: match &self.messages[start_idx].role {
-                    DisplayRole::ScopeDivider(div) => match &div.kind {
-                        ScopeDividerKind::Start { closed, .. } => {
-                            closed.as_ref().and_then(|c| c.duration)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                turn_count,
-                tool_count,
-                saved_tokens,
-                stopped_bg,
-                outcome,
             };
 
             self.messages[idx] = DisplayMessage::new(
                 DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
                     scope_id,
                     kind: ScopeDividerKind::End {
-                        closed: closed_info,
+                        outcome,
+                        stats_line: scope_stats,
                     },
                 })),
                 String::new(),
@@ -2881,8 +2851,7 @@ impl MessagesPanel {
                         kind: ScopeDividerKind::Start {
                             goal,
                             started_at: Some(Instant::now()),
-                            closed: None,
-                            expanded: false,
+                            closed: false,
                         },
                     })),
                     String::new(),
@@ -2898,7 +2867,7 @@ impl MessagesPanel {
     fn rebuild_open_scope_segment(&mut self) {
         let Some((msg_idx, div)) = self.messages.iter().enumerate().rev().find_map(|(i, m)| {
             if let DisplayRole::ScopeDivider(div) = &m.role
-                && matches!(div.kind, ScopeDividerKind::Start { closed: None, .. })
+                && matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
             {
                 Some((i, div))
             } else {
@@ -2995,13 +2964,14 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(tool_id) else {
             return;
         };
+        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
 
         let exp = self
             .expanded_tools
             .get(tool_id)
             .copied()
             .unwrap_or_default();
-        let rctx = self.rctx();
+        let rctx = self.rctx_for(scope_framed);
         let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp);
 
         let instructions = msg
@@ -3032,13 +3002,14 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(group_id) else {
             return;
         };
+        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
         let hovered = self
             .hovered_compact
             .as_ref()
             .filter(|t| t.group_id == group_id);
         let tl = tool_group::build_tool_group_lines(
             g,
-            self.viewport_width,
+            scope_inner_width(self.viewport_width, scope_framed),
             self.started_at.elapsed().as_millis(),
             self.compact_lines,
             hovered,
@@ -3052,58 +3023,61 @@ impl MessagesPanel {
             return;
         }
         let elapsed_ms = self.started_at.elapsed().as_millis();
-        let mut collapsed_scope: Option<String> = None;
-        for i in self.cache.msg_count()..self.messages.len() {
+        let start = self.cache.msg_count();
+        let mut in_scope = self.messages[..start]
+            .iter()
+            .rev()
+            .find_map(|m| match &m.role {
+                DisplayRole::ScopeDivider(div) => Some(matches!(
+                    div.kind,
+                    ScopeDividerKind::Start { closed: false, .. }
+                )),
+                _ => None,
+            })
+            .unwrap_or(false);
+        for i in start..self.messages.len() {
             let msg = &self.messages[i];
 
             if let DisplayRole::ScopeDivider(div) = &msg.role {
                 match &div.kind {
-                    ScopeDividerKind::Start {
-                        closed: Some(_),
-                        expanded: false,
-                        ..
-                    } => {
-                        collapsed_scope = Some(div.scope_id.clone());
-                    }
                     ScopeDividerKind::Start { .. } => {
-                        collapsed_scope = None;
+                        let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
+                        self.cache.push_spacer_if_needed(false);
+                        self.cache.push(Segment::with_lines(lines, Some(i)));
+                        in_scope = true;
                     }
                     ScopeDividerKind::End { .. } => {
-                        if collapsed_scope.as_deref() == Some(div.scope_id.as_str()) {
-                            collapsed_scope = None;
-                            continue;
+                        let prev_is_start = i.checked_sub(1).is_some_and(|prev| {
+                            matches!(
+                                &self.messages[prev].role,
+                                DisplayRole::ScopeDivider(prev_div)
+                                    if matches!(prev_div.kind, ScopeDividerKind::Start { .. })
+                            )
+                        });
+                        if in_scope && !prev_is_start {
+                            self.cache.push_spacer_if_needed(true);
                         }
+                        in_scope = false;
+                        let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
+                        self.cache.push(Segment::with_lines(lines, Some(i)));
                     }
                 }
-                let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
-                self.cache.push_spacer_if_needed();
-                self.cache.push(Segment::with_lines(lines, Some(i)));
                 continue;
             }
 
-            if collapsed_scope.is_some()
-                && matches!(
-                    msg.role,
-                    DisplayRole::Assistant
-                        | DisplayRole::Thinking
-                        | DisplayRole::Tool(_)
-                        | DisplayRole::ToolGroup(_)
-                )
-            {
-                continue;
-            }
-
+            let msg_width = scope_inner_width(self.viewport_width, in_scope);
             if let DisplayRole::Tool(t) = &msg.role {
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
                 let status = t.status;
-                let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
+                let tl = Self::build_tool_segment_lines(msg, status, &self.rctx_for(in_scope), exp);
                 let id = t.id.clone();
-                self.cache.push_spacer_if_needed();
+                self.cache.push_spacer_if_needed(in_scope);
                 let mut seg = Segment::with_tool(id.clone());
+                seg.scope_framed = in_scope;
                 seg.apply_highlight(tl, &self.hl_worker);
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
-                self.cache.reserve_instructions(&id);
+                self.cache.reserve_instructions(&id, in_scope);
 
                 let blocks = msg
                     .tool_output
@@ -3116,15 +3090,16 @@ impl MessagesPanel {
                 let hovered = self.hovered_compact.as_ref().filter(|t| t.group_id == g.id);
                 let tl = tool_group::build_tool_group_lines(
                     g,
-                    self.viewport_width,
+                    msg_width,
                     self.started_at.elapsed().as_millis(),
                     self.compact_lines,
                     hovered,
                 );
                 let id = g.id.clone();
-                self.cache.push_spacer_if_needed();
+                self.cache.push_spacer_if_needed(in_scope);
                 let mut seg = Segment::with_tool(id);
                 seg.msg_index = Some(i);
+                seg.scope_framed = in_scope;
                 seg.apply_highlight(tl, &self.hl_worker);
                 self.cache.push(seg);
             } else {
@@ -3132,13 +3107,14 @@ impl MessagesPanel {
                     msg,
                     self.thinking_lines,
                     self.clock_format,
-                    self.viewport_width,
+                    msg_width,
                     elapsed_ms,
                 );
-                self.cache.push_spacer_if_needed();
+                self.cache.push_spacer_if_needed(in_scope);
                 let mut seg = Segment::with_lines(view.lines, Some(i));
                 seg.is_user = matches!(msg.role, DisplayRole::User);
                 seg.gutter = view.gutter;
+                seg.scope_framed = in_scope;
                 seg.truncation.output = view.collapsed;
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
@@ -3241,9 +3217,13 @@ impl MessagesPanel {
     }
 
     fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {
-        let Some(msg_idx) = self.cache.get(seg_idx).and_then(|s| s.msg_index) else {
+        let Some(seg) = self.cache.get(seg_idx) else {
             return;
         };
+        let Some(msg_idx) = seg.msg_index else {
+            return;
+        };
+        let inner_width = seg.inner_width(width);
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
@@ -3251,7 +3231,7 @@ impl MessagesPanel {
             msg,
             self.thinking_lines,
             self.clock_format,
-            width,
+            inner_width,
             self.started_at.elapsed().as_millis(),
         );
         let Some(seg) = self.cache.get_mut(seg_idx) else {
@@ -3345,11 +3325,14 @@ fn message_gutter(msg: &DisplayMessage, style: &RoleStyle) -> Option<Span<'stati
 fn message_search_text(msg: &DisplayMessage) -> String {
     if let DisplayRole::ScopeDivider(div) = &msg.role {
         return match &div.kind {
-            ScopeDividerKind::Start { goal, closed, .. } => match closed {
-                Some(info) => format!("scope {goal} {}", info.outcome),
-                None => format!("scope {goal}"),
+            ScopeDividerKind::Start { goal, .. } => format!("scope {goal}"),
+            ScopeDividerKind::End {
+                outcome,
+                stats_line,
+            } => match stats_line {
+                Some(stats) => format!("{outcome} {stats}"),
+                None => outcome.clone(),
             },
-            ScopeDividerKind::End { closed } => format!("scope closed {}", closed.outcome),
         };
     }
     if let DisplayRole::PluginItem(item) = &msg.role {
@@ -3609,14 +3592,27 @@ fn scope_string_arg(raw_input: Option<&serde_json::Value>, key: &str, fallback: 
         .to_owned()
 }
 
-fn extract_scope_outcome(msg: &DisplayMessage, event: &ToolDoneEvent) -> (String, usize) {
+fn collect_group_thinking_ms(g: &ToolGroupRole, has_thinking: &mut bool, sum_ms: &mut u64) {
+    for entry in &g.entries {
+        if let GroupEntry::Thinking(th) = entry {
+            *has_thinking = true;
+            let dur = th
+                .duration
+                .or_else(|| th.started_at.map(|st| st.elapsed()))
+                .map_or(0, |d| d.as_millis() as u64);
+            *sum_ms += dur;
+        }
+    }
+}
+
+fn extract_scope_outcome(msg: &DisplayMessage, event: &ToolDoneEvent) -> String {
     let state = match event.output.as_ref() {
         ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) => {
             text.state.as_ref()
         }
         _ => None,
     };
-    let outcome = state
+    state
         .and_then(|s| s.get("outcome"))
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -3628,57 +3624,5 @@ fn extract_scope_outcome(msg: &DisplayMessage, event: &ToolDoneEvent) -> (String
                 "outcome",
                 &event.output.as_text(),
             )
-        });
-    let stopped_bg = state
-        .and_then(|s| s.get("stopped_bg"))
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    (outcome, stopped_bg)
-}
-
-fn estimate_scope_stats(inner: &[DisplayMessage]) -> (usize, usize, u32) {
-    let mut turn_count = 0usize;
-    let mut tool_count = 0usize;
-    let mut bytes = 0usize;
-    for m in inner {
-        match &m.role {
-            DisplayRole::Assistant => {
-                turn_count += 1;
-                bytes += m.text.len();
-            }
-            DisplayRole::Thinking => {
-                bytes += m.text.len();
-            }
-            DisplayRole::Tool(_) => {
-                turn_count += 1;
-                tool_count += 1;
-                bytes += m.text.len()
-                    + m.live_output.as_deref().map_or(0, str::len)
-                    + m.tool_raw_input.as_ref().map_or(0, |v| v.to_string().len());
-            }
-            DisplayRole::ToolGroup(g) => {
-                turn_count += 1;
-                for entry in &g.entries {
-                    match entry {
-                        GroupEntry::Tool(t) => {
-                            tool_count += 1;
-                            bytes += t.summary.len()
-                                + t.raw_input.as_ref().map_or(0, |v| v.to_string().len())
-                                + t.detail.as_ref().map_or(0, |d| {
-                                    d.output.as_ref().map_or(0, |o| o.as_text().len())
-                                        + d.live_output.as_deref().map_or(0, str::len)
-                                });
-                        }
-                        GroupEntry::Thinking(th) => {
-                            bytes += th.text.len();
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let saved = (bytes / 4) as u32;
-    (turn_count, tool_count, saved)
+        })
 }

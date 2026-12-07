@@ -15,6 +15,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 pub(crate) const GUTTER_COLS: u16 = 2;
+const FRAME_SIDE_COLS: u16 = 2;
+const FRAME_MIN_WIDTH: u16 = 2 * FRAME_SIDE_COLS + GUTTER_COLS;
 const INST_SUFFIX: &str = "__inst";
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
 
@@ -23,6 +25,18 @@ const ELAPSED_STEP: Duration = Duration::from_secs(1);
 /// here, so they always agree on where the body starts.
 fn gutter_cols(width: u16) -> u16 {
     if width > GUTTER_COLS { GUTTER_COLS } else { 0 }
+}
+
+fn frame_cols_for(width: u16, scope_framed: bool) -> u16 {
+    if scope_framed && width > FRAME_MIN_WIDTH {
+        FRAME_SIDE_COLS
+    } else {
+        0
+    }
+}
+
+pub(crate) fn scope_inner_width(width: u16, scope_framed: bool) -> u16 {
+    width.saturating_sub(2 * frame_cols_for(width, scope_framed))
 }
 
 pub(crate) fn body_width(width: u16) -> u16 {
@@ -74,6 +88,7 @@ pub(super) struct Segment {
     /// not see it, so set it before `set_lines`.
     pub gutter: Option<Span<'static>>,
     gutter_spins: bool,
+    pub scope_framed: bool,
     /// Backlink to `self.messages`, set only by `with_lines`. A click on a
     /// collapsed thinking view has no tool_id to route by, so this is how
     /// the click finds its message. Rendering also reads it to give user
@@ -110,9 +125,10 @@ impl Segment {
         }
     }
 
-    pub fn spacer() -> Self {
+    pub fn framed_spacer(scope_framed: bool) -> Self {
         Self {
             lines: vec![Line::default()],
+            scope_framed,
             ..Self::default()
         }
     }
@@ -172,12 +188,26 @@ impl Segment {
         }
     }
 
+    pub fn frame_cols(&self, width: u16) -> u16 {
+        frame_cols_for(width, self.scope_framed)
+    }
+
+    pub fn inner_width(&self, width: u16) -> u16 {
+        scope_inner_width(width, self.scope_framed)
+    }
+
     pub fn gutter_cols(&self, width: u16) -> u16 {
-        self.gutter.as_ref().map_or(0, |_| gutter_cols(width))
+        self.gutter
+            .as_ref()
+            .map_or(0, |_| gutter_cols(self.inner_width(width)))
+    }
+
+    pub fn left_cols(&self, width: u16) -> u16 {
+        self.frame_cols(width) + self.gutter_cols(width)
     }
 
     pub fn body_width(&self, width: u16) -> u16 {
-        width - self.gutter_cols(width)
+        self.inner_width(width) - self.gutter_cols(width)
     }
 
     #[cfg(test)]
@@ -445,10 +475,14 @@ impl SegmentCache {
     /// then: the scroll position, the search highlight, the scroll a search
     /// restores, the anchors of a live selection. Empty segments take no rows,
     /// so a pair nobody fills stays invisible.
-    pub fn reserve_instructions(&mut self, tool_id: &str) {
-        self.segments.push(Segment::default());
-        self.segments
-            .push(Segment::with_tool(instruction_id(tool_id)));
+    pub fn reserve_instructions(&mut self, tool_id: &str, scope_framed: bool) {
+        self.segments.push(Segment {
+            scope_framed,
+            ..Segment::default()
+        });
+        let mut seg = Segment::with_tool(instruction_id(tool_id));
+        seg.scope_framed = scope_framed;
+        self.segments.push(seg);
     }
 
     pub fn needs_rebuild(&self, msg_len: usize) -> bool {
@@ -497,9 +531,9 @@ impl SegmentCache {
         self.segments.len()
     }
 
-    pub fn push_spacer_if_needed(&mut self) {
+    pub fn push_spacer_if_needed(&mut self, scope_framed: bool) {
         if !self.segments.is_empty() {
-            self.segments.push(Segment::spacer());
+            self.segments.push(Segment::framed_spacer(scope_framed));
         }
     }
 

@@ -756,25 +756,15 @@ pub struct PluginItemRole {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScopeClosedInfo {
-    pub duration: Option<Duration>,
-    pub turn_count: usize,
-    pub tool_count: usize,
-    pub saved_tokens: u32,
-    pub stopped_bg: usize,
-    pub outcome: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum ScopeDividerKind {
     Start {
         goal: String,
         started_at: Option<Instant>,
-        closed: Option<ScopeClosedInfo>,
-        expanded: bool,
+        closed: bool,
     },
     End {
-        closed: ScopeClosedInfo,
+        outcome: String,
+        stats_line: Option<String>,
     },
 }
 

@@ -1,17 +1,16 @@
 use super::{
-    BackgroundBadge, BackgroundOutcome, DisplayMessage, ScopeClosedInfo, ScopeDividerKind,
-    ScopeDividerRole, ToolStatus, truncate_to_width,
+    BackgroundBadge, BackgroundOutcome, DisplayMessage, ScopeDividerKind, ScopeDividerRole,
+    ToolStatus, truncate_to_width,
 };
 
 use super::code_view;
 use super::status_bar::format_elapsed_time;
-use super::tool_group::{busy_spinner_frame, format_group_duration};
+use super::tool_group::busy_spinner_frame;
 use crate::animation::spinner_str;
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
 use maki_config::{ClockFormat, ToolOutputLines};
-use maki_providers::format_tokens;
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -67,14 +66,16 @@ const ANNOTATION_SEP: &str = " · ";
 const INSTRUCTIONS_TOOL: &str = "load";
 /// Stands in for a tool message whose role carries no name.
 const UNNAMED_TOOL: &str = "?";
-const SCOPE_FOLD_OPEN: &str = "▼ ";
-const SCOPE_FOLD_CLOSED: &str = "▸ ";
-const SCOPE_RULE_PREFIX: &str = "── ";
-const SCOPE_RULE_TAIL: &str = "──";
-const SCOPE_LABEL_PREFIX: &str = "scope · ";
-const SCOPE_CLOSED_LABEL: &str = "scope closed";
-const SCOPE_OUTCOME_PREFIX: &str = "  ✓ ";
-const SCOPE_OUTCOME_CONT: &str = "    ";
+const SCOPE_BOX_TL: &str = "╭─ ";
+const SCOPE_BOX_TR_OPEN: &str = "─╮";
+const SCOPE_BOX_TR_CLOSED: &str = "╮";
+const SCOPE_BOX_VL: &str = "│ ";
+const SCOPE_BOX_VR: &str = " │";
+const SCOPE_BOX_ML: &str = "├";
+const SCOPE_BOX_MR: &str = "┤";
+const SCOPE_BOX_BL: &str = "╰";
+const SCOPE_BOX_BR: &str = "╯";
+const SCOPE_LABEL_PREFIX: &str = "scope: ";
 const MIN_SCOPE_TITLE_WIDTH: usize = 8;
 
 pub struct RoleStyle {
@@ -103,132 +104,103 @@ pub fn build_scope_divider_lines(
 ) -> Vec<Line<'static>> {
     let total_w = usize::from(width);
     let t = theme::current();
-    let mut lines = Vec::new();
 
     match &role.kind {
         ScopeDividerKind::Start {
             goal,
             started_at,
             closed,
-            expanded,
         } => {
-            let fold = if closed.is_some() && !*expanded {
-                SCOPE_FOLD_CLOSED
+            let (right_spans, tail) = if *closed {
+                (Vec::new(), SCOPE_BOX_TR_CLOSED)
             } else {
-                SCOPE_FOLD_OPEN
-            };
-            let right_spans = match closed {
-                None => {
-                    let (spin, spin_style) = busy_spinner_frame(elapsed_ms);
-                    let elapsed = started_at.map_or(std::time::Duration::ZERO, |s| s.elapsed());
+                let (spin, spin_style) = busy_spinner_frame(elapsed_ms);
+                let elapsed = started_at.map_or(std::time::Duration::ZERO, |s| s.elapsed());
+                (
                     vec![
                         Span::styled(format!(" {spin} "), spin_style),
                         Span::styled(format!("{} ", format_elapsed_time(elapsed)), t.tool_dim),
-                    ]
-                }
-                Some(info) if !*expanded => {
-                    let meta = format_scope_meta(info);
-                    if meta.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Span::styled(format!(" {meta} "), t.tool_dim)]
-                    }
-                }
-                Some(_) => Vec::new(),
+                    ],
+                    SCOPE_BOX_TR_OPEN,
+                )
             };
-            lines.push(build_divider_header(
-                fold,
-                SCOPE_LABEL_PREFIX,
-                goal,
-                right_spans,
-                total_w,
-            ));
-            if let Some(info) = closed
-                && !*expanded
-            {
-                push_scope_outcome_lines(&mut lines, &info.outcome, total_w);
+            vec![build_scope_top_border(goal, right_spans, tail, total_w)]
+        }
+        ScopeDividerKind::End {
+            outcome,
+            stats_line,
+        } => {
+            let mut lines = vec![horizontal_box_border(SCOPE_BOX_ML, SCOPE_BOX_MR, total_w)];
+            let trimmed = outcome.trim();
+            if !trimmed.is_empty() {
+                push_scope_outcome_lines(&mut lines, trimmed, total_w);
             }
-        }
-        ScopeDividerKind::End { closed } => {
-            let meta = format_scope_meta(closed);
-            let right_spans = if meta.is_empty() {
-                Vec::new()
-            } else {
-                vec![Span::styled(format!(" {meta} "), t.tool_dim)]
-            };
-            lines.push(build_divider_header(
-                SCOPE_FOLD_OPEN,
-                "",
-                SCOPE_CLOSED_LABEL,
-                right_spans,
-                total_w,
-            ));
-            push_scope_outcome_lines(&mut lines, &closed.outcome, total_w);
+            if let Some(stats) = stats_line {
+                if !trimmed.is_empty() {
+                    lines.push(boxed_span_line(Span::raw(""), total_w));
+                }
+                let inner_w = total_w
+                    .saturating_sub(SCOPE_BOX_VL.width() + SCOPE_BOX_VR.width())
+                    .max(1);
+                let shown = truncate_to_width(stats, inner_w);
+                lines.push(boxed_span_line(Span::styled(shown, t.tool_dim), total_w));
+            }
+            lines.push(horizontal_box_border(SCOPE_BOX_BL, SCOPE_BOX_BR, total_w));
+            lines
         }
     }
-
-    lines
 }
 
-fn format_scope_meta(info: &ScopeClosedInfo) -> String {
-    let mut parts = Vec::new();
-    if info.turn_count > 0 {
-        let label = if info.turn_count == 1 {
-            "turn"
-        } else {
-            "turns"
-        };
-        parts.push(format!("{} {label}", info.turn_count));
+fn horizontal_box_border(left: &str, right: &str, total_w: usize) -> Line<'static> {
+    let t = theme::current();
+    let edges = left.width() + right.width();
+    if total_w < edges {
+        return Line::from(Span::styled("─".repeat(total_w), t.horizontal_rule));
     }
-    if info.tool_count > 0 {
-        let label = if info.tool_count == 1 {
-            "tool"
-        } else {
-            "tools"
-        };
-        parts.push(format!("{} {label}", info.tool_count));
-    }
-    if let Some(dur) = info.duration {
-        parts.push(format_group_duration(dur));
-    }
-    if info.saved_tokens > 0 {
-        parts.push(format!("-{} tok", format_tokens(info.saved_tokens)));
-    }
-    if info.stopped_bg > 0 {
-        parts.push(format!("stopped {} bg", info.stopped_bg));
-    }
-    parts.join(ANNOTATION_SEP)
+    let fill = "─".repeat(total_w - edges);
+    Line::from(Span::styled(
+        format!("{left}{fill}{right}"),
+        t.horizontal_rule,
+    ))
 }
 
-fn build_divider_header(
-    fold: &str,
-    prefix: &str,
+fn boxed_span_line(content: Span<'static>, total_w: usize) -> Line<'static> {
+    let t = theme::current();
+    let frame_w = SCOPE_BOX_VL.width() + SCOPE_BOX_VR.width();
+    if total_w <= frame_w {
+        return Line::from(content);
+    }
+    let inner_w = total_w - frame_w;
+    let pad = inner_w.saturating_sub(content.content.width());
+    Line::from(vec![
+        Span::styled(SCOPE_BOX_VL, t.horizontal_rule),
+        content,
+        Span::raw(" ".repeat(pad)),
+        Span::styled(SCOPE_BOX_VR, t.horizontal_rule),
+    ])
+}
+
+fn build_scope_top_border(
     title: &str,
     right_spans: Vec<Span<'static>>,
+    tail: &str,
     total_w: usize,
 ) -> Line<'static> {
     let t = theme::current();
     let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
-    let tail_w = if right_w > 0 {
-        SCOPE_RULE_TAIL.width()
-    } else {
-        0
-    };
-    let fixed_left_w = fold.width() + SCOPE_RULE_PREFIX.width() + prefix.width();
+    let tail_w = tail.width();
+    let fixed_left_w = SCOPE_BOX_TL.width() + SCOPE_LABEL_PREFIX.width();
     let avail_for_title = total_w
-        .saturating_sub(fixed_left_w + right_w + tail_w + 3)
+        .saturating_sub(fixed_left_w + right_w + tail_w + 1)
         .max(MIN_SCOPE_TITLE_WIDTH);
     let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let shown_title = truncate_to_width(&clean_title, avail_for_title);
 
     let mut spans = vec![
-        Span::styled(fold.to_owned(), t.panel_title),
-        Span::styled(SCOPE_RULE_PREFIX.to_owned(), t.horizontal_rule),
+        Span::styled(SCOPE_BOX_TL, t.horizontal_rule),
+        Span::styled(SCOPE_LABEL_PREFIX, t.tool_dim),
+        Span::styled(format!("{shown_title} "), t.panel_title),
     ];
-    if !prefix.is_empty() {
-        spans.push(Span::styled(prefix.to_owned(), t.tool_dim));
-    }
-    spans.push(Span::styled(format!("{shown_title} "), t.panel_title));
 
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
     let fill = total_w.saturating_sub(left_w + right_w + tail_w);
@@ -236,25 +208,19 @@ fn build_divider_header(
         spans.push(Span::styled("─".repeat(fill), t.horizontal_rule));
     }
     spans.extend(right_spans);
-    if tail_w > 0 {
-        spans.push(Span::styled(SCOPE_RULE_TAIL.to_owned(), t.horizontal_rule));
-    }
+    spans.push(Span::styled(tail.to_owned(), t.horizontal_rule));
     Line::from(spans)
 }
 
-fn push_scope_outcome_lines(lines: &mut Vec<Line<'static>>, outcome: &str, total_w: usize) {
+fn push_scope_outcome_lines(lines: &mut Vec<Line<'static>>, trimmed: &str, total_w: usize) {
     let t = theme::current();
-    let trimmed = outcome.trim();
-    if trimmed.is_empty() {
-        return;
-    }
     let body_w = total_w
-        .saturating_sub(SCOPE_OUTCOME_PREFIX.width())
+        .saturating_sub(SCOPE_BOX_VL.width() + SCOPE_BOX_VR.width())
         .max(MIN_SCOPE_TITLE_WIDTH);
-    let mut first = true;
     for raw_line in trimmed.lines() {
         let mut rest = raw_line.trim_end();
         if rest.is_empty() {
+            lines.push(boxed_span_line(Span::raw(""), total_w));
             continue;
         }
         while !rest.is_empty() {
@@ -277,16 +243,10 @@ fn push_scope_outcome_lines(lines: &mut Vec<Line<'static>>, outcome: &str, total
                 rest = tail.trim_start();
                 head
             };
-            let lead = if first {
-                first = false;
-                Span::styled(SCOPE_OUTCOME_PREFIX.to_owned(), t.tool_success)
-            } else {
-                Span::raw(SCOPE_OUTCOME_CONT.to_owned())
-            };
-            lines.push(Line::from(vec![
-                lead,
+            lines.push(boxed_span_line(
                 Span::styled(chunk.to_owned(), t.assistant),
-            ]));
+                total_w,
+            ));
         }
     }
 }

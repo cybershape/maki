@@ -5764,7 +5764,7 @@ fn scroll_to_bottom_indicator_shows_when_scrolled_up_and_clicking_resets() {
 }
 
 #[test]
-fn scope_divider_shows_fold_icon_first_and_duration_and_toggles_collapse() {
+fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     let width = 80;
     let height = 24;
@@ -5774,7 +5774,7 @@ fn scope_divider_shows_fold_icon_first_and_duration_and_toggles_collapse() {
         buffer_text(&terminal)
             .lines()
             .filter(|row| !row.trim().is_empty())
-            .map(|row| row.strip_prefix(' ').unwrap_or(row).to_owned())
+            .map(|row| row.strip_prefix(' ').unwrap_or(row).trim_end().to_owned())
             .collect()
     };
 
@@ -5806,70 +5806,96 @@ fn scope_divider_shows_fold_icon_first_and_duration_and_toggles_collapse() {
     });
 
     let open_rows = rows_at(&mut panel);
-    let open_div = open_rows
+    let open_top = open_rows
         .iter()
-        .find(|r| r.contains("scope · run parser tests"))
-        .expect("open scope divider");
-    assert!(open_div.starts_with("▼ "), "{open_div:?}");
+        .find(|r| r.starts_with("╭─ scope: run parser tests"))
+        .expect("open scope top border");
+    assert!(open_top.ends_with("─╮"), "{open_top:?}");
     assert!(
-        open_div.contains("00:"),
-        "expected live duration: {open_div:?}"
+        open_top.contains("00:"),
+        "expected live duration while open: {open_top:?}"
+    );
+    assert!(
+        open_rows
+            .iter()
+            .any(|r| r.starts_with("│ ") && r.ends_with(" │") && r.contains("running test suite")),
+        "inner text must be framed inside open box: {open_rows:?}"
+    );
+    assert!(
+        !open_rows.iter().any(|r| r.starts_with("╰")),
+        "open scope must leave bottom unclosed: {open_rows:?}"
     );
 
+    let stats_summary = "◷ 4m58s / 2m57s · ↑ 769.4k ↓ 6.6k · » 22 t/s · t₁ 8.0s · ⛁ 90%";
     panel.tool_pending("s2".into(), "scope_close");
     panel.tool_start(ToolStartEvent {
         raw_input: Some(serde_json::json!({ "outcome": "tests pass" })),
         ..start("s2", "scope_close")
     });
-    panel.tool_done(ToolDoneEvent {
-        tool: "scope_close".into(),
-        output: Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
-            text: "Closed work scope.".into(),
-            instructions: None,
-            state: Some(serde_json::json!({
-                "outcome": "tests pass",
-                "stopped_bg": 1
+    panel.tool_done_with_scope_stats(
+        ToolDoneEvent {
+            tool: "scope_close".into(),
+            output: Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
+                text: "Closed work scope.".into(),
+                instructions: None,
+                state: Some(serde_json::json!({
+                    "outcome": "tests pass",
+                    "stopped_bg": 1
+                })),
+                loaded_tools: Vec::new(),
+                duration_ms: None,
             })),
-            loaded_tools: Vec::new(),
-            duration_ms: None,
-        })),
-        ..done("s2")
-    });
+            ..done("s2")
+        },
+        Some(stats_summary.into()),
+    );
 
     assert_eq!(panel.active_scope_goal(), None);
 
     let closed_rows = rows_at(&mut panel);
-    let closed_div = closed_rows
+    let closed_top = closed_rows
         .iter()
-        .find(|r| r.starts_with("▸ ── scope ·"))
-        .expect("collapsed scope divider");
-    assert!(closed_div.contains("stopped 1 bg"), "{closed_div:?}");
-    assert!(closed_rows.iter().any(|r| r.contains("✓ tests pass")));
-    assert!(!closed_rows.iter().any(|r| r.contains("running test suite")));
+        .find(|r| r.starts_with("╭─ scope: run parser tests"))
+        .expect("closed scope top border");
+    assert!(closed_top.ends_with("─╮"), "{closed_top:?}");
+    assert!(
+        !closed_top.contains("00:") && !closed_top.contains("stopped 1 bg"),
+        "closed top border must omit timing and metadata: {closed_top:?}"
+    );
+    assert!(
+        closed_rows
+            .iter()
+            .any(|r| r.starts_with("├") && r.ends_with("┤")),
+        "expected horizontal split inside closed box: {closed_rows:?}"
+    );
+    assert!(
+        closed_rows
+            .iter()
+            .any(|r| r.starts_with("│ ") && r.ends_with(" │") && r.contains("tests pass")),
+        "expected outcome under divider: {closed_rows:?}"
+    );
+    assert!(
+        closed_rows
+            .iter()
+            .any(|r| r.starts_with("│ ") && r.ends_with(" │") && r.contains(stats_summary)),
+        "expected scope stats summary in lower half: {closed_rows:?}"
+    );
+    assert!(
+        closed_rows
+            .iter()
+            .any(|r| r.starts_with("╰") && r.ends_with("╯")),
+        "expected closed bottom border: {closed_rows:?}"
+    );
 
     let div_row = buffer_text(&render(&mut panel, width, height))
         .lines()
-        .position(|r| r.contains("▸ ── scope ·"))
+        .position(|r| r.contains("scope: run parser tests"))
         .unwrap() as u16;
-    assert_eq!(panel.handle_click(div_row, 0, area), ClickOutcome::Handled);
-
-    let expanded_rows = rows_at(&mut panel);
-    let expanded_div = expanded_rows
-        .iter()
-        .find(|r| r.starts_with("▼ ── scope ·"))
-        .expect("expanded start divider");
+    assert_eq!(panel.handle_click(div_row, 0, area), ClickOutcome::None);
     assert!(
-        expanded_div.contains("run parser tests"),
-        "{expanded_div:?}"
-    );
-    assert!(
-        expanded_rows
+        rows_at(&mut panel)
             .iter()
-            .any(|r| r.contains("running test suite"))
+            .any(|r| r.contains("running test suite")),
+        "clicking closed scope header must not collapse inner messages"
     );
-    let end_div = expanded_rows
-        .iter()
-        .find(|r| r.starts_with("▼ ── scope closed"))
-        .expect("expanded end divider");
-    assert!(end_div.contains("stopped 1 bg"), "{end_div:?}");
 }

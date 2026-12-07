@@ -29,8 +29,8 @@ pub(super) fn extract_selection_text(
         // The rows we copy come from this wrap at the real width, so clamp
         // against it: a reflow can shrink a segment under a stored row.
         let seg_rows = seg.height(width);
-        let cols = seg.gutter_cols(width);
-        let body = width - cols;
+        let cols = seg.left_cols(width);
+        let body = seg.body_width(width);
         let body_origin = msg_area.x + cols;
 
         let (rel_start, start_col) = if i == start.seg {

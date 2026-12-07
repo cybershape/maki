@@ -10,9 +10,19 @@ use ratatui_image::{
 };
 
 use crate::terminal_image::InlineImage;
+use crate::theme;
 use crate::wrap;
 
 use super::segment::Segment;
+
+const FRAME_LEFT: &str = "│ ";
+const FRAME_RIGHT: &str = " │";
+
+struct RowChrome<'a> {
+    frame_cols: u16,
+    gutter_cols: u16,
+    marker: Option<&'a Span<'static>>,
+}
 
 pub(super) struct RenderCursor {
     skip: u16,
@@ -67,8 +77,11 @@ impl RenderCursor {
                 fallback.as_slice(),
                 height,
                 Style::default(),
-                0,
-                None,
+                RowChrome {
+                    frame_cols: 0,
+                    gutter_cols: 0,
+                    marker: None,
+                },
                 frame,
             );
             return;
@@ -106,8 +119,7 @@ impl RenderCursor {
         lines: &[Line<'static>],
         h: u16,
         base: Style,
-        gutter_cols: u16,
-        marker: Option<&Span<'static>>,
+        chrome: RowChrome<'_>,
         frame: &mut Frame,
     ) {
         if self.skip >= h {
@@ -120,18 +132,38 @@ impl RenderCursor {
         let visible_h = h
             .saturating_sub(self.skip)
             .min(self.bottom.saturating_sub(self.y));
-        let gutter_area = Rect::new(self.viewport.x, self.y, gutter_cols, visible_h);
-        let seg_area = Rect::new(
-            self.viewport.x + gutter_cols,
+        if chrome.frame_cols > 0 {
+            let border = theme::current().horizontal_rule;
+            let row_count = usize::from(visible_h);
+            let left_lines = vec![Line::from(Span::styled(FRAME_LEFT, border)); row_count];
+            let right_lines = vec![Line::from(Span::styled(FRAME_RIGHT, border)); row_count];
+            frame.render_widget(
+                Paragraph::new(left_lines),
+                Rect::new(self.viewport.x, self.y, chrome.frame_cols, visible_h),
+            );
+            frame.render_widget(
+                Paragraph::new(right_lines),
+                Rect::new(
+                    self.viewport.x + self.viewport.width - chrome.frame_cols,
+                    self.y,
+                    chrome.frame_cols,
+                    visible_h,
+                ),
+            );
+        }
+        let left_cols = chrome.frame_cols + chrome.gutter_cols;
+        let gutter_area = Rect::new(
+            self.viewport.x + chrome.frame_cols,
             self.y,
-            self.viewport.width - gutter_cols,
+            chrome.gutter_cols,
             visible_h,
         );
-        if gutter_cols > 0 {
-            let marker = Line::from(marker.cloned().unwrap_or_default());
+        let body_width = self.viewport.width - 2 * chrome.frame_cols - chrome.gutter_cols;
+        let seg_area = Rect::new(self.viewport.x + left_cols, self.y, body_width, visible_h);
+        if chrome.gutter_cols > 0 {
+            let marker = Line::from(chrome.marker.cloned().unwrap_or_default());
             frame.render_widget(Paragraph::new(marker).style(base), gutter_area);
         }
-        let body_width = self.viewport.width - gutter_cols;
         let p = Paragraph::new(wrap::visible_lines(lines, body_width, self.skip, visible_h))
             .style(base);
         self.skip = 0;
@@ -159,7 +191,8 @@ impl RenderCursor {
         if highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
-        let cols = seg.gutter_cols(self.viewport.width);
+        let frame_cols = seg.frame_cols(self.viewport.width);
+        let gutter_cols = seg.gutter_cols(self.viewport.width);
         let mut walk = seg.rows_from(self.skip, self.viewport.width);
         while self.y < self.bottom
             && let Some((lines, rows)) = walk.next_chunk(self.bottom - self.y)
@@ -174,7 +207,17 @@ impl RenderCursor {
                 .gutter
                 .as_ref()
                 .filter(|_| rows.start == 0 && self.skip == 0);
-            self.render(lines, rows.end - rows.start, base, cols, marker, frame);
+            self.render(
+                lines,
+                rows.end - rows.start,
+                base,
+                RowChrome {
+                    frame_cols,
+                    gutter_cols,
+                    marker,
+                },
+                frame,
+            );
         }
     }
 }
