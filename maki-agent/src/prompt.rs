@@ -381,11 +381,11 @@ fn default_tool_usage(prompt: PromptId, is_tool_enabled: &impl Fn(&str) -> bool)
             }
             if task {
                 let delegation = if batch {
-                    "- Delegate independent subtasks concurrently with **batch** of **task** calls."
+                    "- Use **task** ONLY for independent subtasks that need parallel execution (launch concurrently with **batch** of **task** calls)."
                 } else {
-                    "- Delegate subtasks with **task**."
+                    "- Use **task** ONLY for independent subtasks that need parallel execution."
                 };
-                lines.push(format!("{delegation} Set `after` to prerequisite task codenames when a subtask needs their outputs."));
+                lines.push(format!("{delegation} Set `after` to prerequisite task codenames when a subtask needs their outputs; never spawn a subagent for sequential work that shares your current context."));
             }
             lines.push("- Read files before editing them. Match surrounding context, conventions, and imports.".to_string());
             lines.push("- Prefer edits over full file writes.".to_string());

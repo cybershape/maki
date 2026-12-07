@@ -4,7 +4,7 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Use **scope_open** / **scope_close** (or **scope_next**) to isolate multi-turn local subtasks (e.g. test-fix loops, debugging, temporary dev servers) so intermediate steps fold out of context while only `outcome` returns; use **task** for independent parallel subagents.",
+  content = "- Use **scope_open** / **scope_close** (or **scope_next**) for sequential, context-coupled local subtasks (e.g. test-fix loops, debugging, temporary dev servers) so intermediate steps fold out of context while only `outcome` returns; reserve **task** strictly for independent parallel work.",
 })
 
 local OPEN_DESCRIPTION =
