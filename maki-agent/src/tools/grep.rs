@@ -43,7 +43,7 @@ fn validate_pattern(pattern: &str) -> Result<(), String> {
         }
         if (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r')) || byte == 0x7f {
             return Err(format!(
-                "{INVALID_REGEX}: {INVALID_REGEX_CTRL_PREFIX} control character U+{byte:04X}"
+                "{INVALID_REGEX}: {INVALID_REGEX_CTRL_PREFIX} control character U+{byte:04X}; {INVALID_REGEX_ESCAPING_NOTE}"
             ));
         }
     }
@@ -515,6 +515,7 @@ mod tests {
     #[test_case("foo\x0cbar",   Some("U+000C") ; "form_feed")]
     #[test_case("foo\x0bbar",   Some("U+000B") ; "vertical_tab")]
     #[test_case("foo\x01bar",   Some("U+0001") ; "other_control_char")]
+    #[test_case("foo\x7fbar",   Some("U+007F") ; "del_control_char")]
     #[test_case("foo\\bbar",    None           ; "escaped_word_boundary")]
     #[test_case("foo\tbar",     None           ; "literal_tab_allowed")]
     #[test_case("foo\nbar",     None           ; "literal_newline_allowed")]
@@ -525,12 +526,10 @@ mod tests {
                 let err = res.unwrap_err();
                 assert!(err.starts_with(INVALID_REGEX), "got: {err}");
                 assert!(err.contains(cp), "expected {cp} in: {err}");
-                if matches!(cp, "U+0008" | "U+000C" | "U+000B") {
-                    assert!(
-                        err.contains(INVALID_REGEX_ESCAPING_NOTE),
-                        "expected escaping note in: {err}"
-                    );
-                }
+                assert!(
+                    err.contains(INVALID_REGEX_ESCAPING_NOTE),
+                    "expected escaping note in: {err}"
+                );
             }
             None => assert!(res.is_ok(), "unexpected error: {res:?}"),
         }

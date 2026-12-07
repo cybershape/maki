@@ -2746,6 +2746,7 @@ dependencies = [
  "ignore",
  "jiff 0.2.46",
  "jsonrepair",
+ "jsonschema",
  "maki-config",
  "maki-otel",
  "maki-providers",

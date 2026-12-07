@@ -23,6 +23,7 @@ regex = { workspace = true }
 grep-searcher = { workspace = true }
 similar = { workspace = true }
 jsonrepair = { workspace = true }
+jsonschema = { workspace = true }
 jiff = { workspace = true }
 tokio = { workspace = true }
 arc-swap = { workspace = true }

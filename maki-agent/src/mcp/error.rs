@@ -18,6 +18,12 @@ pub enum McpError {
         message: String,
     },
 
+    #[error("server {server} tool error: {message}")]
+    ToolError { server: String, message: String },
+
+    #[error("invalid parameters for {tool}: {detail}")]
+    InvalidParams { tool: String, detail: String },
+
     #[error("server {server} sent an invalid {method} reply: {reason}")]
     InvalidReply {
         server: String,

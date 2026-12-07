@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
+use jsonschema::Validator;
 use maki_config::ProjectConfig;
 use maki_providers::{AgentError, ContentBlock, DEFER_LOADING_KEY, Message, Model, Role};
 use maki_storage::blocking;
@@ -261,6 +262,57 @@ struct ToolRef {
     /// Whether the published schema carries a `toolcall_reason` we injected.
     /// A field the server declared itself belongs to the tool, not to us.
     reason_injected: bool,
+    validator: Option<Arc<Validator>>,
+}
+
+fn compile_validator(qualified_name: &str, schema: &Value) -> Option<Arc<Validator>> {
+    match jsonschema::validator_for(schema) {
+        Ok(v) => Some(Arc::new(v)),
+        Err(e) => {
+            warn!(
+                tool = qualified_name,
+                error = %e,
+                "invalid MCP input schema, skipping local validation"
+            );
+            None
+        }
+    }
+}
+
+fn validate_args(
+    validator: Option<&Validator>,
+    qualified_name: &str,
+    args: &Value,
+) -> Result<(), McpError> {
+    let Some(validator) = validator else {
+        return Ok(());
+    };
+    let empty_obj;
+    let target = match args {
+        Value::Null => {
+            empty_obj = json!({});
+            &empty_obj
+        }
+        other => other,
+    };
+    let errors: Vec<String> = validator
+        .iter_errors(target)
+        .map(|e| {
+            let path = e.instance_path().to_string();
+            if path.is_empty() {
+                e.to_string()
+            } else {
+                format!("at {path}: {e}")
+            }
+        })
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(McpError::InvalidParams {
+        tool: qualified_name.to_owned(),
+        detail: errors.join("; "),
+    })
 }
 
 struct PromptRef {
@@ -773,15 +825,20 @@ impl McpHandle {
     }
 
     pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
-        let (raw_name, transport) = {
+        let (raw_name, transport, validator) = {
             let idx = self.index.load();
             let Some(t) = idx.tools.get(qualified_name) else {
                 return Err(McpError::UnknownTool {
                     name: qualified_name.into(),
                 });
             };
-            (t.raw_name.clone(), Arc::clone(&t.transport))
+            (
+                t.raw_name.clone(),
+                Arc::clone(&t.transport),
+                t.validator.clone(),
+            )
         };
+        validate_args(validator.as_deref(), qualified_name, args)?;
         transport.call_tool(&raw_name, args).await
     }
 
@@ -1277,6 +1334,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
             let mut functions = Vec::with_capacity(entry.tools.len());
             for t in &entry.tools {
                 let mut sanitized_schema = sanitize_tool_input_schema(t.input_schema.clone());
+                let validator = compile_validator(&t.qualified_name, &sanitized_schema);
                 let reason_injected = inject_toolcall_reason(&mut sanitized_schema);
                 tools.insert(
                     Arc::clone(&t.qualified_name),
@@ -1284,6 +1342,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                         raw_name: t.raw_name.clone(),
                         transport: Arc::clone(transport),
                         reason_injected,
+                        validator,
                     },
                 );
                 functions.push(McpFunctionInfo {
@@ -2187,6 +2246,62 @@ mod tests {
         assert_eq!(
             prompt.resolve("x").unwrap_err(),
             format!("{USAGE_PREFIX} /{PROMPT_DISPLAY} <{ARG_B}>")
+        );
+    }
+
+    #[test_case(json!({"action": "list"}), true ; "valid_enum")]
+    #[test_case(json!({"action": "navigate"}), false ; "invalid_enum")]
+    #[test_case(json!({}), false ; "missing_required")]
+    #[test_case(Value::Null, false ; "null_missing_required")]
+    #[test_case(json!({"action": 123}), false ; "wrong_type")]
+    #[tokio::test]
+    async fn call_tool_validates_against_input_schema(args: Value, expect_ok: bool) {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "new", "close"] }
+            },
+            "required": ["action"]
+        });
+        let session = test_support::echo_session(&[("browse.tabs", schema)]);
+        let res = session.call_tool("browse.tabs", &args).await;
+        if expect_ok {
+            assert!(res.is_ok(), "expected ok, got: {res:?}");
+        } else {
+            let err = res.expect_err("invalid args must fail local schema validation");
+            assert!(
+                matches!(err, McpError::InvalidParams { .. }),
+                "expected InvalidParams, got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn call_tool_accepts_null_when_no_required_fields() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer" }
+            }
+        });
+        let session = test_support::echo_session(&[("srv.list", schema)]);
+        let res = session.call_tool("srv.list", &Value::Null).await;
+        assert!(res.is_ok(), "expected ok, got: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn call_tool_skips_validation_when_schema_fails_to_compile() {
+        let broken_schema = json!({
+            "type": "object",
+            "properties": {
+                "x": { "type": "not-a-json-schema-type" }
+            }
+        });
+        let session = test_support::echo_session(&[("srv.broken", broken_schema)]);
+        let res = session.call_tool("srv.broken", &json!({"x": 1})).await;
+        assert!(
+            res.is_ok(),
+            "broken schema should fall back gracefully: {res:?}"
         );
     }
 }

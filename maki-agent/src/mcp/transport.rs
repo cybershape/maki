@@ -48,7 +48,6 @@ use super::oauth;
 use crate::ChildGuard;
 
 pub(super) const CLIENT_NAME: &str = "maki";
-const TOOL_ERROR_CODE: i64 = -1;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -236,9 +235,8 @@ impl McpTransport for Connection {
                 _ => joined_text(&result.content),
             };
             if result.is_error == Some(true) {
-                return Err(McpError::RpcError {
+                return Err(McpError::ToolError {
                     server: self.name.to_string(),
-                    code: TOOL_ERROR_CODE,
                     message: text,
                 });
             }
@@ -976,7 +974,10 @@ mod tests {
             .call_tool("echo", &json!({}))
             .await
             .expect_err("isError must surface as an error");
-        assert!(err.to_string().contains(TOOL_ERROR_TEXT), "got: {err}");
+        assert!(
+            matches!(&err, McpError::ToolError { message, .. } if message == TOOL_ERROR_TEXT),
+            "expected ToolError, got: {err}"
+        );
     }
 
     #[test_case(json!({"type": "resource", "resource": {"uri": "repo://a", "text": RESOURCE_TEXT}}), &[TOOL_TEXT, RESOURCE_TEXT] ; "embedded_text_resource")]

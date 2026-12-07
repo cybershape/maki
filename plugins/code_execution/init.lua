@@ -54,12 +54,26 @@ local JS_GATHER_BRACKET_HINT =
   "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
+local JS_STRING_QUOTE_HINT =
+  "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Use backticks (`` `...` ``), escape inner quotes, or call the `bash` tool directly."
 local JS_OCTAL_TEMPLATE_HINT =
   "\n\nHint: JS template literals forbid octal escapes like `\\000`. Use `\\x00`, `String.raw` / `\\\\000`, or single quotes instead."
 local JS_SLEEP_TIMEOUT_HINT =
   "\n\nHint: `sleep()` counts toward the %ds script execution budget. Do NOT poll files or background tasks in a loop; end your turn so background results wake you automatically."
 local JS_EXISTS_HINT =
   "\n\nHint: Use `fs.existsSync(path)` (or `glob`) to check whether a file exists without throwing."
+local JS_BROWSE_DEAD_TAB_HINT =
+  "\n\nHint: That browser tab is closed or detached; do not retry the same `tab` ID. Call `browse.tabs({ action: 'list' })` or `browse.tabs({ action: 'new', url })` to get a live tab."
+local JS_BROWSE_NEWLINE_HINT =
+  "\n\nHint: Outer JS expanded `\\n` into a literal newline inside the `browse.execute` string. Use `String.fromCharCode(10)` or `String.raw` (or `\\\\n` inside normal JS strings) instead."
+local BROWSE_ERR_MARKER = "browse__"
+local BROWSE_DEAD_TAB_PATTERNS = {
+  "Detached while handling command",
+  "tab went away",
+  "is gone (the tab was closed",
+}
+local BROWSE_UNCLOSED_STR_SUBSTR = "unexpected end of string"
+local BROWSE_EXECUTE_STACK_SUBSTR = "execute.js:"
 local READ_CALL_ERR_PREFIX = "Error: read:"
 local PATH_NOT_FOUND_SUBSTR = "path not found:"
 local JS_PROMISE_ALL = "Promise.all("
@@ -73,13 +87,10 @@ local JS_MISSING_GLOBAL_NOTES = {
 }
 local MCP_CALL_ERR_HINT =
   "\n\nHint: Parameter or runtime error in external library '%s'. Please inspect its schema using `%s` before retrying."
-local NON_SCHEMA_MCP_ERR_PATTERNS = {
-  "timed out after %d+%s*ms",
-  "TimeoutError:",
-  "execute%.js:%d+",
-  "The page navigated to ",
-  "net::ERR_",
-  "Chrome blocks browse",
+local SCHEMA_MCP_ERR_PATTERNS = {
+  "invalid parameters for ",
+  "returned error %-3260[012]:",
+  "unknown MCP tool:",
 }
 -- `alias` covers hyphens; what is left is a name no substitution can fix, like
 -- a leading digit. Binding it would raise a SyntaxError the model cannot act on.
@@ -201,13 +212,17 @@ local function js_error_location(code, err)
   end
   local col_nr = tonumber(col_str)
   local candidates = {}
-  local err_positions = {}
+  local err_locs = {}
   local function push_line(nr)
     if lines[nr] then
       candidates[#candidates + 1] = lines[nr]
-      if col_nr then
-        err_positions[#err_positions + 1] = line_starts[nr] + math.min(col_nr - 1, #lines[nr])
-      end
+      local line_start = line_starts[nr]
+      local line_end = line_start + #lines[nr]
+      err_locs[#err_locs + 1] = {
+        stop_pos = col_nr and (line_start + math.min(col_nr - 1, #lines[nr])) or nil,
+        line_start = line_start,
+        line_end = line_end,
+      }
     end
   end
   push_line(line_nr)
@@ -218,7 +233,7 @@ local function js_error_location(code, err)
   if #candidates == 0 then
     return nil
   end
-  return candidates, err_positions
+  return candidates, err_locs
 end
 
 local REGEX_PREFIX_BYTES = {
@@ -247,14 +262,29 @@ local function is_ident_byte(b)
   return b and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 36)
 end
 
-local function enclosing_bracket_at(code, stop_pos)
+local function js_lex_context(code, stop_pos, line_start, line_end)
   local stack = {}
   local i = 1
-  local len = math.min(stop_pos - 1, #code)
+  local scan_end = line_end or (stop_pos and (stop_pos - 1) or 0)
+  local len = math.min(scan_end, #code)
   local in_template = false
   local prev_sig_byte = nil
   local prev_ident = nil
   local regex_allowed = true
+  local saw_newline = false
+  local stop_bracket = nil
+  local stop_prev_sig = nil
+  local stop_captured = not stop_pos
+  local has_triple_quote = false
+  local has_statement_import = false
+
+  local function capture_stop_before()
+    if not stop_captured and i >= stop_pos then
+      stop_bracket = stack[#stack]
+      stop_prev_sig = prev_sig_byte
+      stop_captured = true
+    end
+  end
 
   local function skip_quoted(quote, start_idx)
     local j = start_idx + 1
@@ -263,12 +293,14 @@ local function enclosing_bracket_at(code, stop_pos)
       if b == 92 then
         j = j + 2
       elseif b == quote then
-        return j + 1
+        return j + 1, false
+      elseif b == 10 or b == 13 then
+        return j, true
       else
         j = j + 1
       end
     end
-    return len + 1
+    return len + 1, true
   end
 
   local function skip_regex(start_idx)
@@ -295,7 +327,17 @@ local function enclosing_bracket_at(code, stop_pos)
     return len + 1
   end
 
+  local function inside_call_stack()
+    for _, frame in ipairs(stack) do
+      if frame.kind == "(" or frame.is_call_options then
+        return true
+      end
+    end
+    return false
+  end
+
   while i <= len do
+    capture_stop_before()
     if in_template then
       local b = code:byte(i)
       if b == 92 then
@@ -305,6 +347,7 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = 96
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
         i = i + 1
       elseif b == 36 and i < len and code:byte(i + 1) == 123 then
         stack[#stack + 1] = { kind = "${" }
@@ -312,30 +355,60 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = 123
         prev_ident = nil
         regex_allowed = true
+        saw_newline = false
         i = i + 2
       else
         i = i + 1
       end
     else
       local b = code:byte(i)
-      if b == 32 or b == 9 or b == 10 or b == 13 then
+      if b == 32 or b == 9 then
+        i = i + 1
+      elseif b == 10 or b == 13 then
+        saw_newline = true
         i = i + 1
       elseif b == 47 and i < len and code:byte(i + 1) == 47 then
         local nl = code:find("\n", i + 2, true)
+        if nl and nl <= len then
+          saw_newline = true
+        end
         i = nl and (nl + 1) or (len + 1)
       elseif b == 47 and i < len and code:byte(i + 1) == 42 then
         local close = code:find("*/", i + 2, true)
+        local nl = code:find("\n", i + 2, true)
+        if nl and (not close or nl < close + 2) then
+          saw_newline = true
+        end
         i = close and (close + 2) or (len + 1)
       elseif b == 47 and regex_allowed then
-        i = skip_regex(i)
+        local next_i = skip_regex(i)
+        if not stop_captured and next_i > stop_pos then
+          stop_bracket = stack[#stack]
+          stop_prev_sig = nil
+          stop_captured = true
+        end
+        i = next_i
         prev_sig_byte = 47
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
       elseif b == 39 or b == 34 then
-        i = skip_quoted(b, i)
-        prev_sig_byte = b
+        if line_start and i >= line_start and prev_sig_byte ~= b and (i == 1 or code:byte(i - 1) ~= 92) then
+          if code:sub(i, i + 2) == string.char(b):rep(3) then
+            has_triple_quote = true
+          end
+        end
+        local next_i, unclosed = skip_quoted(b, i)
+        if not stop_captured and next_i > stop_pos then
+          stop_bracket = stack[#stack]
+          stop_prev_sig = nil
+          stop_captured = true
+        end
+        i = next_i
+        prev_sig_byte = unclosed and nil or b
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
       elseif b == 96 then
         in_template = true
         i = i + 1
@@ -343,29 +416,57 @@ local function enclosing_bracket_at(code, stop_pos)
         while i <= len and is_ident_byte(code:byte(i)) do
           i = i + 1
         end
+        if not stop_captured and i > stop_pos then
+          stop_bracket = stack[#stack]
+          stop_prev_sig = prev_sig_byte
+          stop_captured = true
+        end
         prev_ident = nil
         prev_sig_byte = code:byte(i - 1)
         regex_allowed = false
+        saw_newline = false
       elseif is_ident_byte(b) then
         local start_i = i
         while i <= len and is_ident_byte(code:byte(i)) do
           i = i + 1
         end
-        prev_ident = code:sub(start_i, i - 1)
+        local ident = code:sub(start_i, i - 1)
+        if line_start and start_i >= line_start and ident == "import" and not inside_call_stack() then
+          local at_stmt_start = prev_sig_byte == nil or prev_sig_byte == 59 or prev_sig_byte == 125 or saw_newline
+          if at_stmt_start then
+            local k = i
+            while k <= #code and (code:byte(k) == 32 or code:byte(k) == 9) do
+              k = k + 1
+            end
+            local next_b = code:byte(k)
+            if next_b ~= 40 and next_b ~= 46 and next_b ~= 58 then
+              has_statement_import = true
+            end
+          end
+        end
+        if not stop_captured and i > stop_pos then
+          stop_bracket = stack[#stack]
+          stop_prev_sig = prev_sig_byte
+          stop_captured = true
+        end
+        prev_ident = ident
         prev_sig_byte = code:byte(i - 1)
         regex_allowed = prev_ident == "return"
+        saw_newline = false
       elseif b == 40 then
         local is_call = prev_ident ~= nil
         stack[#stack + 1] = { kind = "(", is_gather = prev_ident == "gather", is_call = is_call }
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = true
+        saw_newline = false
         i = i + 1
       elseif b == 91 then
         stack[#stack + 1] = { kind = "[" }
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = true
+        saw_newline = false
         i = i + 1
       elseif b == 123 then
         local top = stack[#stack]
@@ -374,6 +475,7 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = true
+        saw_newline = false
         i = i + 1
       elseif b == 41 then
         if stack[#stack] and stack[#stack].kind == "(" then
@@ -382,6 +484,7 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
         i = i + 1
       elseif b == 93 then
         if stack[#stack] and stack[#stack].kind == "[" then
@@ -390,6 +493,7 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
         i = i + 1
       elseif b == 125 then
         local top = stack[#stack]
@@ -402,66 +506,121 @@ local function enclosing_bracket_at(code, stop_pos)
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = false
+        saw_newline = false
         i = i + 1
       else
         prev_sig_byte = b
         prev_ident = nil
         regex_allowed = REGEX_PREFIX_BYTES[b] == true
+        saw_newline = false
         i = i + 1
       end
     end
   end
 
-  return stack[#stack]
+  if not stop_captured then
+    stop_bracket = stack[#stack]
+    stop_prev_sig = prev_sig_byte
+  end
+
+  return {
+    top = stop_bracket,
+    prev_sig_byte = stop_prev_sig,
+    has_triple_quote = has_triple_quote,
+    has_statement_import = has_statement_import,
+  }
+end
+
+local function is_obj_or_str_tok_err(err)
+  return err:find("Unexpected token '}'", 1, true)
+    or err:find("Unexpected token ']'", 1, true)
+    or err:find("Unexpected token ','", 1, true)
+    or err:find("Unexpected string", 1, true)
+    or err:find("unexpected end of string", 1, true)
+end
+
+local function js_syntax_lexes(code, err)
+  local candidates, err_locs = js_error_location(code, err)
+  if not candidates then
+    return nil
+  end
+  local lexes = {}
+  for idx, loc in ipairs(err_locs) do
+    lexes[idx] = js_lex_context(code, loc.stop_pos, loc.line_start, loc.line_end)
+  end
+  return lexes
+end
+
+local function has_statement_import(lexes)
+  if not lexes then
+    return false
+  end
+  for _, lex in ipairs(lexes) do
+    if lex.has_statement_import then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_string_quote_break(err, lex)
+  if lex.prev_sig_byte ~= 39 and lex.prev_sig_byte ~= 34 then
+    return false
+  end
+  return err:find("Unexpected token '\\'", 1, true)
+    or err:find("Unexpected identifier", 1, true)
+    or err:find("Unexpected string", 1, true)
+    or err:find("Unexpected number", 1, true)
+    or err:find("expecting '}'", 1, true)
+    or err:find("expecting ','", 1, true)
+    or err:find("expecting ')'", 1, true)
+    or err:find("unexpected end of string", 1, true)
 end
 
 local function js_syntax_hints(code, err)
-  if not err:find("SyntaxError:", 1, true) then
+  if err:find("^runtime error:") or not err:find("SyntaxError:", 1, true) then
     return ""
   end
   if err:find("Octal escape sequences are not allowed", 1, true) then
     return JS_OCTAL_TEMPLATE_HINT
   end
-  local candidates, err_positions = js_error_location(code, err)
-  if not candidates then
+  local lexes = js_syntax_lexes(code, err)
+  if not lexes then
     return ""
   end
 
   if err:find("Unexpected token ']'", 1, true) then
-    for _, pos in ipairs(err_positions) do
-      local top = enclosing_bracket_at(code, pos)
-      if top and top.kind == "(" and top.is_gather then
+    for _, lex in ipairs(lexes) do
+      if lex.top and lex.top.kind == "(" and lex.top.is_gather then
         return JS_GATHER_BRACKET_HINT
       end
     end
   end
 
   if err:find("Unexpected token '}'", 1, true) or err:find("Unexpected token ','", 1, true) then
-    for _, pos in ipairs(err_positions) do
-      local top = enclosing_bracket_at(code, pos)
-      if top and top.kind == "{" and top.is_call_options then
+    for _, lex in ipairs(lexes) do
+      if lex.top and lex.top.kind == "{" and lex.top.is_call_options then
         return JS_OBJECT_KEY_HINT
       end
     end
   end
 
-  for _, line in ipairs(candidates) do
-    if line:find("'''", 1, true) or line:find('"""', 1, true) then
-      return JS_TRIPLE_QUOTE_HINT
+  if not err:find("Unexpected token '\\'", 1, true) then
+    for _, lex in ipairs(lexes) do
+      if lex.has_triple_quote then
+        return JS_TRIPLE_QUOTE_HINT
+      end
     end
   end
 
-  local is_obj_or_str_tok = err:find("Unexpected token '}'", 1, true)
-    or err:find("Unexpected token ']'", 1, true)
-    or err:find("Unexpected token ','", 1, true)
-    or err:find("Unexpected string", 1, true)
-    or err:find("unexpected end of string", 1, true)
-  if not is_obj_or_str_tok then
-    for _, line in ipairs(candidates) do
-      if line:match("^%s*import%f[^%w_$]") or line:match(";%s*import%f[^%w_$]") then
-        return JS_IMPORT_HINT
-      end
+  for _, lex in ipairs(lexes) do
+    if is_string_quote_break(err, lex) then
+      return JS_STRING_QUOTE_HINT
     end
+  end
+
+  if not is_obj_or_str_tok_err(err) and has_statement_import(lexes) then
+    return JS_IMPORT_HINT
   end
 
   return ""
@@ -470,6 +629,16 @@ end
 local function js_runtime_hints(err)
   if err:find(READ_CALL_ERR_PREFIX, 1, true) and err:find(PATH_NOT_FOUND_SUBSTR, 1, true) then
     return JS_EXISTS_HINT
+  end
+  if err:find(BROWSE_ERR_MARKER, 1, true) then
+    for _, pat in ipairs(BROWSE_DEAD_TAB_PATTERNS) do
+      if err:find(pat, 1, true) then
+        return JS_BROWSE_DEAD_TAB_HINT
+      end
+    end
+    if err:find(BROWSE_UNCLOSED_STR_SUBSTR, 1, true) and err:find(BROWSE_EXECUTE_STACK_SUBSTR, 1, true) then
+      return JS_BROWSE_NEWLINE_HINT
+    end
   end
   return ""
 end
@@ -491,8 +660,8 @@ local function js_stack_line_calls(code, err, lib_name, known_fns)
   return nil
 end
 
-local function is_non_schema_mcp_err(err)
-  for _, pat in ipairs(NON_SCHEMA_MCP_ERR_PATTERNS) do
+local function is_schema_mcp_err(err)
+  for _, pat in ipairs(SCHEMA_MCP_ERR_PATTERNS) do
     if err:find(pat) then
       return true
     end
@@ -508,13 +677,7 @@ local function mcp_library_hint(libs, code, err)
     return string.format('library_help({ library_name: "%s", function_name: "%s" })', lib_name, fn_name)
   end
 
-  local allow_import_scan = not (
-    err:find("Unexpected token '}'", 1, true)
-    or err:find("Unexpected token ']'", 1, true)
-    or err:find("Unexpected token ','", 1, true)
-    or err:find("Unexpected string", 1, true)
-    or err:find("unexpected end of string", 1, true)
-  )
+  local allow_import_scan = not is_obj_or_str_tok_err(err) and has_statement_import(js_syntax_lexes(code, err))
   local mcp_wires = {}
   for _, lib in ipairs(libs) do
     local lib_name = identifier_alias(lib.name)
@@ -545,10 +708,10 @@ local function mcp_library_hint(libs, code, err)
     return ""
   end
 
-  local non_schema_err = is_non_schema_mcp_err(err)
+  local schema_err = is_schema_mcp_err(err)
   local tool_prefix = err:match("^runtime error: Error: ([%a_][%w_%-]*):")
   if tool_prefix then
-    local matched = not non_schema_err and mcp_wires[tool_prefix] or nil
+    local matched = schema_err and mcp_wires[tool_prefix] or nil
     if not matched then
       return ""
     end
@@ -566,7 +729,7 @@ local function mcp_library_hint(libs, code, err)
           known_fns[fn_name] = true
           local wire = lib_name .. "__" .. fn_name
           local raw_wire = lib.name .. "__" .. name_str
-          if not non_schema_err and (err:find(wire, 1, true) or err:find(raw_wire, 1, true)) then
+          if schema_err and (err:find(wire, 1, true) or err:find(raw_wire, 1, true)) then
             return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, fn_name))
           end
         end
@@ -653,7 +816,7 @@ local function common_description_parts(batch_disabled, mcp_lib_names)
       and " The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
     or ""
   local concurrency = string.format(
-    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: 'x' }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
+    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: String.raw`x` }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
     concurrency_label,
     batch_note
   )
@@ -685,7 +848,7 @@ Purpose:
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
 - All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- Preserve regex backslashes in nested grep calls with String.raw, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
+- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\` and wrap nested patterns in `String.raw` so JS keeps backslashes, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
 - Tool results are complete. Only what you print/return is capped.
 %s
 - Built-in globals (no import needed): `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s

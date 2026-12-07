@@ -26,7 +26,7 @@ local DELIMITER_ERR_SUBSTRS = {
 local INVALID_REGEX_HINT =
   "\n\nHint: Check balanced parentheses and backslash escapes (in JS strings, escape backslashes as `\\\\` or use `String.raw` template literals)."
 local DELIMITER_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(`; use `String.raw` (e.g. ``String.raw`foo\\(|bar\\{` ``) or double-escape `\\\\(`."
+  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(` and `\\b` becomes backspace `U+0008`; use `String.raw` (e.g. ``String.raw`foo\\(|\\bfoo\\b` ``) or double-escape `\\\\(`."
 
 local function has_delimiter_error(msg)
   for _, substr in ipairs(DELIMITER_ERR_SUBSTRS) do
@@ -273,7 +273,7 @@ maki.api.register_tool({
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` JS strings use `String.raw` (e.g. ``String.raw`foo\(` ``) so JS does not strip `\`.
+- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` JS strings use `String.raw` (e.g. ``String.raw`foo\(|Bar\{` ``) so JS does not strip `\`.
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
   schema = {

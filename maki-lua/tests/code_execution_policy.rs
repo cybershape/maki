@@ -1501,6 +1501,10 @@ fn describe_names_the_js_sandbox_and_signatures() {
         "expected JS object signature, got: {desc}"
     );
     assert!(
+        desc.contains("grep({ pattern: String.raw`x` })"),
+        "concurrency example should use String.raw for grep: {desc}"
+    );
+    assert!(
         !desc.contains("Monty sandbox"),
         "JS description must not mention Monty sandbox"
     );
@@ -1928,6 +1932,26 @@ const BROWSE_ERR_HOOK: &str = r#"maki.api.set_slot("tool.browse__execute.input",
     true
     ; "schema_invalid_params_still_hints"
 )]
+#[test_case::test_case(
+    "server browse returned error -32600: Invalid Request",
+    true
+    ; "schema_invalid_request_still_hints"
+)]
+#[test_case::test_case(
+    "server browse returned error -32601: Method not found",
+    true
+    ; "schema_method_not_found_still_hints"
+)]
+#[test_case::test_case(
+    "server browse tool error: tab: 1\n\nError: Detached while handling command",
+    false
+    ; "tool_error_detached_does_not_hint"
+)]
+#[test_case::test_case(
+    "server mdserver tool error: target text not found",
+    false
+    ; "tool_error_target_text_not_found_does_not_hint"
+)]
 fn mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: bool) {
     let (reg, host) = setup();
     host.load_source("browse_err_hook", BROWSE_ERR_HOOK)
@@ -1943,6 +1967,30 @@ fn mcp_runtime_vs_schema_error_hint(simulated_err: &str, expect_mcp_hint: bool) 
         err.contains(BROWSE_MCP_HINT_PREFIX),
         expect_mcp_hint,
         "MCP hint mismatch for `{simulated_err}`: {err}"
+    );
+}
+
+#[test_case::test_case("await srv.tabs({ action: 'navigate' });" ; "invalid_enum")]
+#[test_case::test_case("await srv.tabs({});" ; "missing_required")]
+fn mcp_local_schema_validation_hints_library_help(code: &str) {
+    let (reg, _host) = setup();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["list", "new", "close"] }
+        },
+        "required": ["action"]
+    });
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(echo_session(&[("srv.tabs", schema)]));
+    });
+
+    let err = exec_code(&reg, &ctx, code).expect_err("schema violation must fail locally");
+    assert!(err.contains("invalid parameters for "), "got: {err}");
+    assert!(err.contains(MCP_HINT_PREFIX), "got: {err}");
+    assert!(
+        err.contains("library_help({ library_name: \"srv\", function_name: \"tabs\" })"),
+        "got: {err}"
     );
 }
 
@@ -2165,9 +2213,13 @@ fn object_key_syntax_hint_precision(code: &str, expect_hint: bool) {
 }
 
 const OCTAL_TEMPLATE_HINT_SUBSTR: &str = "JS template literals forbid octal escapes";
+const STRING_QUOTE_HINT_SUBSTR: &str = "broke out of a JavaScript string literal";
+const BROWSE_DEAD_TAB_HINT_SUBSTR: &str = "That browser tab is closed or detached";
+const BROWSE_NEWLINE_HINT_SUBSTR: &str = "String.fromCharCode(10)";
 const SLEEP_TIMEOUT_HINT_SUBSTR: &str = "counts toward the 1s script execution budget";
 const NESTED_GREP_BALANCED_HINT: &str = "Check balanced parentheses and backslash escapes";
 const NESTED_GREP_DELIMITER_HINT: &str = "silently stripped to `(`";
+const NESTED_GREP_WORD_BOUNDARY_HINT: &str = "`\\b` becomes backspace `U+0008`";
 const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
 const NESTED_GREP_ESCAPING_NOTE: &str = "inside JSON tool arguments, backslashes inside String.raw";
 
@@ -2267,6 +2319,105 @@ fn nested_grep_delimiter_hint_targets_literal_brackets(pattern: &str, expect_del
         err.contains(NESTED_GREP_DELIMITER_HINT),
         expect_delimiter_hint,
         "unexpected delimiter hint for {pattern:?}: {err}"
+    );
+    assert_eq!(
+        err.contains(NESTED_GREP_WORD_BOUNDARY_HINT),
+        expect_delimiter_hint,
+        "unexpected word-boundary U+0008 note for {pattern:?}: {err}"
+    );
+}
+
+#[test_case::test_case(
+    r#"await bash({ command: 'ssh host '\''docker inspect'\''' });"#
+    ; "bash_single_quote_escape"
+)]
+#[test_case::test_case(
+    r#"await bash({ command: "... python3 -c 'from pathlib import Path; import sys; f.name=="AGENTS.md"'" });"#
+    ; "bash_nested_python_import_with_broken_double_quote"
+)]
+fn broken_js_string_quotes_emit_quote_hint_without_false_positives(code: &str) {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
+
+    let err = exec_code(&reg, &ctx, code).expect_err("broken JS string quotes must fail");
+    assert!(err.contains("SyntaxError:"), "got: {err}");
+    assert!(
+        err.contains(STRING_QUOTE_HINT_SUBSTR),
+        "expected string quote hint for {code:?}, got: {err}"
+    );
+    assert!(
+        !err.contains(JS_TRIPLE_QUOTE_HINT_SUBSTR),
+        "must not false-trigger triple quote hint for {code:?}: {err}"
+    );
+    assert!(
+        !err.contains(JS_IMPORT_HINT_SUBSTR),
+        "must not false-trigger ES import hint for {code:?}: {err}"
+    );
+}
+
+#[test]
+fn broken_bash_string_with_mcp_lib_import_does_not_emit_mcp_import_hint() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
+
+    let code = r#"await bash({ command: "python3 -c 'import srv; f.name=="AGENTS.md"'" });"#;
+    let err = exec_code(&reg, &ctx, code).expect_err("broken JS string quotes must fail");
+    assert!(err.contains("SyntaxError:"), "got: {err}");
+    assert!(
+        err.contains(STRING_QUOTE_HINT_SUBSTR),
+        "expected string quote hint, got: {err}"
+    );
+    assert!(
+        !err.contains("is an external library"),
+        "must not false-trigger external library import hint: {err}"
+    );
+}
+
+#[test_case::test_case(
+    "server browse tool error: tab: 1\n\nError: Detached while handling command",
+    BROWSE_DEAD_TAB_HINT_SUBSTR
+    ; "detached_tab"
+)]
+#[test_case::test_case(
+    "server browse tool error: tab went away",
+    BROWSE_DEAD_TAB_HINT_SUBSTR
+    ; "tab_went_away"
+)]
+#[test_case::test_case(
+    "server browse tool error: Target page 1 is gone (the tab was closed)",
+    BROWSE_DEAD_TAB_HINT_SUBSTR
+    ; "tab_was_closed"
+)]
+#[test_case::test_case(
+    "server browse tool error: SyntaxError: unexpected end of string\n    at <anonymous> (execute.js:1:23)",
+    BROWSE_NEWLINE_HINT_SUBSTR
+    ; "execute_js_expanded_newline"
+)]
+fn browse_runtime_errors_emit_targeted_hints_without_mcp_hint(
+    simulated_err: &str,
+    expected_hint: &str,
+) {
+    let (reg, host) = setup();
+    host.load_source("browse_err_hook", BROWSE_ERR_HOOK)
+        .expect("browse error hook should load");
+    let ctx = shaped_ctx(&reg, with_mcp(BROWSE_EXECUTE_TOOL));
+
+    let code = format!(
+        "await browse.execute({{ code: {} }});",
+        serde_json::to_string(simulated_err).unwrap()
+    );
+    let err = exec_code(&reg, &ctx, &code).expect_err("simulated browse error must fail");
+    assert!(
+        err.contains(expected_hint),
+        "expected browse hint {expected_hint:?}, got: {err}"
+    );
+    assert!(
+        !err.contains(BROWSE_MCP_HINT_PREFIX),
+        "must not stack MCP hint: {err}"
+    );
+    assert!(
+        !err.contains(STRING_QUOTE_HINT_SUBSTR),
+        "runtime browse error must not trigger JS syntax hint: {err}"
     );
 }
 
