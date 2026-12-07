@@ -5238,7 +5238,10 @@ fn long_report_stays_on_one_line_and_keeps_its_expand_arrow() {
     let [preview] = rows.as_slice() else {
         panic!("the collapsed report should fit on one row: {rows:?}");
     };
-    assert!(preview.trim_start().starts_with(REPORT_INDICATOR), "{preview}");
+    assert!(
+        preview.trim_start().starts_with(REPORT_INDICATOR),
+        "{preview}"
+    );
     assert!(preview.ends_with(NOTICE_COLLAPSED_MARK), "{preview}");
 
     let area = Rect::new(0, 0, NARROW_WIDTH, VIEW_HEIGHT);
@@ -5758,4 +5761,115 @@ fn scroll_to_bottom_indicator_shows_when_scrolled_up_and_clicking_resets() {
     let terminal = render(&mut panel, width, height);
     let cell_at_bottom = &terminal.backend().buffer()[(center_col, bottom_row)];
     assert_ne!(cell_at_bottom.symbol(), super::SCROLL_TO_BOTTOM_CHAR);
+}
+
+#[test]
+fn scope_divider_shows_fold_icon_first_and_duration_and_toggles_collapse() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let width = 80;
+    let height = 24;
+    let area = Rect::new(0, 0, width, height);
+    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
+        let terminal = render(p, width, height);
+        buffer_text(&terminal)
+            .lines()
+            .filter(|row| !row.trim().is_empty())
+            .map(|row| row.strip_prefix(' ').unwrap_or(row).to_owned())
+            .collect()
+    };
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "fix parser".into()));
+
+    panel.tool_pending("s1".into(), "scope_open");
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "goal": "run parser tests" })),
+        ..start("s1", "scope_open")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "scope_open".into(),
+        output: Arc::new(ToolOutput::Plain("opened".into())),
+        ..done("s1")
+    });
+
+    assert_eq!(panel.active_scope_goal(), Some("run parser tests"));
+
+    panel.text_delta("running test suite");
+    panel.tool_pending("b1".into(), BASH_TOOL_NAME);
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "command": "cargo test" })),
+        summary: "cargo test".into(),
+        ..start("b1", BASH_TOOL_NAME)
+    });
+    panel.tool_done(ToolDoneEvent {
+        output: Arc::new(ToolOutput::Plain("all green".into())),
+        ..done("b1")
+    });
+
+    let open_rows = rows_at(&mut panel);
+    let open_div = open_rows
+        .iter()
+        .find(|r| r.contains("scope · run parser tests"))
+        .expect("open scope divider");
+    assert!(open_div.starts_with("▼ "), "{open_div:?}");
+    assert!(
+        open_div.contains("00:"),
+        "expected live duration: {open_div:?}"
+    );
+
+    panel.tool_pending("s2".into(), "scope_close");
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "outcome": "tests pass" })),
+        ..start("s2", "scope_close")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "scope_close".into(),
+        output: Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
+            text: "Closed work scope.".into(),
+            instructions: None,
+            state: Some(serde_json::json!({
+                "outcome": "tests pass",
+                "stopped_bg": 1
+            })),
+            loaded_tools: Vec::new(),
+            duration_ms: None,
+        })),
+        ..done("s2")
+    });
+
+    assert_eq!(panel.active_scope_goal(), None);
+
+    let closed_rows = rows_at(&mut panel);
+    let closed_div = closed_rows
+        .iter()
+        .find(|r| r.starts_with("▸ ── scope ·"))
+        .expect("collapsed scope divider");
+    assert!(closed_div.contains("stopped 1 bg"), "{closed_div:?}");
+    assert!(closed_rows.iter().any(|r| r.contains("✓ tests pass")));
+    assert!(!closed_rows.iter().any(|r| r.contains("running test suite")));
+
+    let div_row = buffer_text(&render(&mut panel, width, height))
+        .lines()
+        .position(|r| r.contains("▸ ── scope ·"))
+        .unwrap() as u16;
+    assert_eq!(panel.handle_click(div_row, 0, area), ClickOutcome::Handled);
+
+    let expanded_rows = rows_at(&mut panel);
+    let expanded_div = expanded_rows
+        .iter()
+        .find(|r| r.starts_with("▼ ── scope ·"))
+        .expect("expanded start divider");
+    assert!(
+        expanded_div.contains("run parser tests"),
+        "{expanded_div:?}"
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("running test suite"))
+    );
+    let end_div = expanded_rows
+        .iter()
+        .find(|r| r.starts_with("▼ ── scope closed"))
+        .expect("expanded end divider");
+    assert!(end_div.contains("stopped 1 bg"), "{end_div:?}");
 }

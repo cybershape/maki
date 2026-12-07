@@ -16,6 +16,7 @@ use super::history::{
     History, remove_orphaned_tool_results, stamp_new, strip_reasoning_effort, strip_thinking,
 };
 use super::hook::{AgentHooks, AgentSlot};
+use super::spine::SpineState;
 use super::streaming::{
     StreamError, StreamRequest, StreamedResponse, min_output, stream_with_retry,
 };
@@ -503,16 +504,27 @@ pub(super) async fn compact_history(
     let summarized = history.len().saturating_sub(carry_len);
     let active_tasks =
         active_background_tasks_note(history.as_slice(), summarized, hooks.session_id);
-    let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
+    let prefix_slice = &history.as_slice()[..summarized];
+    let spine = SpineState::from_messages(prefix_slice);
+    let mut compaction_history: Vec<Message> = spine.compile_for_model(prefix_slice);
     remove_orphaned_tool_results(&mut compaction_history);
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
     strip_reasoning_effort(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    let prompt = match active_tasks {
-        Some(note) => format!("{}\n\n{note}", summary_prompt(config, instructions)),
-        None => summary_prompt(config, instructions),
-    };
+    let active_scope_note = spine.active.as_ref().map(|scope| {
+        format!(
+            "Active open work scope at compaction (now folded into this summary; start fresh without calling scope_close): {}",
+            scope.goal
+        )
+    });
+    let mut prompt = summary_prompt(config, instructions);
+    if let Some(note) = active_tasks {
+        prompt = format!("{prompt}\n\n{note}");
+    }
+    if let Some(note) = active_scope_note {
+        prompt = format!("{prompt}\n\n{note}");
+    }
     compaction_history.push(Message::user(prompt));
 
     let empty_tools = serde_json::json!([]);

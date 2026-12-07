@@ -1973,6 +1973,23 @@ for _, s in ipairs(maki.agent.list({ session = id })) do
 end
 ```
 
+---
+
+### `maki.agent.close_scope_tasks()` {#maki-agent-close_scope_tasks}
+
+```lua
+maki.agent.close_scope_tasks({ctx})
+```
+
+Stops and forgets background tasks started inside the currently open work
+scope, returning how many running tasks were stopped.
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) The tool handler's context.
+
+**Returns:** (`integer`) Count of background tasks stopped.
+
 
 ## maki.agent.Session {#maki-agent-Session}
 

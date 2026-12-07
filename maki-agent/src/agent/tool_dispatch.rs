@@ -13,6 +13,9 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
 use crate::agent::CallInstructions;
+use crate::agent::spine::{
+    SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, ScopeToolKind, SpineState, TASK_TOOL,
+};
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
 use crate::mcp::{McpSession, UNKNOWN_MCP, internal_tool_name, is_wire_name};
@@ -52,6 +55,12 @@ const MCP_SERVER_GONE: &str =
     "Its MCP server is not connected or no longer offers it, so it cannot be called now.";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 pub const MCP_SUMMARY_PREFIX: &str = "mcp: ";
+const SCOPE_ALREADY_OPEN_ERR: &str =
+    "a work scope is already open; close it with scope_close or advance with scope_next";
+const SCOPE_MULTIPLE_OPEN_ERR: &str = "only one scope_open may be called per turn";
+const SCOPE_NOT_OPEN_ERR: &str = "no work scope is currently open";
+const SCOPE_CLOSE_ALONE_ERR: &str = "scope_close and scope_next must be called alone in their own turn after inner tool calls finish";
+const TASK_IN_OPEN_SCOPE_ERR: &str = "cannot call task inside an open work scope; close the scope first or launch tasks from the root";
 
 const SOURCE_NATIVE: &str = "native";
 const SOURCE_LOCAL: &str = "local";
@@ -1387,6 +1396,40 @@ async fn execute_mcp_tool(
 }
 
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
+fn scope_guard_error(
+    name: &str,
+    spine: &SpineState,
+    total_calls: usize,
+    seen_open: &mut bool,
+    opens_this_turn: bool,
+) -> Option<&'static str> {
+    match ScopeToolKind::from_name(name) {
+        Some(ScopeToolKind::Open) => {
+            if spine.has_open_scope() {
+                Some(SCOPE_ALREADY_OPEN_ERR)
+            } else if *seen_open {
+                Some(SCOPE_MULTIPLE_OPEN_ERR)
+            } else {
+                *seen_open = true;
+                None
+            }
+        }
+        Some(ScopeToolKind::Close | ScopeToolKind::Next) => {
+            if !spine.has_open_scope() {
+                Some(SCOPE_NOT_OPEN_ERR)
+            } else if total_calls > 1 {
+                Some(SCOPE_CLOSE_ALONE_ERR)
+            } else {
+                None
+            }
+        }
+        None if name == TASK_TOOL && (spine.has_open_scope() || opens_this_turn) => {
+            Some(TASK_IN_OPEN_SCOPE_ERR)
+        }
+        None => None,
+    }
+}
+
 /// `true` when one of them moved to the background.
 pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
@@ -1408,6 +1451,18 @@ pub(super) async fn process_tool_calls(
         })
         .collect();
 
+    let spine_before = SpineState::from_messages(history.as_slice());
+    let scope_receipts_before = spine_before.scope_receipts(history.as_slice());
+    if let Some(mailbox) = &ctx.mailbox {
+        mailbox.set_scope_receipts(scope_receipts_before.clone());
+    }
+    let total_calls = tool_uses.len();
+    let opens_this_turn = !spine_before.has_open_scope()
+        && tool_uses.iter().any(|(_, name, _, err)| {
+            err.is_none() && ScopeToolKind::from_name(name) == Some(ScopeToolKind::Open)
+        });
+    let mut seen_open = false;
+
     history.push(response.message);
 
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
@@ -1426,6 +1481,20 @@ pub(super) async fn process_tool_calls(
                 id,
                 Arc::from(name.as_str()),
                 ToolOutput::Plain(text.into()),
+                true,
+            ));
+        } else if let Some(scope_err) = scope_guard_error(
+            &name,
+            &spine_before,
+            total_calls,
+            &mut seen_open,
+            opens_this_turn,
+        ) {
+            warn!(tool = %name, reason = scope_err, "scope invariant rejected tool call");
+            immediate_errors.push(ToolDoneEvent::new(
+                id,
+                Arc::from(name.as_str()),
+                ToolOutput::Plain(scope_err.into()),
                 true,
             ));
         } else {
@@ -1481,6 +1550,9 @@ pub(super) async fn process_tool_calls(
         .collect();
 
     let moved = results.iter().any(|done| done.backgrounded);
+    let closed_scope = results.iter().any(|done| {
+        !done.is_error && matches!(done.tool.as_ref(), SCOPE_CLOSE_TOOL | SCOPE_NEXT_TOOL)
+    });
     let mut all_results = results;
     all_results.extend(immediate_errors);
     let tool_msg = crate::types::tool_results(all_results);
@@ -1488,6 +1560,12 @@ pub(super) async fn process_tool_calls(
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
+    if closed_scope && let Some(mailbox) = &ctx.mailbox {
+        for receipt in &scope_receipts_before {
+            mailbox.forget(receipt);
+        }
+        mailbox.set_scope_receipts(Vec::new());
+    }
     Ok(moved)
 }
 

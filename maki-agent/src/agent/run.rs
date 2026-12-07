@@ -27,6 +27,7 @@ use super::frame::{
 use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
+use super::spine::SpineState;
 use super::streaming::{
     StreamError, StreamRequest, StreamedResponse, min_output, stream_with_retry,
 };
@@ -485,8 +486,9 @@ impl<'h> Agent<'h> {
 
     async fn drive(&mut self) -> Result<DoneReason, AgentError> {
         if let Some((system, tools)) = self.history.request_prefix() {
-            self.gauge
-                .seed_if_empty(self.history.as_slice(), system, tools);
+            let spine = SpineState::from_messages(self.history.as_slice());
+            let compiled = spine.compile_for_model(self.history.as_slice());
+            self.gauge.seed_if_empty(&compiled, system, tools);
         }
 
         // Every frontend enters here, so busy time is measured here; a turn
@@ -822,6 +824,9 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.prepare_request().await?;
+        let spine = SpineState::from_messages(self.history.as_slice());
+        let closed_before = spine.closed.len();
+        let compiled = spine.compile_for_model(self.history.as_slice());
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
@@ -829,7 +834,7 @@ impl<'h> Agent<'h> {
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
-                messages: self.history.as_slice(),
+                messages: &compiled,
                 system,
                 tools,
                 opts: self.opts,
@@ -847,7 +852,7 @@ impl<'h> Agent<'h> {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
-                accept_sent_images(&self.model, self.history.as_slice());
+                accept_sent_images(&self.model, &compiled);
                 r
             }
             Err(StreamError::Cancelled { streamed }) => {
@@ -874,7 +879,7 @@ impl<'h> Agent<'h> {
                 return self.recover_unbound_thinking(e);
             }
             Err(StreamError::Refused(e)) => {
-                return self.recover_refused_body(e);
+                return self.recover_refused_body(&compiled, e);
             }
             Err(StreamError::Other(e)) if self.recover_undelivered(&e)? => {
                 return Ok(TurnOutcome::Continue);
@@ -911,8 +916,19 @@ impl<'h> Agent<'h> {
         if has_tools {
             let history_len_before = self.history.len();
             self.moved_last_round = self.process_tool_calls(response).await?;
-            self.gauge
-                .append(&self.history.as_slice()[history_len_before..]);
+            let spine_after = SpineState::from_messages(self.history.as_slice());
+            if spine_after.closed.len() > closed_before {
+                let compiled_after = spine_after.compile_for_model(self.history.as_slice());
+                if let Some((system, tools)) = self.history.request_prefix() {
+                    self.gauge.reset(&compiled_after, system, tools);
+                } else {
+                    self.gauge
+                        .append(&self.history.as_slice()[history_len_before..]);
+                }
+            } else {
+                self.gauge
+                    .append(&self.history.as_slice()[history_len_before..]);
+            }
         } else {
             if has_text {
                 self.history.push(response.message);
@@ -1142,10 +1158,14 @@ impl<'h> Agent<'h> {
     /// image, so this ends. Once a retry is refused with nothing left to
     /// blame, our guess was wrong, so we take the blame back and show the
     /// real error.
-    fn recover_refused_body(&mut self, err: AgentError) -> Result<TurnOutcome, AgentError> {
-        let withheld = refuse_sent_images(&self.model, self.history.as_slice());
+    fn recover_refused_body(
+        &mut self,
+        compiled: &[Message],
+        err: AgentError,
+    ) -> Result<TurnOutcome, AgentError> {
+        let withheld = refuse_sent_images(&self.model, compiled);
         if withheld == 0 {
-            let restored = forgive_refused_images(&self.model, self.history.as_slice());
+            let restored = forgive_refused_images(&self.model, compiled);
             error!(error = %err, model = %self.model.id, self.num_turns, restored, "stream_message failed");
             return Err(err);
         }
@@ -2076,14 +2096,15 @@ mod tests {
     ) {
         let second = text_repetition();
         let expected_terminal = second.user_message();
-        let provider = StallingProvider::new(vec![
-            Err(err),
-            Ok(text_response(StopReason::EndTurn)),
-        ]);
+        let provider =
+            StallingProvider::new(vec![Err(err), Ok(text_response(StopReason::EndTurn))]);
         let mut history = History::new(Vec::new());
         let (mut agent, mut events) =
             make_agent_with(provider.clone(), default_model(), &mut history);
-        assert_eq!(agent.run(default_input()).await.unwrap(), DoneReason::EndTurn);
+        assert_eq!(
+            agent.run(default_input()).await.unwrap(),
+            DoneReason::EndTurn
+        );
 
         let prompt = {
             let requests = provider.requests.lock().unwrap();
@@ -2098,8 +2119,16 @@ mod tests {
             prompt
         };
         let events = drain_events(&mut events);
-        assert!(events.iter().any(|e| matches!(&e.event, AgentEvent::Retry { .. })));
-        assert!(events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { text } if text == &prompt)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.event, AgentEvent::Retry { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.event, AgentEvent::Notice { text } if text == &prompt))
+        );
 
         // Consecutive repetition loops fail after the single recovery budget.
         let failing = StallingProvider::new(vec![Err(tool_repetition()), Err(second)]);
@@ -6491,5 +6520,127 @@ mod tests {
 
         assert_eq!(reason, DoneReason::EndTurn);
         assert_continued(&drain_events(&mut event_rx), &history, allowed);
+    }
+
+    struct PlainMockTool(&'static str);
+
+    struct PlainMockInvocation(&'static str);
+
+    impl ToolInvocation for PlainMockInvocation {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(self.0.into()))
+        }
+
+        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
+            let name = self.0;
+            Box::pin(async move {
+                ToolExecResult::from(Ok(ToolOutput::Plain(format!("{name} ok").into())))
+            })
+        }
+    }
+
+    impl Tool for PlainMockTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+            self.0.into()
+        }
+
+        fn schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(PlainMockInvocation(self.0)))
+        }
+    }
+
+    #[tokio::test]
+    async fn spine_scope_collapses_on_close_and_preserves_prefix() {
+        let tool_call = |id: &str, name: &str, input: Value| StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(id, name, input)],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        };
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(vec![
+            tool_call(
+                "s_open",
+                crate::SCOPE_OPEN_TOOL,
+                json!({ "goal": "check parser" }),
+            ),
+            tool_call("t_task", "task", json!({ "prompt": "blocked" })),
+            tool_call("b1", "bash", json!({ "command": "cargo test" })),
+            tool_call(
+                "s_close",
+                crate::SCOPE_CLOSE_TOOL,
+                json!({ "outcome": "parser tests pass" }),
+            ),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let (mut agent, _event_rx) = make_agent(provider, &mut history);
+        let registry = ToolRegistry::new();
+        for name in [
+            crate::SCOPE_OPEN_TOOL,
+            crate::SCOPE_CLOSE_TOOL,
+            "bash",
+            "task",
+        ] {
+            registry
+                .register(
+                    Arc::new(PlainMockTool(name)),
+                    ToolSource {
+                        plugin: name.into(),
+                    },
+                )
+                .unwrap();
+        }
+        agent.registry = Arc::new(registry);
+
+        let reason = agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        assert_eq!(reason, DoneReason::EndTurn);
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        // Requests inside the open scope stay strictly append-only.
+        assert_append_only(&reqs[0], &reqs[1]);
+        assert_append_only(&reqs[1], &reqs[2]);
+        assert_append_only(&reqs[2], &reqs[3]);
+
+        // Inside open scope, `task` was rejected by the scope guard.
+        let task_result_msg =
+            serde_json::from_value::<Message>(reqs[2].messages[4].clone()).unwrap();
+        assert!(matches!(
+            &task_result_msg.content[0],
+            ContentBlock::ToolResult { is_error: true, content, .. }
+                if content.contains("cannot call task inside an open work scope")
+        ));
+
+        // After scope_close, the next request keeps the prefix before scope_open (reqs[0].messages)
+        // and collapses the closed scope into [scope_open_call, scope_open_result_with_outcome].
+        let final_msgs = &reqs[4].messages;
+        assert_eq!(final_msgs[0], reqs[0].messages[0]);
+        assert_eq!(
+            final_msgs.len(),
+            3,
+            "closed scope should collapse to 2 messages"
+        );
+        let collapsed_res = serde_json::from_value::<Message>(final_msgs[2].clone()).unwrap();
+        assert!(matches!(
+            &collapsed_res.content[0],
+            ContentBlock::ToolResult { content, is_error: false, .. }
+                if content.contains("parser tests pass")
+        ));
+
+        // Full raw transcript remains intact in History.
+        assert_eq!(history.len(), 10);
     }
 }

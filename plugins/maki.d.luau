@@ -19,6 +19,7 @@ declare maki: {
     call_tool: @checked (ctx: any, name: string, input: any, opts: any) -> (string?, string?, string?),
     session: @checked (ctx: any, opts: any) -> (any, string?),
     list: @checked (opts: any) -> (any, string?),
+    close_scope_tasks: @checked (ctx: any) -> (number),
   },
   api: {
     register_tool: @checked (spec: any) -> (),

@@ -601,6 +601,7 @@ impl App {
             restricted: self.trust.question().is_some(),
             yolo: self.permissions.is_yolo(),
             elapsed_time,
+            active_scope: chat.active_scope(),
             plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
                 snap.visible_segments(self.state.session.id)
                     .map(|segment| (segment.text.clone(), segment.style.clone()))

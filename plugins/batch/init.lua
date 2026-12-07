@@ -25,6 +25,8 @@ local MIN_PLAIN_LINES = 1
 local ERROR_PREFIX = "[ERROR] "
 local EMPTY_ERROR = "provide at least one tool call"
 local NESTED_ERROR = "cannot nest batch inside batch"
+local SCOPE_BATCH_ERROR = "scope tools cannot be called inside batch"
+local SCOPE_TOOLS = { scope_open = true, scope_close = true, scope_next = true }
 local CANCELLED_ERROR = "cancelled"
 local DISCARDED_ERROR = string.format("maximum of %d tools per batch", MAX_BATCH_SIZE)
 local WAITING_FMT = "batch is waiting on %s"
@@ -238,6 +240,8 @@ local function prepare_children(tool_calls)
       c.status, c.output = STATUS.ERROR, DISCARDED_ERROR
     elseif c.tool == "batch" then
       c.status, c.output = STATUS.ERROR, NESTED_ERROR
+    elseif SCOPE_TOOLS[c.tool] then
+      c.status, c.output = STATUS.ERROR, SCOPE_BATCH_ERROR
     end
     c.header = header_spans(c.tool, c.params)
     children[i] = c

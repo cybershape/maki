@@ -15,14 +15,15 @@ use super::compact_detail::CompactTarget;
 use super::tool_display::{
     BLANK_MARKER, MOVABLE_HINT, REPORT_INDICATOR, RenderCtx, RoleStyle, ToolLines,
     append_annotation, append_right_info, assistant_style, build_instructions_lines,
-    build_tool_lines, done_style, error_style, format_timestamp_now, hint_columns,
-    instructions_search_text, notice_style, outcome_glyph, replace_header, search_text_for,
-    thinking_style, truncate_to_header, user_style,
+    build_scope_divider_lines, build_tool_lines, done_style, error_style, format_timestamp_now,
+    hint_columns, instructions_search_text, notice_style, outcome_glyph, replace_header,
+    search_text_for, thinking_style, truncate_to_header, user_style,
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, IMAGE_PLACEHOLDER, NoticeDetail, PluginItemRole,
-    ToolGroupRole, ToolRole, ToolStatus, code_view::SectionFlags, tool_group,
+    ScopeClosedInfo, ScopeDividerKind, ScopeDividerRole, ToolGroupRole, ToolRole, ToolStatus,
+    code_view::SectionFlags, tool_group,
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
@@ -46,6 +47,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::scrollbar::{self, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
+use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
 use maki_agent::tools::BASH_TOOL_NAME;
 use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
@@ -451,6 +453,19 @@ impl MessagesPanel {
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
+        if is_scope_tool(name) {
+            self.flush_streaming_text();
+            self.seal_open_group();
+            let role = DisplayRole::Tool(Box::new(ToolRole {
+                id,
+                status: ToolStatus::InProgress,
+                name: Arc::from(name),
+            }));
+            let mut msg = DisplayMessage::new(role, String::new());
+            msg.timestamp = Some(format_timestamp_now(self.clock_format));
+            self.messages.push(msg);
+            return;
+        }
         if self.compact_tools {
             self.flush_streaming_text();
             if let Some(DisplayMessage {
@@ -543,6 +558,39 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
+        if is_scope_tool(&event.tool) {
+            if let Some(msg) = self.find_tool_msg_mut(&event.id) {
+                if let DisplayRole::Tool(t) = &mut msg.role {
+                    t.name = Arc::clone(&event.tool);
+                }
+                msg.text = event.summary;
+                msg.tool_input = event.input.map(Arc::new);
+                msg.tool_raw_input = event.raw_input.map(Arc::new);
+                msg.tool_output = event.output.map(Arc::new);
+                msg.annotation = event.annotation;
+                msg.render_header = event.render_header;
+                self.rebuild_tool_segment(&event.id);
+                return;
+            }
+            self.flush();
+            self.seal_open_group();
+            let mut msg = DisplayMessage::new(
+                DisplayRole::Tool(Box::new(ToolRole {
+                    id: event.id,
+                    status: ToolStatus::InProgress,
+                    name: Arc::clone(&event.tool),
+                })),
+                event.summary,
+            );
+            msg.tool_input = event.input.map(Arc::new);
+            msg.tool_raw_input = event.raw_input.map(Arc::new);
+            msg.tool_output = event.output.map(Arc::new);
+            msg.annotation = event.annotation;
+            msg.render_header = event.render_header;
+            msg.timestamp = Some(format_timestamp_now(self.clock_format));
+            self.messages.push(msg);
+            return;
+        }
         if self.compact_tools {
             if tool_group::is_background_bash(&event.tool, event.raw_input.as_ref()) {
                 let mut removed_from_group = None;
@@ -821,6 +869,9 @@ impl MessagesPanel {
     }
 
     pub fn tool_done(&mut self, event: ToolDoneEvent) {
+        if is_scope_tool(&event.tool) && !event.is_error && self.handle_scope_tool_done(&event) {
+            return;
+        }
         if self.compact_tools {
             if event.backgrounded && event.tool.as_ref() == BASH_TOOL_NAME {
                 let mut removed = false;
@@ -1795,7 +1846,8 @@ impl MessagesPanel {
             return false;
         }
         let Some(tool_id) = seg.tool_id.as_deref() else {
-            return self.try_toggle_cached_thinking(pos.seg, width)
+            return self.try_toggle_cached_scope(pos.seg)
+                || self.try_toggle_cached_thinking(pos.seg, width)
                 || self.try_toggle_cached_notice(pos.seg, width);
         };
         // A moved row unfolds in its task's tab, not here.
@@ -1907,11 +1959,12 @@ impl MessagesPanel {
                 .messages
                 .last()
                 .is_some_and(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if !g.sealed));
+        let has_open_scope = self.has_open_scope();
         Cadence::any([
             // A running tool draws a spinner. Its output arriving is data, and
             // `tick` reports that separately.
             Cadence::when(
-                self.in_progress_count() > 0 || compact_animating,
+                self.in_progress_count() > 0 || compact_animating || has_open_scope,
                 Cadence::SPINNER,
             ),
             // A moved row's elapsed time only changes once a second, and it
@@ -2025,6 +2078,9 @@ impl MessagesPanel {
                 self.rebuild_tool_group_segment(&gid);
             }
             self.update_spinners();
+        }
+        if self.has_open_scope() {
+            self.rebuild_open_scope_segment();
         }
 
         self.rebuild_live_segments(width);
@@ -2669,6 +2725,201 @@ impl MessagesPanel {
         true
     }
 
+    pub fn active_scope_goal(&self) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::ScopeDivider(div) => match &div.kind {
+                ScopeDividerKind::Start {
+                    goal, closed: None, ..
+                } => Some(goal.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    fn has_open_scope(&self) -> bool {
+        self.active_scope_goal().is_some()
+    }
+
+    fn try_toggle_cached_scope(&mut self, seg_idx: usize) -> bool {
+        let Some(msg_idx) = self.cache.get(seg_idx).and_then(|s| s.msg_index) else {
+            return false;
+        };
+        let Some(scope_id) = (match self.messages.get(msg_idx).map(|m| &m.role) {
+            Some(DisplayRole::ScopeDivider(div)) => match &div.kind {
+                ScopeDividerKind::Start {
+                    closed: Some(_), ..
+                }
+                | ScopeDividerKind::End { .. } => Some(div.scope_id.clone()),
+                ScopeDividerKind::Start { closed: None, .. } => None,
+            },
+            _ => None,
+        }) else {
+            return false;
+        };
+        for msg in &mut self.messages {
+            if let DisplayRole::ScopeDivider(div) = &mut msg.role
+                && div.scope_id == scope_id
+                && let ScopeDividerKind::Start { expanded, .. } = &mut div.kind
+            {
+                *expanded = !*expanded;
+                self.cache.clear();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_scope_tool_done(&mut self, event: &ToolDoneEvent) -> bool {
+        let Some(idx) = self
+            .messages
+            .iter()
+            .rposition(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == event.id))
+        else {
+            return false;
+        };
+        let tool = event.tool.as_ref();
+        if tool == SCOPE_OPEN_TOOL {
+            let goal = scope_string_arg(
+                self.messages[idx].tool_raw_input.as_deref(),
+                "goal",
+                &self.messages[idx].text,
+            );
+            self.messages[idx] = DisplayMessage::new(
+                DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                    scope_id: event.id.clone(),
+                    kind: ScopeDividerKind::Start {
+                        goal,
+                        started_at: Some(Instant::now()),
+                        closed: None,
+                        expanded: false,
+                    },
+                })),
+                String::new(),
+            );
+            self.cache.clear();
+            return true;
+        }
+        if tool == SCOPE_CLOSE_TOOL || tool == SCOPE_NEXT_TOOL {
+            let Some(start_idx) = self.messages[..idx].iter().rposition(|m| {
+                matches!(
+                    &m.role,
+                    DisplayRole::ScopeDivider(div)
+                        if matches!(div.kind, ScopeDividerKind::Start { closed: None, .. })
+                )
+            }) else {
+                return false;
+            };
+            let (turn_count, tool_count, saved_tokens) =
+                estimate_scope_stats(&self.messages[start_idx + 1..idx]);
+            let (outcome, stopped_bg) = extract_scope_outcome(&self.messages[idx], event);
+            let next_goal = (tool == SCOPE_NEXT_TOOL).then(|| {
+                scope_string_arg(
+                    self.messages[idx].tool_raw_input.as_deref(),
+                    "goal",
+                    &self.messages[idx].text,
+                )
+            });
+
+            let scope_id = {
+                let DisplayRole::ScopeDivider(start_div) = &mut self.messages[start_idx].role
+                else {
+                    return false;
+                };
+                let ScopeDividerKind::Start {
+                    started_at,
+                    closed,
+                    expanded,
+                    ..
+                } = &mut start_div.kind
+                else {
+                    return false;
+                };
+                let duration = started_at.map(|s| s.elapsed());
+                *closed = Some(ScopeClosedInfo {
+                    duration,
+                    turn_count,
+                    tool_count,
+                    saved_tokens,
+                    stopped_bg,
+                    outcome: outcome.clone(),
+                });
+                *expanded = false;
+                start_div.scope_id.clone()
+            };
+
+            let closed_info = ScopeClosedInfo {
+                duration: match &self.messages[start_idx].role {
+                    DisplayRole::ScopeDivider(div) => match &div.kind {
+                        ScopeDividerKind::Start { closed, .. } => {
+                            closed.as_ref().and_then(|c| c.duration)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                turn_count,
+                tool_count,
+                saved_tokens,
+                stopped_bg,
+                outcome,
+            };
+
+            self.messages[idx] = DisplayMessage::new(
+                DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                    scope_id,
+                    kind: ScopeDividerKind::End {
+                        closed: closed_info,
+                    },
+                })),
+                String::new(),
+            );
+            if let Some(goal) = next_goal {
+                let next_start = DisplayMessage::new(
+                    DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                        scope_id: event.id.clone(),
+                        kind: ScopeDividerKind::Start {
+                            goal,
+                            started_at: Some(Instant::now()),
+                            closed: None,
+                            expanded: false,
+                        },
+                    })),
+                    String::new(),
+                );
+                self.messages.insert(idx + 1, next_start);
+            }
+            self.cache.clear();
+            return true;
+        }
+        false
+    }
+
+    fn rebuild_open_scope_segment(&mut self) {
+        let Some((msg_idx, div)) = self.messages.iter().enumerate().rev().find_map(|(i, m)| {
+            if let DisplayRole::ScopeDivider(div) = &m.role
+                && matches!(div.kind, ScopeDividerKind::Start { closed: None, .. })
+            {
+                Some((i, div))
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        let Some(seg_idx) = self.cache.find_by_msg_index(msg_idx) else {
+            return;
+        };
+        let lines = build_scope_divider_lines(
+            div,
+            self.viewport_width,
+            self.started_at.elapsed().as_millis(),
+        );
+        if let Some(seg) = self.cache.get_mut(seg_idx) {
+            seg.set_lines(lines);
+        }
+    }
+
     fn try_toggle_cached_notice(&mut self, seg_idx: usize, width: u16) -> bool {
         let msg_index = self.cache.get(seg_idx).and_then(|seg| seg.msg_index);
         let Some(msg) = msg_index
@@ -2800,8 +3051,47 @@ impl MessagesPanel {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
+        let elapsed_ms = self.started_at.elapsed().as_millis();
+        let mut collapsed_scope: Option<String> = None;
         for i in self.cache.msg_count()..self.messages.len() {
             let msg = &self.messages[i];
+
+            if let DisplayRole::ScopeDivider(div) = &msg.role {
+                match &div.kind {
+                    ScopeDividerKind::Start {
+                        closed: Some(_),
+                        expanded: false,
+                        ..
+                    } => {
+                        collapsed_scope = Some(div.scope_id.clone());
+                    }
+                    ScopeDividerKind::Start { .. } => {
+                        collapsed_scope = None;
+                    }
+                    ScopeDividerKind::End { .. } => {
+                        if collapsed_scope.as_deref() == Some(div.scope_id.as_str()) {
+                            collapsed_scope = None;
+                            continue;
+                        }
+                    }
+                }
+                let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
+                self.cache.push_spacer_if_needed();
+                self.cache.push(Segment::with_lines(lines, Some(i)));
+                continue;
+            }
+
+            if collapsed_scope.is_some()
+                && matches!(
+                    msg.role,
+                    DisplayRole::Assistant
+                        | DisplayRole::Thinking
+                        | DisplayRole::Tool(_)
+                        | DisplayRole::ToolGroup(_)
+                )
+            {
+                continue;
+            }
 
             if let DisplayRole::Tool(t) = &msg.role {
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
@@ -2843,6 +3133,7 @@ impl MessagesPanel {
                     self.thinking_lines,
                     self.clock_format,
                     self.viewport_width,
+                    elapsed_ms,
                 );
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_lines(view.lines, Some(i));
@@ -2956,7 +3247,13 @@ impl MessagesPanel {
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
-        let view = message_view(msg, self.thinking_lines, self.clock_format, width);
+        let view = message_view(
+            msg,
+            self.thinking_lines,
+            self.clock_format,
+            width,
+            self.started_at.elapsed().as_millis(),
+        );
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
@@ -2990,7 +3287,9 @@ fn message_style(role: &DisplayRole) -> RoleStyle {
         DisplayRole::Done => done_style(),
         DisplayRole::Notice => notice_style(),
         DisplayRole::PluginItem(item) => plugin_item_style(item.status),
-        DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) => unreachable!(),
+        DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) | DisplayRole::ScopeDivider(_) => {
+            unreachable!()
+        }
     }
 }
 
@@ -3044,6 +3343,15 @@ fn message_gutter(msg: &DisplayMessage, style: &RoleStyle) -> Option<Span<'stati
 /// collapsed thinking draws its header from the same label, so neither needs
 /// a case of its own.
 fn message_search_text(msg: &DisplayMessage) -> String {
+    if let DisplayRole::ScopeDivider(div) = &msg.role {
+        return match &div.kind {
+            ScopeDividerKind::Start { goal, closed, .. } => match closed {
+                Some(info) => format!("scope {goal} {}", info.outcome),
+                None => format!("scope {goal}"),
+            },
+            ScopeDividerKind::End { closed } => format!("scope closed {}", closed.outcome),
+        };
+    }
     if let DisplayRole::PluginItem(item) = &msg.role {
         return format!("{}{}", item.name, msg.text);
     }
@@ -3070,7 +3378,15 @@ fn message_view(
     mode: ThinkingLines,
     clock_format: ClockFormat,
     width: u16,
+    elapsed_ms: u128,
 ) -> MessageView {
+    if let DisplayRole::ScopeDivider(div) = &msg.role {
+        return MessageView {
+            lines: build_scope_divider_lines(div, width, elapsed_ms),
+            gutter: None,
+            collapsed: false,
+        };
+    }
     let style = message_style(&msg.role);
     let gutter = message_gutter(msg, &style);
     let body = if gutter.is_some() {
@@ -3281,4 +3597,88 @@ fn build_message_lines(
         )));
     }
     lines
+}
+
+fn scope_string_arg(raw_input: Option<&serde_json::Value>, key: &str, fallback: &str) -> String {
+    raw_input
+        .and_then(|v| v.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.trim())
+        .to_owned()
+}
+
+fn extract_scope_outcome(msg: &DisplayMessage, event: &ToolDoneEvent) -> (String, usize) {
+    let state = match event.output.as_ref() {
+        ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) => {
+            text.state.as_ref()
+        }
+        _ => None,
+    };
+    let outcome = state
+        .and_then(|s| s.get("outcome"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            scope_string_arg(
+                msg.tool_raw_input.as_deref(),
+                "outcome",
+                &event.output.as_text(),
+            )
+        });
+    let stopped_bg = state
+        .and_then(|s| s.get("stopped_bg"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    (outcome, stopped_bg)
+}
+
+fn estimate_scope_stats(inner: &[DisplayMessage]) -> (usize, usize, u32) {
+    let mut turn_count = 0usize;
+    let mut tool_count = 0usize;
+    let mut bytes = 0usize;
+    for m in inner {
+        match &m.role {
+            DisplayRole::Assistant => {
+                turn_count += 1;
+                bytes += m.text.len();
+            }
+            DisplayRole::Thinking => {
+                bytes += m.text.len();
+            }
+            DisplayRole::Tool(_) => {
+                turn_count += 1;
+                tool_count += 1;
+                bytes += m.text.len()
+                    + m.live_output.as_deref().map_or(0, str::len)
+                    + m.tool_raw_input.as_ref().map_or(0, |v| v.to_string().len());
+            }
+            DisplayRole::ToolGroup(g) => {
+                turn_count += 1;
+                for entry in &g.entries {
+                    match entry {
+                        GroupEntry::Tool(t) => {
+                            tool_count += 1;
+                            bytes += t.summary.len()
+                                + t.raw_input.as_ref().map_or(0, |v| v.to_string().len())
+                                + t.detail.as_ref().map_or(0, |d| {
+                                    d.output.as_ref().map_or(0, |o| o.as_text().len())
+                                        + d.live_output.as_deref().map_or(0, str::len)
+                                });
+                        }
+                        GroupEntry::Thinking(th) => {
+                            bytes += th.text.len();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let saved = (bytes / 4) as u32;
+    (turn_count, tool_count, saved)
 }

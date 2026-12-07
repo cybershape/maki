@@ -222,6 +222,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         name: "library_help",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/library_help"),
     },
+    BundledPlugin {
+        name: "scope",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/scope"),
+    },
 ];
 
 /// Every bundled name, not just the default-enabled ones. An external package

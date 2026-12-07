@@ -83,6 +83,10 @@ struct Mailbox {
     /// survive the gap between a preamble taking it and a checkpoint saving it.
     worker_receipts: HashMap<String, bool>,
     task_ends: VecDeque<(String, String, TaskEnd)>,
+    /// Receipt ids created inside the currently open work scope, refreshed
+    /// before each tool round so `scope_close` / `scope_next` can stop and
+    /// forget them.
+    scope_receipts: Vec<String>,
     /// No run reads it again, so it takes no new receipts.
     closed: bool,
 }
@@ -665,6 +669,14 @@ impl SessionMailbox {
     /// Every receipt whose answer is not in a run's history yet.
     pub fn unsettled(&self) -> Vec<String> {
         lock(&self.live.mailbox).unsettled().cloned().collect()
+    }
+
+    pub fn set_scope_receipts(&self, receipts: Vec<String>) {
+        lock(&self.live.mailbox).scope_receipts = receipts;
+    }
+
+    pub fn scope_receipts(&self) -> Vec<String> {
+        lock(&self.live.mailbox).scope_receipts.clone()
     }
 
     pub(crate) fn retain_worker_receipt(&self, id: &str) {

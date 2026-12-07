@@ -28,6 +28,7 @@ const CWD_MODEL_SEPARATOR: &str = "  ";
 const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
+const SCOPE_BAR_MAX_WIDTH: usize = 24;
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 const CONTEXT_BAR_FILLED: &str = "█";
@@ -79,6 +80,7 @@ pub struct StatusBarContext<'a> {
     pub restricted: bool,
     pub yolo: bool,
     pub elapsed_time: Option<Duration>,
+    pub active_scope: Option<&'a str>,
     pub plugin_segments: Vec<(String, String)>,
 }
 
@@ -219,6 +221,16 @@ impl StatusBar {
                 format!(" {}", format_elapsed_time(duration)),
                 theme::current().status_dim,
             ));
+        }
+
+        if let Some(goal) = ctx.active_scope {
+            let short = super::truncate_to_width(goal.trim(), SCOPE_BAR_MAX_WIDTH);
+            if !short.is_empty() {
+                left_spans.push(Span::styled(
+                    format!(" [scope: {short}]"),
+                    theme::current().panel_title,
+                ));
+            }
         }
 
         if let Some(name) = ctx.chat_name {
@@ -594,6 +606,7 @@ mod tests {
             restricted: false,
             yolo,
             elapsed_time: None,
+            active_scope: None,
             plugin_segments: Vec::new(),
         }
     }
@@ -984,5 +997,18 @@ mod tests {
         ctx.elapsed_time = None;
         let text = draw(&ctx);
         assert!(!text.contains("00:"), "{text}");
+    }
+
+    #[test_case(Some("run parser tests"), true ; "shows_active_scope")]
+    #[test_case(None, false ; "omits_when_no_scope")]
+    fn status_bar_active_scope(scope: Option<&str>, expected: bool) {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.active_scope = scope;
+        let text = draw(&ctx);
+        assert_eq!(
+            text.contains("[scope: run parser tests]"),
+            expected,
+            "{text}"
+        );
     }
 }

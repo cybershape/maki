@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures::future::join_all;
 use maki_agent::agent::{LoadedInstructions, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
@@ -61,6 +62,7 @@ const CORE_BUDGET_NOTICE: &str =
     "--max-budget-usd uses the builtin task runner so all subagents share the session budget";
 const INTERRUPT_OPT: &str = "interrupt";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
+const SCOPE_STOP_GRACE: Duration = Duration::from_millis(300);
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const OPTS_REQUIRED_ERR: &str = "opts table is required";
 const WORKING_STATUS: &str = "working";
@@ -1632,6 +1634,35 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
     Ok((Some(out), None))
 }
 
+/// Stops and forgets background tasks started inside the currently open work
+/// scope, returning how many running tasks were stopped.
+///
+/// @param ctx LuaCtx The tool handler's context.
+/// @return (integer) Count of background tasks stopped.
+#[lua_fn]
+async fn close_scope_tasks(lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<usize> {
+    let Some(mailbox) = ctx.agent().and_then(|agent| agent.mailbox.clone()) else {
+        return Ok(0);
+    };
+    let receipts = mailbox.scope_receipts();
+    drop(ctx);
+    if receipts.is_empty() {
+        return Ok(0);
+    }
+    let asker = Some(mailbox.session_id());
+    let bg = BackgroundTasks::of(&lua);
+    let stops = receipts
+        .iter()
+        .map(|id| bg.stop_by_model(asker, id, SCOPE_STOP_GRACE));
+    let outcomes = join_all(stops).await;
+    let stopped = outcomes.into_iter().flatten().count();
+    for id in &receipts {
+        mailbox.forget(id);
+    }
+    mailbox.set_scope_receipts(Vec::new());
+    Ok(stopped)
+}
+
 lua_table! {
     /// Subagent primitives for plugins that need to talk to an LLM.
     ///
@@ -1704,7 +1735,7 @@ lua_table! {
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool,
-        session(plugin, perms), list,
+        session(plugin, perms), list, close_scope_tasks,
     ]
 }
 

@@ -27,9 +27,10 @@ pub mod sleep;
 pub use session_control::{Activity, Delivery, EndReason, SessionControl};
 mod session_loop;
 pub use agent::{
-    Agent, AgentParams, AgentRunParams, CompactReason, Cutter, DisplayItem, History,
-    HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot, RunContext,
-    RunContextBuilder, SharedMessages, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
+    ActiveScope, Agent, AgentParams, AgentRunParams, ClosedScope, CompactReason, Cutter,
+    DisplayItem, History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot,
+    RunContext, RunContextBuilder, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL,
+    SharedMessages, SpineState, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
     close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_instruction_file,
     is_instruction_path, observation_detail, observation_line, tool_retry_prompt, unbind_thinking,
 };

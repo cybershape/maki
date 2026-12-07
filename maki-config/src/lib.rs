@@ -127,6 +127,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "powershell",
     "question",
     "read",
+    "scope",
     "sessions",
     "skill",
     "task",

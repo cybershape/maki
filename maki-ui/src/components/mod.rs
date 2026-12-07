@@ -756,6 +756,35 @@ pub struct PluginItemRole {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ScopeClosedInfo {
+    pub duration: Option<Duration>,
+    pub turn_count: usize,
+    pub tool_count: usize,
+    pub saved_tokens: u32,
+    pub stopped_bg: usize,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScopeDividerKind {
+    Start {
+        goal: String,
+        started_at: Option<Instant>,
+        closed: Option<ScopeClosedInfo>,
+        expanded: bool,
+    },
+    End {
+        closed: ScopeClosedInfo,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeDividerRole {
+    pub scope_id: String,
+    pub kind: ScopeDividerKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum DisplayRole {
     User,
     Assistant,
@@ -763,6 +792,7 @@ pub enum DisplayRole {
     Tool(Box<ToolRole>),
     ToolGroup(Box<ToolGroupRole>),
     PluginItem(Box<PluginItemRole>),
+    ScopeDivider(Box<ScopeDividerRole>),
     Error,
     Done,
     /// One dim line about what the host told the model on the user's behalf.

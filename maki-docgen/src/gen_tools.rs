@@ -40,7 +40,15 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "Execution & Control",
-        &["batch", "code_execution", "library_help", "question"],
+        &[
+            "batch",
+            "code_execution",
+            "library_help",
+            "question",
+            "scope_open",
+            "scope_close",
+            "scope_next",
+        ],
     ),
     (
         "Agent & Knowledge",

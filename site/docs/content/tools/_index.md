@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 25 built-in tools in this reference (24 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 28 built-in tools in this reference (27 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -228,6 +228,37 @@ Use this tool when you need to ask the user questions during execution. This all
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `questions` | array | yes | List of questions to ask the user |
+
+### `scope_open` {#scope_open}
+
+Open an inline work scope for a self-contained subtask (e.g. running tests, debugging a build failure, starting a temporary local server to verify an endpoint).
+
+**Permission:** none
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `goal` | string | yes | Short description of the subtask this scope covers |
+
+### `scope_close` {#scope_close}
+
+Close the active inline work scope and return a concise `outcome` to the outer task.
+
+**Permission:** none
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `outcome` | string | yes | Concise final result, findings, and all modified file paths/side effects to return to the outer task |
+
+### `scope_next` {#scope_next}
+
+Close the active inline work scope with `outcome` and immediately open a sibling scope with `goal`.
+
+**Permission:** none
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `goal` | string | yes | Short description of the next sibling subtask scope |
+| `outcome` | string | yes | Concise final result, findings, and all modified file paths/side effects from the closing scope |
 
 ## Agent & Knowledge
 

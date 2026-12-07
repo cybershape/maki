@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
@@ -14,18 +14,20 @@ use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, S
 use crate::components::tool_display::append_annotation;
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
-    GroupThinkingEntry, GroupToolEntry, NoticeDetail, ToolGroupRole, ToolRole, ToolStatus,
+    GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeClosedInfo, ScopeDividerKind,
+    ScopeDividerRole, ToolGroupRole, ToolRole, ToolStatus,
 };
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
+use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL};
 use maki_agent::tools::schema::TOOLCALL_REASON_FIELD;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
-    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
-    ToolOutput, ToolStartEvent, TurnCompleteEvent, TurnTiming, display_order, observation_detail,
-    tool_retry_prompt,
+    AgentEvent, BufferSnapshot, ClosedScope, DisplayItem, SessionControl, SharedBuf, SpineState,
+    SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent, TurnTiming,
+    display_order, observation_detail, tool_retry_prompt,
 };
 use maki_config::{ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
@@ -492,6 +494,10 @@ impl Chat {
         self.messages_panel.messages()
     }
 
+    pub fn active_scope(&self) -> Option<&str> {
+        self.messages_panel.active_scope_goal()
+    }
+
     pub fn handle_click(&mut self, row: u16, col: u16, area: Rect) -> ClickOutcome {
         self.messages_panel.handle_click(row, col, area)
     }
@@ -881,6 +887,18 @@ pub fn history_to_display(
     compact_tools: bool,
 ) -> Vec<DisplayMessage> {
     let results = build_tool_results_map(messages);
+    let spine = SpineState::from_messages(messages);
+    let closed_by_open_id: HashMap<&str, &ClosedScope> = spine
+        .closed
+        .iter()
+        .map(|s| (s.open_call_id.as_str(), s))
+        .collect();
+    let closed_by_close_id: HashMap<&str, &ClosedScope> = spine
+        .closed
+        .iter()
+        .map(|s| (s.close_call_id.as_str(), s))
+        .collect();
+    let active_open_id = spine.active.as_ref().map(|a| a.open_call_id.as_str());
     let mut display = Vec::new();
 
     let seal_last_group = |display: &mut Vec<DisplayMessage>| {
@@ -1000,6 +1018,55 @@ pub fn history_to_display(
                             id, name, input, ..
                         } => {
                             let static_name = name.as_str();
+                            if (static_name == SCOPE_CLOSE_TOOL || static_name == SCOPE_NEXT_TOOL)
+                                && let Some(closed) = closed_by_close_id.get(id.as_str())
+                            {
+                                seal_last_group(&mut display);
+                                let info = restored_scope_closed_info(closed, tool_outputs);
+                                display.push(DisplayMessage::new(
+                                    DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                                        scope_id: closed.open_call_id.clone(),
+                                        kind: ScopeDividerKind::End { closed: info },
+                                    })),
+                                    String::new(),
+                                ));
+                                if static_name == SCOPE_CLOSE_TOOL {
+                                    continue;
+                                }
+                            }
+                            if (static_name == SCOPE_OPEN_TOOL || static_name == SCOPE_NEXT_TOOL)
+                                && (closed_by_open_id.contains_key(id.as_str())
+                                    || active_open_id == Some(id.as_str()))
+                            {
+                                seal_last_group(&mut display);
+                                let goal = input
+                                    .get("goal")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let closed = closed_by_open_id
+                                    .get(id.as_str())
+                                    .map(|c| restored_scope_closed_info(c, tool_outputs));
+                                let started_at = spine
+                                    .active
+                                    .as_ref()
+                                    .filter(|a| a.open_call_id == *id)
+                                    .map(|a| restored_instant_from_ms(a.started_at_ms));
+                                display.push(DisplayMessage::new(
+                                    DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                                        scope_id: id.clone(),
+                                        kind: ScopeDividerKind::Start {
+                                            goal,
+                                            started_at,
+                                            closed,
+                                            expanded: false,
+                                        },
+                                    })),
+                                    String::new(),
+                                ));
+                                continue;
+                            }
                             let reg = ToolRegistry::global();
                             let tool_call: Option<Box<dyn ToolInvocation>> =
                                 reg.get(name).and_then(|entry| entry.try_parse(input));
@@ -1142,6 +1209,46 @@ pub fn history_to_display(
     }
     seal_last_group(&mut display);
     display
+}
+
+fn restored_scope_closed_info(
+    closed: &ClosedScope,
+    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
+) -> ScopeClosedInfo {
+    let duration = match (closed.started_at_ms, closed.ended_at_ms) {
+        (Some(start), Some(end)) if end >= start => Some(Duration::from_millis(end - start)),
+        _ => None,
+    };
+    let stopped_bg = tool_outputs
+        .get(closed.close_call_id.as_str())
+        .and_then(|out| match out.as_ref() {
+            ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t) => {
+                t.state.as_ref()
+            }
+            _ => None,
+        })
+        .and_then(|s| s.get("stopped_bg"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    ScopeClosedInfo {
+        duration,
+        turn_count: closed.turn_count,
+        tool_count: closed.tool_count,
+        saved_tokens: closed.saved_tokens,
+        stopped_bg,
+        outcome: closed.outcome.clone(),
+    }
+}
+
+fn restored_instant_from_ms(started_at_ms: Option<u64>) -> Instant {
+    let now = Instant::now();
+    let Some(start_ms) = started_at_ms else {
+        return now;
+    };
+    let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or(0);
+    let elapsed = Duration::from_millis(now_ms.saturating_sub(start_ms));
+    now.checked_sub(elapsed).unwrap_or(now)
 }
 
 fn task_notice(

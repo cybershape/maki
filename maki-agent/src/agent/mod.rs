@@ -5,6 +5,7 @@ mod history;
 pub mod hook;
 mod instructions;
 mod run;
+pub mod spine;
 mod streaming;
 pub mod tool_dispatch;
 mod transcript;
@@ -27,5 +28,8 @@ pub use instructions::{
 pub(crate) use run::testing;
 pub use run::{
     Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model, tool_retry_prompt,
+};
+pub use spine::{
+    ActiveScope, ClosedScope, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, SpineState,
 };
 pub use transcript::{NEWER_FORMAT, SessionExport, Transcript, TranscriptError};
