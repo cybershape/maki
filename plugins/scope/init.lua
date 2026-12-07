@@ -4,13 +4,23 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Open a work scope (**scope_open** / **scope_close** / **scope_next**) whenever a sequential local subtask will produce substantial intermediate output (e.g. exploratory reads, build/test loops, debugging, temporary dev servers) and the outer task only needs its conclusion, verification result, and side effects; reserve **task** strictly for independent parallel work.",
+  content = table.concat({
+    "- Open a work scope (**scope_open** / **scope_close** / **scope_next**) whenever a sequential local subtask will span multiple turns or produce substantial intermediate output (exploratory reads, large diffs or logs, build/test/lint verification loops, debugging, temporary servers) and subsequent work only needs its conclusion, verification result, and side effects (`code_execution` only compacts one turn, whereas **scope_open** folds multi-turn history out). Reserve **task** strictly for independent parallel work.",
+    "- Call **scope_open** in parallel with your first tool calls in the same turn (no extra round-trip). If a routine check unexpectedly returns large output or expands into multi-step investigation or verification, call **scope_open** mid-task and continue from what you already know without redoing completed checks.",
+  }, "\n"),
+})
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "scope_open",
 })
 
 local OPEN_DESCRIPTION =
-  [[Open an inline work scope whenever a local subtask will generate substantial intermediate output (e.g. exploratory reads, build/test loops, debugging, temporary local servers), while subsequent work only needs its conclusion, verification result, and side effects.
+  [[Open an inline work scope whenever a local subtask will span multiple turns or generate substantial intermediate output (exploratory reads, large diffs or logs, build/test/lint loops, debugging, temporary local servers), while subsequent work only needs its conclusion, verification result, and side effects.
 
 While a scope is open:
+- You may call scope_open in the same turn alongside your first tool calls (no extra round-trip needed).
+- If a check unexpectedly produces large output or turns into multi-step investigation, open a scope mid-task and continue forward without repeating checks already done before scope_open.
 - You keep working in the same session across multiple turns until you call scope_close or scope_next.
 - Nesting scopes is NOT allowed and launching subagents (task) is NOT allowed.
 - Background bash/powershell commands (background: true) ARE allowed inside a scope, e.g. for a temporary dev server or watcher, and will be automatically stopped when the scope closes or advances.
