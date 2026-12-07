@@ -4,11 +4,11 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Use **scope_open** / **scope_close** (or **scope_next**) for sequential, context-coupled local subtasks (e.g. test-fix loops, debugging, temporary dev servers) so intermediate steps fold out of context while only `outcome` returns; reserve **task** strictly for independent parallel work.",
+  content = "- Open a work scope (**scope_open** / **scope_close** / **scope_next**) whenever a sequential local subtask will produce substantial intermediate output (e.g. exploratory reads, build/test loops, debugging, temporary dev servers) and the outer task only needs its conclusion, verification result, and side effects; reserve **task** strictly for independent parallel work.",
 })
 
 local OPEN_DESCRIPTION =
-  [[Open an inline work scope for a self-contained subtask (e.g. running tests, debugging a build failure, starting a temporary local server to verify an endpoint).
+  [[Open an inline work scope whenever a local subtask will generate substantial intermediate output (e.g. exploratory reads, build/test loops, debugging, temporary local servers), while subsequent work only needs its conclusion, verification result, and side effects.
 
 While a scope is open:
 - You keep working in the same session across multiple turns until you call scope_close or scope_next.

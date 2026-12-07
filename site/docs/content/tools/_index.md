@@ -231,7 +231,7 @@ Use this tool when you need to ask the user questions during execution. This all
 
 ### `scope_open` {#scope_open}
 
-Open an inline work scope for a self-contained subtask (e.g. running tests, debugging a build failure, starting a temporary local server to verify an endpoint).
+Open an inline work scope whenever a local subtask will generate substantial intermediate output (e.g. exploratory reads, build/test loops, debugging, temporary local servers), while subsequent work only needs its conclusion, verification result, and side effects.
 
 **Permission:** none
 
