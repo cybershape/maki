@@ -831,3 +831,56 @@ fn glob_returns_absolute_paths_and_restores_shortened_view() {
         "restored glob view must match the live shortened view"
     );
 }
+
+const SCOPE_GOAL: &str = "investigate failure";
+const SCOPE_OUTCOME: &str = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+const SCOPE_OUTCOME_HEAD: &str = "line 1\nline 2\nline 3\nline 4";
+const SCOPE_CLOSE_PREFIX: &str = "Closed work scope.";
+const SCOPE_NEXT_PREFIX: &str = "Closed previous work scope and opened next scope: investigate failure.";
+
+#[test]
+fn scope_open_succeeds() {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+
+    let live = exec_live(&host, &reg, "scope_open", json!({ "goal": SCOPE_GOAL }));
+
+    assert!(live.output.contains(SCOPE_GOAL), "got: {}", live.output);
+}
+
+#[test_case("scope_close", json!({ "outcome": SCOPE_OUTCOME }), SCOPE_CLOSE_PREFIX ; "scope_close")]
+#[test_case("scope_next", json!({ "outcome": SCOPE_OUTCOME, "goal": SCOPE_GOAL }), SCOPE_NEXT_PREFIX ; "scope_next")]
+fn scope_close_and_next_render_and_restore_outcome(
+    tool: &str,
+    input: Value,
+    expected_prefix: &str,
+) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+
+    let live = exec_live(&host, &reg, tool, input.clone());
+    let restored = restore(
+        &host,
+        tool,
+        input,
+        &live.output,
+        Some(json!({ "outcome": SCOPE_OUTCOME })),
+        Vec::new(),
+    );
+
+    assert_eq!(live.output, expected_prefix);
+    assert!(
+        live.body.starts_with(SCOPE_OUTCOME_HEAD),
+        "expected truncated head, got: {:?}",
+        live.body
+    );
+    assert!(
+        live.body.contains(EXPAND_HINT),
+        "expected collapse notice in live body, got: {:?}",
+        live.body
+    );
+    assert_eq!(
+        restored.body, live.body,
+        "restored scope body must match live body"
+    );
+}

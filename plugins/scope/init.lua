@@ -31,10 +31,8 @@ Rules:
 - Any background bash/powershell commands started inside the closing scope will be automatically stopped before starting the next scope.
 - `outcome` must capture all findings and modified file paths from the closing scope.]]
 
-local function outcome_buf(text, opts)
-  local view = ToolView.new(maki.ui.buf(), opts or BODY_VIEW)
-  view:set_lines(ToolView.plain_lines(text or ""))
-  return view.buf
+local function outcome_buf(text)
+  return ToolView.restore(text or "", BODY_VIEW)
 end
 
 local function close_reply(prefix, outcome, stopped)
