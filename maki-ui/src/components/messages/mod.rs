@@ -9,7 +9,7 @@ pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
-use self::segment::{Segment, SegmentCache, body_width, scope_inner_width};
+use self::segment::{Segment, SegmentCache, SegmentFrame, body_width};
 
 use super::compact_detail::CompactTarget;
 use super::tool_display::{
@@ -176,7 +176,7 @@ impl MessagesPanel {
             scroll: ScrollPos::default(),
             auto_scroll: true,
             viewport_height: 24,
-            viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(2)),
+            viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w),
             cache: SegmentCache::new(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
@@ -1249,7 +1249,10 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(&inst_id) else {
             return;
         };
-        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
+        let frame = self
+            .cache
+            .get(seg_idx)
+            .map_or(SegmentFrame::Inset, |seg| seg.frame);
         let exp = self
             .expanded_tools
             .get(&inst_id)
@@ -1257,7 +1260,7 @@ impl MessagesPanel {
             .unwrap_or_default();
         let tl = build_instructions_lines(
             blocks,
-            body_width(scope_inner_width(self.viewport_width, scope_framed)),
+            body_width(frame.inner_width(self.viewport_width)),
             exp.output,
         );
 
@@ -2048,8 +2051,7 @@ impl MessagesPanel {
         lua_commands: &[LuaCommandInfo],
     ) {
         self.viewport_height = area.height;
-        let pad_left = u16::from(area.width >= 2);
-        let width = area.width.saturating_sub(1 + pad_left);
+        let width = area.width;
         let theme_gen = theme::generation();
         let theme_changed = self.theme_generation != theme_gen;
         let needs_reflow = self.viewport_width != width || theme_changed;
@@ -2121,7 +2123,7 @@ impl MessagesPanel {
         } else {
             area.height
         };
-        let viewport = Rect::new(area.x + pad_left, area.y, width, msg_height);
+        let viewport = Rect::new(area.x, area.y, width, msg_height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
 
         let mut last_drawn = self.scroll.seg;
@@ -2168,7 +2170,10 @@ impl MessagesPanel {
             let label = " Processing ";
             let label_width = label.len() as u16;
             let total_width = label_width + bar_width;
-            let bar_x = viewport.x + width.saturating_sub(total_width);
+            let bar_x = area.x
+                + area
+                    .width
+                    .saturating_sub(total_width + u16::from(area.width >= 1));
             let bar_y = area.y + area.height.saturating_sub(1);
             let bar_area = Rect::new(bar_x, bar_y, total_width, 1);
             crate::components::progress_bar::render(
@@ -2240,8 +2245,8 @@ impl MessagesPanel {
         // Live segments draw with the same gutter (and optional scope frame) as
         // flushed messages, so markdown/tables/code must be laid out at the body
         // width, not the full pane width.
-        let in_scope = self.has_open_scope();
-        let body = body_width(scope_inner_width(width, in_scope));
+        let seg_frame = SegmentFrame::for_scope(self.has_open_scope());
+        let body = body_width(seg_frame.inner_width(width));
         if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
@@ -2256,11 +2261,11 @@ impl MessagesPanel {
             let drawn_collapsed = collapsed.is_some();
             let lines =
                 collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(body).to_vec());
-            self.push_live_segment(lines, drawn_collapsed, thinking_style().gutter(), in_scope);
+            self.push_live_segment(lines, drawn_collapsed, thinking_style().gutter(), seg_frame);
         }
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(body).to_vec();
-            self.push_live_segment(lines, false, assistant_style().gutter(), in_scope);
+            self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame);
         }
     }
 
@@ -2269,12 +2274,12 @@ impl MessagesPanel {
         lines: Vec<Line<'static>>,
         collapsed: bool,
         gutter: Span<'static>,
-        in_scope: bool,
+        frame: SegmentFrame,
     ) {
-        self.cache.push_spacer_if_needed(in_scope);
+        self.cache.push_spacer_if_needed(frame);
         let mut seg = Segment::with_lines(lines, None);
         seg.gutter = Some(gutter);
-        seg.scope_framed = in_scope;
+        seg.frame = frame;
         seg.truncation.output = collapsed;
         self.cache.push(seg);
     }
@@ -2648,10 +2653,10 @@ impl MessagesPanel {
             .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
     }
 
-    fn rctx_for(&self, scope_framed: bool) -> RenderCtx<'_> {
+    fn rctx_for(&self, frame: SegmentFrame) -> RenderCtx<'_> {
         RenderCtx {
             started_at: self.started_at,
-            width: body_width(scope_inner_width(self.viewport_width, scope_framed)),
+            width: body_width(frame.inner_width(self.viewport_width)),
             tool_output_lines: &self.tool_output_lines,
         }
     }
@@ -2964,14 +2969,17 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(tool_id) else {
             return;
         };
-        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
+        let seg_frame = self
+            .cache
+            .get(seg_idx)
+            .map_or(SegmentFrame::Inset, |seg| seg.frame);
 
         let exp = self
             .expanded_tools
             .get(tool_id)
             .copied()
             .unwrap_or_default();
-        let rctx = self.rctx_for(scope_framed);
+        let rctx = self.rctx_for(seg_frame);
         let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp);
 
         let instructions = msg
@@ -3002,14 +3010,17 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_tool_id(group_id) else {
             return;
         };
-        let scope_framed = self.cache.get(seg_idx).is_some_and(|seg| seg.scope_framed);
+        let seg_frame = self
+            .cache
+            .get(seg_idx)
+            .map_or(SegmentFrame::Inset, |seg| seg.frame);
         let hovered = self
             .hovered_compact
             .as_ref()
             .filter(|t| t.group_id == group_id);
         let tl = tool_group::build_tool_group_lines(
             g,
-            scope_inner_width(self.viewport_width, scope_framed),
+            seg_frame.inner_width(self.viewport_width),
             self.started_at.elapsed().as_millis(),
             self.compact_lines,
             hovered,
@@ -3042,7 +3053,7 @@ impl MessagesPanel {
                 match &div.kind {
                     ScopeDividerKind::Start { .. } => {
                         let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
-                        self.cache.push_spacer_if_needed(false);
+                        self.cache.push_spacer_if_needed(SegmentFrame::Inset);
                         self.cache.push(Segment::with_lines(lines, Some(i)));
                         in_scope = true;
                     }
@@ -3055,7 +3066,7 @@ impl MessagesPanel {
                             )
                         });
                         if in_scope && !prev_is_start {
-                            self.cache.push_spacer_if_needed(true);
+                            self.cache.push_spacer_if_needed(SegmentFrame::ScopeBox);
                         }
                         in_scope = false;
                         let lines = build_scope_divider_lines(div, self.viewport_width, elapsed_ms);
@@ -3065,19 +3076,21 @@ impl MessagesPanel {
                 continue;
             }
 
-            let msg_width = scope_inner_width(self.viewport_width, in_scope);
+            let seg_frame = SegmentFrame::for_scope(in_scope);
+            let msg_width = seg_frame.inner_width(self.viewport_width);
             if let DisplayRole::Tool(t) = &msg.role {
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
                 let status = t.status;
-                let tl = Self::build_tool_segment_lines(msg, status, &self.rctx_for(in_scope), exp);
+                let tl =
+                    Self::build_tool_segment_lines(msg, status, &self.rctx_for(seg_frame), exp);
                 let id = t.id.clone();
-                self.cache.push_spacer_if_needed(in_scope);
+                self.cache.push_spacer_if_needed(seg_frame);
                 let mut seg = Segment::with_tool(id.clone());
-                seg.scope_framed = in_scope;
+                seg.frame = seg_frame;
                 seg.apply_highlight(tl, &self.hl_worker);
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
-                self.cache.reserve_instructions(&id, in_scope);
+                self.cache.reserve_instructions(&id, seg_frame);
 
                 let blocks = msg
                     .tool_output
@@ -3096,10 +3109,10 @@ impl MessagesPanel {
                     hovered,
                 );
                 let id = g.id.clone();
-                self.cache.push_spacer_if_needed(in_scope);
+                self.cache.push_spacer_if_needed(seg_frame);
                 let mut seg = Segment::with_tool(id);
                 seg.msg_index = Some(i);
-                seg.scope_framed = in_scope;
+                seg.frame = seg_frame;
                 seg.apply_highlight(tl, &self.hl_worker);
                 self.cache.push(seg);
             } else {
@@ -3110,11 +3123,11 @@ impl MessagesPanel {
                     msg_width,
                     elapsed_ms,
                 );
-                self.cache.push_spacer_if_needed(in_scope);
+                self.cache.push_spacer_if_needed(seg_frame);
                 let mut seg = Segment::with_lines(view.lines, Some(i));
                 seg.is_user = matches!(msg.role, DisplayRole::User);
                 seg.gutter = view.gutter;
-                seg.scope_framed = in_scope;
+                seg.frame = seg_frame;
                 seg.truncation.output = view.collapsed;
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);

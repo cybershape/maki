@@ -381,16 +381,7 @@ impl App {
     pub(super) fn msg_area(&self) -> Rect {
         self.zones
             .find(SelectionZone::Messages)
-            .map(|z| {
-                let a = z.area;
-                let pad_left = u16::from(a.width >= 2);
-                Rect::new(
-                    a.x + pad_left,
-                    a.y,
-                    a.width.saturating_sub(1 + pad_left),
-                    a.height,
-                )
-            })
+            .map(|z| z.area)
             .unwrap_or_default()
     }
 }

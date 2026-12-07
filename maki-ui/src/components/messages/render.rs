@@ -19,6 +19,8 @@ const FRAME_LEFT: &str = "│ ";
 const FRAME_RIGHT: &str = " │";
 
 struct RowChrome<'a> {
+    left_inset: u16,
+    right_inset: u16,
     frame_cols: u16,
     gutter_cols: u16,
     marker: Option<&'a Span<'static>>,
@@ -78,6 +80,8 @@ impl RenderCursor {
                 height,
                 Style::default(),
                 RowChrome {
+                    left_inset: 0,
+                    right_inset: 0,
                     frame_cols: 0,
                     gutter_cols: 0,
                     marker: None,
@@ -139,26 +143,35 @@ impl RenderCursor {
             let right_lines = vec![Line::from(Span::styled(FRAME_RIGHT, border)); row_count];
             frame.render_widget(
                 Paragraph::new(left_lines),
-                Rect::new(self.viewport.x, self.y, chrome.frame_cols, visible_h),
+                Rect::new(
+                    self.viewport.x + chrome.left_inset,
+                    self.y,
+                    chrome.frame_cols,
+                    visible_h,
+                ),
             );
             frame.render_widget(
                 Paragraph::new(right_lines),
                 Rect::new(
-                    self.viewport.x + self.viewport.width - chrome.frame_cols,
+                    self.viewport.x + self.viewport.width - chrome.right_inset - chrome.frame_cols,
                     self.y,
                     chrome.frame_cols,
                     visible_h,
                 ),
             );
         }
-        let left_cols = chrome.frame_cols + chrome.gutter_cols;
+        let left_cols = chrome.left_inset + chrome.frame_cols + chrome.gutter_cols;
         let gutter_area = Rect::new(
-            self.viewport.x + chrome.frame_cols,
+            self.viewport.x + chrome.left_inset + chrome.frame_cols,
             self.y,
             chrome.gutter_cols,
             visible_h,
         );
-        let body_width = self.viewport.width - 2 * chrome.frame_cols - chrome.gutter_cols;
+        let body_width = self.viewport.width
+            - chrome.left_inset
+            - chrome.right_inset
+            - 2 * chrome.frame_cols
+            - chrome.gutter_cols;
         let seg_area = Rect::new(self.viewport.x + left_cols, self.y, body_width, visible_h);
         if chrome.gutter_cols > 0 {
             let marker = Line::from(chrome.marker.cloned().unwrap_or_default());
@@ -191,6 +204,8 @@ impl RenderCursor {
         if highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
+        let left_inset = seg.left_inset(self.viewport.width);
+        let right_inset = seg.right_inset(self.viewport.width);
         let frame_cols = seg.frame_cols(self.viewport.width);
         let gutter_cols = seg.gutter_cols(self.viewport.width);
         let mut walk = seg.rows_from(self.skip, self.viewport.width);
@@ -212,6 +227,8 @@ impl RenderCursor {
                 rows.end - rows.start,
                 base,
                 RowChrome {
+                    left_inset,
+                    right_inset,
                     frame_cols,
                     gutter_cols,
                     marker,

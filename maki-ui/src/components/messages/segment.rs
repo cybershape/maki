@@ -27,16 +27,50 @@ fn gutter_cols(width: u16) -> u16 {
     if width > GUTTER_COLS { GUTTER_COLS } else { 0 }
 }
 
-fn frame_cols_for(width: u16, scope_framed: bool) -> u16 {
-    if scope_framed && width > FRAME_MIN_WIDTH {
-        FRAME_SIDE_COLS
-    } else {
-        0
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SegmentFrame {
+    #[default]
+    Full,
+    Inset,
+    ScopeBox,
 }
 
-pub(crate) fn scope_inner_width(width: u16, scope_framed: bool) -> u16 {
-    width.saturating_sub(2 * frame_cols_for(width, scope_framed))
+impl SegmentFrame {
+    pub fn for_scope(in_scope: bool) -> Self {
+        if in_scope {
+            Self::ScopeBox
+        } else {
+            Self::Inset
+        }
+    }
+
+    pub fn left_inset(self, width: u16) -> u16 {
+        match self {
+            Self::Inset => u16::from(width >= 2),
+            Self::Full | Self::ScopeBox => 0,
+        }
+    }
+
+    pub fn right_inset(self, width: u16) -> u16 {
+        match self {
+            Self::Inset => u16::from(width >= 1),
+            Self::Full | Self::ScopeBox => 0,
+        }
+    }
+
+    pub fn frame_cols(self, width: u16) -> u16 {
+        if self == Self::ScopeBox && width > FRAME_MIN_WIDTH {
+            FRAME_SIDE_COLS
+        } else {
+            0
+        }
+    }
+
+    pub fn inner_width(self, width: u16) -> u16 {
+        width.saturating_sub(
+            self.left_inset(width) + self.right_inset(width) + 2 * self.frame_cols(width),
+        )
+    }
 }
 
 pub(crate) fn body_width(width: u16) -> u16 {
@@ -88,7 +122,7 @@ pub(super) struct Segment {
     /// not see it, so set it before `set_lines`.
     pub gutter: Option<Span<'static>>,
     gutter_spins: bool,
-    pub scope_framed: bool,
+    pub frame: SegmentFrame,
     /// Backlink to `self.messages`, set only by `with_lines`. A click on a
     /// collapsed thinking view has no tool_id to route by, so this is how
     /// the click finds its message. Rendering also reads it to give user
@@ -125,10 +159,10 @@ impl Segment {
         }
     }
 
-    pub fn framed_spacer(scope_framed: bool) -> Self {
+    pub fn framed_spacer(frame: SegmentFrame) -> Self {
         Self {
             lines: vec![Line::default()],
-            scope_framed,
+            frame,
             ..Self::default()
         }
     }
@@ -188,12 +222,20 @@ impl Segment {
         }
     }
 
+    pub fn left_inset(&self, width: u16) -> u16 {
+        self.frame.left_inset(width)
+    }
+
+    pub fn right_inset(&self, width: u16) -> u16 {
+        self.frame.right_inset(width)
+    }
+
     pub fn frame_cols(&self, width: u16) -> u16 {
-        frame_cols_for(width, self.scope_framed)
+        self.frame.frame_cols(width)
     }
 
     pub fn inner_width(&self, width: u16) -> u16 {
-        scope_inner_width(width, self.scope_framed)
+        self.frame.inner_width(width)
     }
 
     pub fn gutter_cols(&self, width: u16) -> u16 {
@@ -203,7 +245,7 @@ impl Segment {
     }
 
     pub fn left_cols(&self, width: u16) -> u16 {
-        self.frame_cols(width) + self.gutter_cols(width)
+        self.left_inset(width) + self.frame_cols(width) + self.gutter_cols(width)
     }
 
     pub fn body_width(&self, width: u16) -> u16 {
@@ -475,13 +517,13 @@ impl SegmentCache {
     /// then: the scroll position, the search highlight, the scroll a search
     /// restores, the anchors of a live selection. Empty segments take no rows,
     /// so a pair nobody fills stays invisible.
-    pub fn reserve_instructions(&mut self, tool_id: &str, scope_framed: bool) {
+    pub fn reserve_instructions(&mut self, tool_id: &str, frame: SegmentFrame) {
         self.segments.push(Segment {
-            scope_framed,
+            frame,
             ..Segment::default()
         });
         let mut seg = Segment::with_tool(instruction_id(tool_id));
-        seg.scope_framed = scope_framed;
+        seg.frame = frame;
         self.segments.push(seg);
     }
 
@@ -531,9 +573,9 @@ impl SegmentCache {
         self.segments.len()
     }
 
-    pub fn push_spacer_if_needed(&mut self, scope_framed: bool) {
+    pub fn push_spacer_if_needed(&mut self, frame: SegmentFrame) {
         if !self.segments.is_empty() {
-            self.segments.push(Segment::framed_spacer(scope_framed));
+            self.segments.push(Segment::framed_spacer(frame));
         }
     }
 

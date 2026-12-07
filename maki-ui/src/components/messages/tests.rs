@@ -1445,7 +1445,7 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
 fn extract_partial_column_selection() {
     let panel = panel_with_msgs(&["Hello world"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
-    let world_start = GUTTER_COLS + "Hello ".len() as u16;
+    let world_start = 1 + GUTTER_COLS + "Hello ".len() as u16;
     let sel = make_sel(&panel, area, (0, world_start), (0, world_start + 4));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text, "world");
@@ -1488,7 +1488,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
     let panel = panel_with_msgs(&["full segment", "partial here"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = seg_start_row(&panel, 2);
-    let partial_end = GUTTER_COLS + "partial".len() as u16 - 1;
+    let partial_end = 1 + GUTTER_COLS + "partial".len() as u16 - 1;
     let sel = make_sel(&panel, area, (0, 0), (seg1_start, partial_end));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("full segment"));
@@ -1542,7 +1542,7 @@ fn extract_partial_last_line_truncated() {
     render(&mut panel, 80, 24);
     let total = panel.layout().total_rows();
     let area = Rect::new(0, 0, 80, 24);
-    let sel = make_sel(&panel, area, (0, 0), (total - 1, GUTTER_COLS + 3));
+    let sel = make_sel(&panel, area, (0, 0), (total - 1, 1 + GUTTER_COLS + 3));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text.lines().last().unwrap(), "ABCD");
 }
@@ -4709,7 +4709,7 @@ fn clicking_the_hint_counts_from_the_panels_left_edge() {
         x: PANEL_X,
         ..view_area()
     };
-    let offset = PANEL_X + GUTTER_COLS;
+    let offset = PANEL_X + 1 + GUTTER_COLS;
 
     for col in [cols.start, cols.end - 1] {
         assert_eq!(
@@ -4884,7 +4884,7 @@ fn compact_row_click_names_the_call_and_skips_the_title() {
     assert_eq!(thinking.child, None);
     assert_eq!(panel.handle_click(1, 0, view_area()), ClickOutcome::None);
     assert_eq!(
-        panel.handle_click(1, 3, view_area()),
+        panel.handle_click(1, 4, view_area()),
         ClickOutcome::OpenCompact(tool)
     );
 }
@@ -4924,7 +4924,7 @@ fn compact_batch_child_click_names_the_child() {
     assert_eq!(child.child, Some(0));
     assert_eq!(panel.handle_click(2, 0, view_area()), ClickOutcome::None);
     assert_eq!(
-        panel.handle_click(2, 6, view_area()),
+        panel.handle_click(2, 7, view_area()),
         ClickOutcome::OpenCompact(child)
     );
 }
@@ -4971,14 +4971,14 @@ fn compact_code_execution_child_hovers_duration_but_cannot_open() {
             .contains(Modifier::UNDERLINED)
     );
     assert_ne!(
-        panel.handle_click(2, 6, view_area()),
+        panel.handle_click(2, 7, view_area()),
         ClickOutcome::OpenCompact(child)
     );
 
     let parent = panel.compact_target_at(1, view_area()).expect("parent row");
     assert_eq!(parent.child, None);
     assert_eq!(
-        panel.handle_click(1, 3, view_area()),
+        panel.handle_click(1, 4, view_area()),
         ClickOutcome::OpenCompact(parent)
     );
 }
@@ -5010,11 +5010,11 @@ fn hovering_compact_row_switches_icon_to_open_symbol_and_reverts() {
     assert!(!panel.set_hovered_compact(Some(target.clone())));
 
     assert_eq!(
-        panel.handle_click(1, 6, view_area()),
+        panel.handle_click(1, 7, view_area()),
         ClickOutcome::OpenCompact(target.clone())
     );
     assert_eq!(
-        panel.handle_click(1, 3, view_area()),
+        panel.handle_click(1, 4, view_area()),
         ClickOutcome::OpenCompact(target.clone())
     );
 
@@ -5024,9 +5024,9 @@ fn hovering_compact_row_switches_icon_to_open_symbol_and_reverts() {
     assert_eq!(line_after.spans[1].content, "✓ ");
     assert_eq!(line_after.spans[1].style, theme::current().tool_success);
 
-    assert_eq!(panel.handle_click(1, 6, view_area()), ClickOutcome::None);
+    assert_eq!(panel.handle_click(1, 7, view_area()), ClickOutcome::None);
     assert_eq!(
-        panel.handle_click(1, 3, view_area()),
+        panel.handle_click(1, 4, view_area()),
         ClickOutcome::OpenCompact(target)
     );
 }
@@ -5774,7 +5774,7 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
         buffer_text(&terminal)
             .lines()
             .filter(|row| !row.trim().is_empty())
-            .map(|row| row.strip_prefix(' ').unwrap_or(row).trim_end().to_owned())
+            .map(str::to_owned)
             .collect()
     };
 
@@ -5806,6 +5806,11 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     });
 
     let open_rows = rows_at(&mut panel);
+    assert!(
+        open_rows[0].starts_with(" ❯ fix parser"),
+        "non-scope messages must keep left padding: {:?}",
+        open_rows[0]
+    );
     let open_top = open_rows
         .iter()
         .find(|r| r.starts_with("╭─ Scope · run parser tests"))
