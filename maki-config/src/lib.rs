@@ -25,7 +25,7 @@ pub const START_FRESH: &str = "fresh";
 pub const START_RESUME: &str = "resume";
 pub const START_CONTINUE: &str = "continue";
 
-const PROJECT_DIR: &str = ".maki";
+pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
