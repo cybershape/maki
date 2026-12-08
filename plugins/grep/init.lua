@@ -24,9 +24,9 @@ local DELIMITER_ERR_SUBSTRS = {
   "repetition quantifier expects a valid decimal",
 }
 local INVALID_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes (in JS strings, escape backslashes as `\\\\` or use `String.raw` template literals)."
+  "\n\nHint: Check balanced parentheses and backslash escapes. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) or wrap in String.raw / double-escape `\\\\`; inside JSON tool arguments, backslashes inside String.raw or `vars` must still be written `\\\\`."
 local DELIMITER_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(` and `\\b` becomes backspace `U+0008`; use `String.raw` (e.g. ``String.raw`foo\\(|\\bfoo\\b` ``) or double-escape `\\\\(`."
+  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(` and `\\b` becomes backspace `U+0008`; pass the pattern via `vars` (e.g. `vars.pat`) or use String.raw (e.g. ``String.raw`foo\\(|bar\\{` ``) / double-escape `\\\\(`; inside JSON tool arguments, backslashes inside String.raw or `vars` (e.g. `\\b`, `\\(`) must still be written `\\\\` so JSON does not decode `\\b` to `U+0008` before JS runs."
 
 local function has_delimiter_error(msg)
   for _, substr in ipairs(DELIMITER_ERR_SUBSTRS) do
@@ -273,7 +273,7 @@ maki.api.register_tool({
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` JS strings use `String.raw` (e.g. ``String.raw`foo\(|Bar\{` ``) so JS does not strip `\`.
+- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` pass patterns via `vars` (e.g. `vars.pat`) or wrap them in `String.raw` (e.g. ``String.raw`foo\(|Bar\{` ``) so JS does not strip `\` (in JSON tool arguments, backslashes inside `String.raw` or `vars` must still be written `\\`).
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
   schema = {

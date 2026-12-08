@@ -858,7 +858,7 @@ Purpose:
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
 - All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\` and wrap nested patterns in `String.raw` (or pass them via `vars`, e.g. `vars.pat`) so JS keeps backslashes, e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })`` to find `foo(` or `bar{`.
+- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\`. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) or wrap them in `String.raw` (e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })``) so JS keeps backslashes; in JSON tool arguments, backslashes inside `String.raw` or `vars` must still be written `\\` (otherwise JSON decodes `\b`/`\t` before JS runs).
 - Tool results are complete. Only what you print/return is capped.
 %s
 - Built-in globals (no import needed): `vars` (optional JSON object from the tool's `vars` parameter, `{}` when omitted — pass complex regexes, shell commands, or multiline strings here to avoid nested JS escaping), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s

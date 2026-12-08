@@ -2329,6 +2329,58 @@ fn nested_grep_delimiter_hint_targets_literal_brackets(pattern: &str, expect_del
         expect_delimiter_hint,
         "unexpected word-boundary U+0008 note for {pattern:?}: {err}"
     );
+    assert!(
+        err.contains(NESTED_GREP_ESCAPING_NOTE),
+        "expected JSON String.raw escaping note for {pattern:?}: {err}"
+    );
+    assert!(
+        err.contains("vars.pat"),
+        "expected vars guidance for {pattern:?}: {err}"
+    );
+    if expect_delimiter_hint {
+        assert!(
+            !err.contains(r"\bfoo\b"),
+            "delimiter hint must not nudge toward \\b word boundaries: {err}"
+        );
+    }
+}
+
+#[test]
+fn json_decoded_backspace_inside_string_raw_reports_json_escaping_and_vars_recovery() {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "fn loadKnowledge() {}\n").unwrap();
+
+    // JSON decodes `\b` to U+0008 before QuickJS sees `String.raw`
+    let raw_json_code = serde_json::json!({
+        "code": format!(
+            "return await grep({{ pattern: String.raw`loadKnowledge\x08|loadKnowledge\\(`, path: {} }});",
+            serde_json::to_string(&dir.path().to_string_lossy()).unwrap()
+        )
+    });
+    let err = run_tool(&reg, &ctx, CODE_EXECUTION, raw_json_code)
+        .expect_err("JSON-decoded backspace inside String.raw must fail");
+    assert!(err.contains("U+0008"), "got: {err}");
+    assert!(err.contains(NESTED_GREP_ESCAPING_NOTE), "got: {err}");
+    assert!(err.contains("vars"), "got: {err}");
+
+    let recovered = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": {
+                "pat": r"loadKnowledge\b|loadKnowledge\(",
+                "dir": dir.path().to_string_lossy(),
+            },
+            "code": "return await grep({ pattern: vars.pat, path: vars.dir });",
+        }),
+    )
+    .expect("vars pattern with literal \\b and \\( must succeed");
+    assert!(recovered.contains("fn loadKnowledge()"), "got: {recovered}");
 }
 
 #[test_case::test_case(
