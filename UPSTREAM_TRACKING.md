@@ -10,16 +10,23 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `4c0dbbb139e30a75c1682a18a54aa2ed0ca2adbb`
-  - **Commit date**: `Sun Dec 6 19:19:00 2026 +0000`
-  - **Commit author**: `Claude <noreply@anthropic.com>`
-  - **Commit message**: `site: cut AI-slop smells from the landing and docs`
+  - **Commit SHA**: `0ea7d7bb47c84d21108bbe606dfc05f66618687d`
+  - **Commit date**: `Tue Dec 8 22:25:43 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `refactor(providers): slim down thinking display updates`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `4c0dbbb1`.
+> `upstream/main` has been synchronized through commit `0ea7d7bb`.
+>
+> Four of the 10 commits after `4c0dbbb1` were cherry-picked (`a762407a`, `76d18408`, `f128e9f6`, and `d183243b`). In `d183243b`, the conflict in `maki-config/src/lib.rs` was resolved by keeping this fork's `START_FRESH`, `START_RESUME`, and `START_CONTINUE` constants alongside `pub const PROJECT_DIR: &str = ".maki";`.
+>
+> Six commits were skipped because they contradict fork behavior or target code this fork removed:
+>
+> - `0d355150`: updates the `background` parameter description in `plugins/task/runner.lua` and `site/docs/content/tools/_index.md`. This fork forced background tasks and removed the `background` parameter from the `task` tool schema (`a5685963`).
+> - `b4dde114`, `411a07bb`, `b6e6ab15`, `8788653e`, `0ea7d7bb`: add opt-in `thinking_display = "updates"` (`ProgressUpdate`) for Anthropic models and update live subagent session cards (`maki-lua/src/api/card.rs`). This fork removed the Anthropic provider (`af42e76b`) and skipped the live subagent card (`5c88ff34..4abb1592`), so `thinking_display` has no provider or card consumer here.
 >
 > Twenty-eight of the 29 commits after `c840e4a8` were cherry-picked (`b1f61719`, `d0cc5caa`, `a740ad3d`, the 24 query-based `index` refactoring commits `159c21b6..04b390cc`, and `4c0dbbb1`), followed by a local fork-compatibility fix (`1539643e`).
 >
