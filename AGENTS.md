@@ -37,6 +37,7 @@ Cheapest first, and scope to the crate you touched while iterating:
 - `just lint` - `cargo clippy --all --all-targets -- -D warnings`
 - `just test` - `cargo nextest run --workspace`
 - Snapshot tests use insta. After an intended change, accept it with `cargo insta review` (or rerun the test with `INSTA_UPDATE=always`) and commit the `.snap` files. Never edit a `.snap` by hand.
+- Plugin Lua: `just check-lua`, `just lint-lua`, and `just analyze-lua` mirror GitHub's `check-lua` job; `just ci` skips them unless lute and luau-analyze are installed.
 
 Read `justfile` for more.
 

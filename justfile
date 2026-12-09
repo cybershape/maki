@@ -48,8 +48,8 @@ fmt:
 # parser rejects their `declare` syntax.
 lua_files := "$(find . \\( -name '*.lua' -o -name '*.luau' \\) ! -name '*.d.luau')"
 
-# CI runs the Lua checks through these recipes. lute reads `plugins/.config.luau` from the working directory.
-# Not part of `ci` yet: they need the lute nightly pinned in `.github/workflows/rust.yml`.
+# GitHub CI runs these via the `check-lua` job in `.github/workflows/rust.yml` (lute/luau-analyze
+# versions pinned there). Local `just ci` omits them unless those tools are on PATH.
 check-lua:
     cd plugins && lute check {{lua_files}}
 
