@@ -111,7 +111,8 @@ impl App {
             | KeyboardOwner::ModelPicker
             | KeyboardOwner::LoginPicker
             | KeyboardOwner::McpPicker
-            | KeyboardOwner::HistoryPicker => picker,
+            | KeyboardOwner::HistoryPicker
+            | KeyboardOwner::Permissions => picker,
             KeyboardOwner::Alert
             | KeyboardOwner::CompactDetail
             | KeyboardOwner::PackReview
@@ -446,6 +447,12 @@ impl App {
             record(
                 KeyboardOwner::HistoryPicker,
                 self.history_picker.view(frame, full),
+            );
+        }
+        if self.permissions_picker.is_open() {
+            record(
+                KeyboardOwner::Permissions,
+                self.permissions_picker.view(frame, full),
             );
         }
 

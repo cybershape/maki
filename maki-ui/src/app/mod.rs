@@ -50,6 +50,7 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
@@ -70,6 +71,7 @@ use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
     SharedMessages, ToolPart,
 };
+use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -257,6 +259,7 @@ enum KeyboardOwner {
     LoginPicker,
     McpPicker,
     HistoryPicker,
+    Permissions,
     /// Nothing above holds the keyboard: the chat input, or the transcript of
     /// a tab with no input. It comes last because the command palette it
     /// answers is drawn under every modal above. Window bindings, global
@@ -651,6 +654,7 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,
     pub(super) status_bar: StatusBar,
     pub status: Status,
@@ -710,6 +714,10 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
+    /// Rules `/permissions` removed from a permissions file. Every tab kept a
+    /// session copy of each, so the event loop has to clear them from all tabs
+    /// before a reload hands the sessions over.
+    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -817,6 +825,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
+            permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
@@ -854,6 +863,7 @@ impl App {
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
+            saved_rule_removals: Vec::new(),
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -1552,6 +1562,7 @@ impl App {
         try_picker!(self.model_picker);
         try_picker!(self.file_picker);
         try_picker!(self.history_picker);
+        try_picker!(self.permissions_picker);
         let zone = self.zone_at(row, column)?.zone;
         self.scroll_zone(zone, delta);
         Some(zone)
@@ -1811,6 +1822,10 @@ impl App {
                     vec![]
                 }
             }),
+            KeyboardOwner::Permissions => {
+                let action = self.permissions_picker.handle_key(key);
+                Some(self.handle_permissions_action(action))
+            }
             KeyboardOwner::Chat => {
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
@@ -2777,6 +2792,7 @@ impl App {
             KeyboardOwner::LoginPicker => &self.login_picker,
             KeyboardOwner::McpPicker => &self.mcp_picker,
             KeyboardOwner::HistoryPicker => &self.history_picker,
+            KeyboardOwner::Permissions => &self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2802,6 +2818,7 @@ impl App {
             KeyboardOwner::LoginPicker => &mut self.login_picker,
             KeyboardOwner::McpPicker => &mut self.mcp_picker,
             KeyboardOwner::HistoryPicker => &mut self.history_picker,
+            KeyboardOwner::Permissions => &mut self.permissions_picker,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -3036,6 +3053,7 @@ impl App {
             KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),
             KeyboardOwner::McpPicker => self.mcp_picker.handle_paste(text),
             KeyboardOwner::HistoryPicker => self.history_picker.handle_paste(text),
+            KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
                 if !self.dispatch_on_screen_windows(&pressed, turn)
