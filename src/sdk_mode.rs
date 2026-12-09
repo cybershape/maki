@@ -3,9 +3,9 @@
 //! Wire protocol matches Claude Code's SDK interface so tools like Conductor, Windsurf, and custom
 //! orchestrators work without adaptation.
 //!
-//! Per-message wire ids (`uuid`, assistant `message.id`) use `uuid::Uuid::now_v7()` to emit the
-//! hyphenated-hex UUIDv7 shape that Claude Code SDK consumers expect, rather than maki's base58
-//! `MakiId` canonical form.
+//! Per-message wire ids (`uuid`, assistant `message.id`) use
+//! [`maki_storage::id::wire_uuid_v7_hyphenated`] for the hyphenated-hex UUIDv7 shape Claude Code
+//! SDK consumers expect, rather than maki's base58 `MakiId` canonical form.
 
 use std::collections::HashMap;
 use std::mem;
@@ -29,7 +29,7 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
-use maki_storage::id::SessionRef;
+use maki_storage::id::{SessionRef, wire_uuid_v7_hyphenated};
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
 use serde::Serialize;
@@ -68,13 +68,6 @@ const TOOL_NAME_MAP: &[(&str, &str)] = &[
     ("question", "Question"),
     ("skill", "Skill"),
 ];
-
-/// Emits a hyphenated-hex UUIDv7 string for Claude Code SDK wire ids
-/// (message.id, assistant message.id).
-#[allow(clippy::disallowed_methods)]
-fn wire_uuid() -> String {
-    uuid::Uuid::now_v7().to_string()
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PermissionMode {
@@ -362,7 +355,7 @@ impl StreamSynth {
         vec![serde_json::json!({
             "type": "message_start",
             "message": {
-                "id": wire_uuid(),
+                "id": wire_uuid_v7_hyphenated(),
                 "type": "message",
                 "role": "assistant",
                 "content": [],
@@ -449,7 +442,7 @@ impl SdkWriter {
         let msg = WireMessage {
             inner,
             session_id: self.session_id.clone(),
-            uuid: wire_uuid(),
+            uuid: wire_uuid_v7_hyphenated(),
         };
         self.out_tx
             .send(serde_json::to_string(&msg)?)
@@ -1185,7 +1178,7 @@ impl EventPump {
                 }
                 self.writer.emit(WireInner::Assistant(AssistantPayload {
                     message: AssistantMessage {
-                        id: wire_uuid(),
+                        id: wire_uuid_v7_hyphenated(),
                         model: tc.model.clone(),
                         role: "assistant",
                         content: map_tool_names_in_content(&content_value),

@@ -147,6 +147,16 @@ jobs:
         with:
           tool: just
       - run: just lint
+      - name: Clippy allowlist
+        run: just check-clippy-allowlist
+      - name: Clippy allowlist rules fire
+        run: |
+          trap 'rm -f .weed-check-tmp.rs' EXIT
+          printf '%s\n' 'fn weed() { uuid::Uuid::now_v7(); }' > .weed-check-tmp.rs
+          if scripts/check_clippy_allowlist.sh; then
+            echo "expected allowlist check to fail on synthetic violation"
+            exit 1
+          fi
 
   test:
     name: Test
