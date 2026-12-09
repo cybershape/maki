@@ -202,7 +202,7 @@ Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime
 |-----------|------|----------|-------------|
 | `code` | string | yes | JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`. |
 | `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
-| `vars` | object | no | Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS string escaping. |
+| `vars` | object | no | Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, template strings with `${...}`, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS escaping and template interpolation. |
 
 ### `library_help` {#library_help}
 

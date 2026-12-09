@@ -54,6 +54,8 @@ local JS_GATHER_BRACKET_HINT =
   "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
+local JS_TEMPLATE_INTERP_HINT =
+  "\n\nHint: JavaScript template literals (including `String.raw`) still evaluate `${...}` interpolation. Pass Kotlin/Shell/template strings via `vars` (e.g. `vars.old`, `vars.new`) or escape literal `${...}` as `\\${...}` / use normal quotes."
 local JS_STRING_QUOTE_HINT =
   "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Pass complex commands/strings via the `vars` parameter (`vars.cmd`), use backticks (`` `...` ``), or call the `bash` tool directly."
 local JS_OCTAL_TEMPLATE_HINT =
@@ -87,6 +89,8 @@ local JS_MISSING_GLOBAL_NOTES = {
 }
 local MCP_CALL_ERR_HINT =
   "\n\nHint: Parameter or runtime error in external library '%s'. Please inspect its schema using `%s` before retrying."
+local MCP_OUTPUT_SCHEMA_TYPE_HINT =
+  "\n\nHint: `%s.%s` declares an `outputSchema`, so this sandbox already parses its JSON result into a JS object/array (not a string). Inspect its fields or call `JSON.stringify(...)` instead of calling `.%s()`."
 local SCHEMA_MCP_ERR_PATTERNS = {
   "invalid parameters for ",
   "returned error %-3260[012]:",
@@ -274,14 +278,25 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
   local saw_newline = false
   local stop_bracket = nil
   local stop_prev_sig = nil
+  local stop_in_template_interp = false
   local stop_captured = not stop_pos
   local has_triple_quote = false
   local has_statement_import = false
+
+  local function inside_template_interp()
+    for _, frame in ipairs(stack) do
+      if frame.kind == "${" then
+        return true
+      end
+    end
+    return false
+  end
 
   local function capture_stop_before()
     if not stop_captured and i >= stop_pos then
       stop_bracket = stack[#stack]
       stop_prev_sig = prev_sig_byte
+      stop_in_template_interp = inside_template_interp()
       stop_captured = true
     end
   end
@@ -385,6 +400,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
         if not stop_captured and next_i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = nil
+          stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         i = next_i
@@ -402,6 +418,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
         if not stop_captured and next_i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = nil
+          stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         i = next_i
@@ -419,6 +436,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
         if not stop_captured and i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = prev_sig_byte
+          stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         prev_ident = nil
@@ -447,6 +465,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
         if not stop_captured and i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = prev_sig_byte
+          stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         prev_ident = ident
@@ -521,11 +540,13 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
   if not stop_captured then
     stop_bracket = stack[#stack]
     stop_prev_sig = prev_sig_byte
+    stop_in_template_interp = inside_template_interp()
   end
 
   return {
     top = stop_bracket,
     prev_sig_byte = stop_prev_sig,
+    in_template_interp = stop_in_template_interp,
     has_triple_quote = has_triple_quote,
     has_statement_import = has_statement_import,
   }
@@ -626,6 +647,22 @@ local function js_syntax_hints(code, err)
   return ""
 end
 
+local function js_template_interp_hint(code, err)
+  if not err:find("ReferenceError:", 1, true) then
+    return ""
+  end
+  local lexes = js_syntax_lexes(code, err)
+  if not lexes then
+    return ""
+  end
+  for _, lex in ipairs(lexes) do
+    if lex.in_template_interp then
+      return JS_TEMPLATE_INTERP_HINT
+    end
+  end
+  return ""
+end
+
 local function js_runtime_hints(err)
   if err:find(READ_CALL_ERR_PREFIX, 1, true) and err:find(PATH_NOT_FOUND_SUBSTR, 1, true) then
     return JS_EXISTS_HINT
@@ -669,6 +706,138 @@ local function is_schema_mcp_err(err)
   return false
 end
 
+local function split_top_level_args(text)
+  local args = {}
+  local start_i = 1
+  local depth = 0
+  local quote = nil
+  local i = 1
+  local len = #text
+  while i <= len do
+    local b = text:byte(i)
+    if quote then
+      if b == 92 then
+        i = i + 1
+      elseif b == quote then
+        quote = nil
+      end
+    elseif b == 39 or b == 34 or b == 96 then
+      quote = b
+    elseif b == 40 or b == 91 or b == 123 then
+      depth = depth + 1
+    elseif b == 41 or b == 93 or b == 125 then
+      if depth > 0 then
+        depth = depth - 1
+      end
+    elseif b == 44 and depth == 0 then
+      args[#args + 1] = text:sub(start_i, i - 1):match("^%s*(.-)%s*$")
+      start_i = i + 1
+    end
+    i = i + 1
+  end
+  local tail = text:sub(start_i):match("^%s*(.-)%s*$")
+  if tail ~= "" then
+    args[#args + 1] = tail
+  end
+  return args
+end
+
+local function match_output_schema_call(expr, schema_fns)
+  local stripped = expr:gsub("^%s*%(?%s*await%s+", ""):gsub("^%s*", "")
+  local lib_name, fn_name = stripped:match("^([%a_$][%w_$]*)%s*%.%s*([%a_$][%w_$]*)%s*%(")
+  if lib_name and schema_fns[lib_name] and schema_fns[lib_name][fn_name] then
+    return lib_name, fn_name
+  end
+  return nil, nil
+end
+
+local function find_output_schema_binding(code, var_name, schema_fns)
+  for rhs in code:gmatch("%f[%w_$]" .. var_name .. "%s*=%s*([^\n;]+)") do
+    local lib_name, fn_name = match_output_schema_call(rhs, schema_fns)
+    if lib_name then
+      return lib_name, fn_name
+    end
+  end
+  for lhs, batch_fn, args_body in code:gmatch("(%b[])%s*=%s*await%s+([%a_$][%w_$.]*)%s*(%b())") do
+    if batch_fn == "gather" or batch_fn == "Promise.all" then
+      local slot_idx
+      local names = split_top_level_args(lhs:sub(2, -2))
+      for idx, name in ipairs(names) do
+        if name == var_name then
+          slot_idx = idx
+          break
+        end
+      end
+      if slot_idx then
+        local inner = args_body:sub(2, -2)
+        if batch_fn == "Promise.all" then
+          local arr = inner:match("^%s*(%b[])%s*$")
+          inner = arr and arr:sub(2, -2) or nil
+        end
+        if inner then
+          local slot_expr = split_top_level_args(inner)[slot_idx]
+          if slot_expr then
+            local lib_name, fn_name = match_output_schema_call(slot_expr, schema_fns)
+            if lib_name then
+              return lib_name, fn_name
+            end
+          end
+        end
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function output_schema_type_hint(libs, code, err)
+  local schema_fns = {}
+  local has_any = false
+  for _, lib in ipairs(libs) do
+    local lib_name = identifier_alias(lib.name)
+    if lib_name then
+      for _, fn in ipairs(lib.functions or {}) do
+        if type(fn) == "table" and fn.output_schema then
+          local fn_name = identifier_alias(fn.name) or fn.name
+          if fn_name then
+            schema_fns[lib_name] = schema_fns[lib_name] or {}
+            schema_fns[lib_name][fn_name] = true
+            has_any = true
+          end
+        end
+      end
+    end
+  end
+  if not has_any then
+    return nil
+  end
+  local candidates = js_error_location(code, err)
+  if not candidates then
+    return nil
+  end
+  for _, line in ipairs(candidates) do
+    for lib_name, fn_map in pairs(schema_fns) do
+      for fn_name in pairs(fn_map) do
+        local _, call_end = line:find("%f[%w_$]" .. lib_name .. "%s*%.%s*" .. fn_name .. "%s*%b()")
+        if call_end then
+          local method = line:sub(call_end + 1):match("^[%s%)]*%.%s*([%a_$][%w_$]*)%s*%(")
+          if method then
+            return string.format(MCP_OUTPUT_SCHEMA_TYPE_HINT, lib_name, fn_name, method)
+          end
+        end
+      end
+    end
+    for var_name, method in line:gmatch("([%a_$][%w_$]*)%s*%.%s*([%a_$][%w_$]*)%s*%(") do
+      if not schema_fns[var_name] then
+        local lib_name, fn_name = find_output_schema_binding(code, var_name, schema_fns)
+        if lib_name then
+          return string.format(MCP_OUTPUT_SCHEMA_TYPE_HINT, lib_name, fn_name, method)
+        end
+      end
+    end
+  end
+  return nil
+end
+
 local function mcp_library_hint(libs, code, err)
   if not libs or #libs == 0 then
     return ""
@@ -679,6 +848,7 @@ local function mcp_library_hint(libs, code, err)
 
   local allow_import_scan = not is_obj_or_str_tok_err(err) and has_statement_import(js_syntax_lexes(code, err))
   local mcp_wires = {}
+
   for _, lib in ipairs(libs) do
     local lib_name = identifier_alias(lib.name)
     if lib_name then
@@ -716,6 +886,13 @@ local function mcp_library_hint(libs, code, err)
       return ""
     end
     return string.format(MCP_CALL_ERR_HINT, matched.lib, help_call(matched.lib, matched.fn))
+  end
+
+  if err:find("TypeError: not a function", 1, true) then
+    local schema_type_hint = output_schema_type_hint(libs, code, err)
+    if schema_type_hint then
+      return schema_type_hint
+    end
   end
 
   for _, lib in ipairs(libs) do
@@ -857,11 +1034,11 @@ Purpose:
 
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
-- All tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
+- All built-in tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
 - `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\`. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) or wrap them in `String.raw` (e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })``) so JS keeps backslashes; in JSON tool arguments, backslashes inside `String.raw` or `vars` must still be written `\\` (otherwise JSON decodes `\b`/`\t` before JS runs).
 - Tool results are complete. Only what you print/return is capped.
 %s
-- Built-in globals (no import needed): `vars` (optional JSON object from the tool's `vars` parameter, `{}` when omitted — pass complex regexes, shell commands, or multiline strings here to avoid nested JS escaping), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
+- Built-in globals (no import needed): `vars` (optional JSON object from the tool's `vars` parameter, `{}` when omitted — pass complex regexes, shell commands, template strings with `${...}`, or multiline strings here to avoid nested JS escaping and template interpolation), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
 - Fresh sandbox each run: no state persists between executions.
 %s
 - NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
@@ -880,7 +1057,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS string escaping.",
+      description = "Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, template strings with `${...}`, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS escaping and template interpolation.",
     },
     timeout = {
       type = "integer",
@@ -1117,6 +1294,10 @@ local function pick_error_hint(libs, tools, code, err)
   local syntax = js_syntax_hints(code, err)
   if syntax ~= "" then
     return syntax
+  end
+  local template_interp = js_template_interp_hint(code, err)
+  if template_interp ~= "" then
+    return template_interp
   end
   local missing_global = js_missing_global_hint(tools, err)
   if missing_global ~= "" then

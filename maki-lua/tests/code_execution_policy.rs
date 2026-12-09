@@ -1477,6 +1477,8 @@ const JS_SANDBOX_HEADER: &str = "Execute JavaScript in an embedded QuickJS sandb
 const JS_IMPORT_HINT_SUBSTR: &str = "ES module `import` statements are not supported";
 const JS_OBJECT_KEY_HINT_SUBSTR: &str = "explicit `key: value` pairs for every argument";
 const JS_TRIPLE_QUOTE_HINT_SUBSTR: &str = "Python triple-quoted strings";
+const JS_TEMPLATE_INTERP_HINT_SUBSTR: &str = "still evaluate `${...}` interpolation";
+const MCP_OUTPUT_SCHEMA_TYPE_HINT_SUBSTR: &str = "declares an `outputSchema`";
 
 #[test_case::test_case("js" ; "js")]
 #[test_case::test_case("ruby" ; "ruby")]
@@ -2626,5 +2628,67 @@ fn nested_grep_exclude_lines_error_skips_generic_hint() {
     assert!(
         !err.contains(NESTED_GREP_BALANCED_HINT),
         "exclude_lines error should not stack pattern escaping hint: {err}"
+    );
+}
+
+#[test_case::test_case("const s = `${it.startLine}`;", true ; "backtick_template")]
+#[test_case::test_case("const s = String.raw`lines ${it.startLine}-${it.endLine}`;", true ; "string_raw_template")]
+#[test_case::test_case("const s = String.raw`中文 · ${it.startLine}`;", true ; "string_raw_utf8_prefix")]
+#[test_case::test_case("const items = [1]; const s = `${items.map(x => it)}`;", true ; "nested_expr_in_template")]
+#[test_case::test_case("const s = `${it.startLine}`;\nreturn s;", true ; "top_level_return_template")]
+#[test_case::test_case("const s = `ok ${1 + 2}` + it;", false ; "outside_template_after_interp")]
+#[test_case::test_case("const a = `${1}`; const b = it;", false ; "outside_template_next_stmt")]
+#[test_case::test_case("const u = new URL('https://example.com');", false ; "missing_global_outside_template")]
+fn template_interp_reference_error_hint_precision(code: &str, expect_hint: bool) {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(&reg, &ctx, code).expect_err("ReferenceError must fail");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+    assert_eq!(
+        err.contains(JS_TEMPLATE_INTERP_HINT_SUBSTR),
+        expect_hint,
+        "template interpolation hint mismatch for `{code}`: {err}"
+    );
+    assert!(
+        !err.contains(JS_IMPORT_HINT_SUBSTR) && !err.contains(JS_TRIPLE_QUOTE_HINT_SUBSTR),
+        "must not emit unrelated syntax hints: {err}"
+    );
+}
+
+#[test_case::test_case(
+    "const res = await srv.get_data({ payload: 'hello' });\nres.slice(0, 10);",
+    true
+    ; "direct_assign_string_method"
+)]
+#[test_case::test_case(
+    "const [res, echo] = await gather(srv.get_data({ payload: 'hello' }), interp_echo({ msg: 'ok' }));\nres.slice(0, 10);",
+    true
+    ; "gather_destructure_string_method"
+)]
+#[test_case::test_case(
+    "(await srv.get_data({ payload: 'hello' })).slice(0, 10);",
+    true
+    ; "chained_string_method"
+)]
+#[test_case::test_case(
+    "const [res, echo] = await gather(srv.get_data({ payload: 'hello' }), interp_echo({ msg: 'ok' }));\nconst obj = {};\nobj.slice(0, 10);",
+    false
+    ; "unrelated_object_not_misattributed"
+)]
+fn mcp_output_schema_type_error_hint_precision(code: &str, expect_hint: bool) {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |ctx| ctx.mcp = Some(output_schema_session()));
+
+    let err = exec_code(&reg, &ctx, code).expect_err("TypeError must fail");
+    assert!(err.contains("TypeError: not a function"), "got: {err}");
+    assert_eq!(
+        err.contains(MCP_OUTPUT_SCHEMA_TYPE_HINT_SUBSTR),
+        expect_hint,
+        "outputSchema hint mismatch for `{code}`: {err}"
+    );
+    assert!(
+        !err.contains("library_help"),
+        "outputSchema TypeError must not redirect to library_help: {err}"
     );
 }
