@@ -36,6 +36,13 @@ pub enum MakiIdParseError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MakiId([u8; UUID_BYTES]);
 
+/// Hyphenated-hex UUIDv7 for external wire protocols (e.g. Claude Code SDK
+/// `message.id`) that expect RFC string form, not [`MakiId`] base58.
+#[allow(clippy::disallowed_methods)]
+pub fn wire_uuid_v7_hyphenated() -> String {
+    Uuid::now_v7().to_string()
+}
+
 impl MakiId {
     #[allow(clippy::disallowed_methods)]
     pub fn generate() -> Self {
@@ -185,6 +192,14 @@ mod tests {
         let id = MakiId::generate();
         let uuid = Uuid::from_bytes(id.0);
         assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
+    }
+
+    #[test]
+    fn wire_uuid_v7_hyphenated_is_rfc_string() {
+        let wire = super::wire_uuid_v7_hyphenated();
+        assert!(wire.contains('-'));
+        let parsed = Uuid::parse_str(&wire).expect("wire id parses as uuid");
+        assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
     }
 
     #[test]
