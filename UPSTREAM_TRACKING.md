@@ -10,16 +10,20 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `0ea7d7bb47c84d21108bbe606dfc05f66618687d`
-  - **Commit date**: `Tue Dec 8 22:25:43 2026 +0200`
-  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `refactor(providers): slim down thinking display updates`
+  - **Commit SHA**: `ad5c34ea88a38b862eb79101d1ec54da5242b691`
+  - **Commit date**: `Wed Dec 9 14:18:54 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `feat(ui): add /permissions to view and remove rules`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `0ea7d7bb`.
+> `upstream/main` has been synchronized through commit `ad5c34ea`.
+>
+> The single commit after `0ea7d7bb` (`ad5c34ea`: `feat(ui): add /permissions to view and remove rules`) was cherry-picked. Conflicts in `maki-config/src/lib.rs`, `maki-ui/src/app/mod.rs`, `maki-ui/src/app/view.rs`, `maki-ui/src/app/tests.rs`, and `maki-ui/src/event_loop.rs` were resolved by keeping both this fork's `Serialize` derive on `PermissionRule` and `HistoryPicker` alongside `PartialEq, Eq` and `KeyboardOwner::Permissions`, while keeping `/workflow` removed in `site/docs/content/commands/_index.md`.
+>
+> Previously, `upstream/main` was synchronized through commit `0ea7d7bb`:
 >
 > Four of the 10 commits after `4c0dbbb1` were cherry-picked (`a762407a`, `76d18408`, `f128e9f6`, and `d183243b`). In `d183243b`, the conflict in `maki-config/src/lib.rs` was resolved by keeping this fork's `START_FRESH`, `START_RESUME`, and `START_CONTINUE` constants alongside `pub const PROJECT_DIR: &str = ".maki";`.
 >
