@@ -1503,8 +1503,8 @@ fn describe_names_the_js_sandbox_and_signatures() {
         "expected JS object signature, got: {desc}"
     );
     assert!(
-        desc.contains("grep({ pattern: String.raw`x` })"),
-        "concurrency example should use String.raw for grep: {desc}"
+        desc.contains("grep({ pattern: String.raw`fn\\(` })"),
+        "concurrency example should use String.raw with escaped paren for grep: {desc}"
     );
     assert!(
         desc.contains("`vars`"),
@@ -2228,6 +2228,7 @@ const NESTED_GREP_DELIMITER_HINT: &str = "silently stripped to `(`";
 const NESTED_GREP_WORD_BOUNDARY_HINT: &str = "`\\b` becomes backspace `U+0008`";
 const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
 const NESTED_GREP_ESCAPING_NOTE: &str = "inside JSON tool arguments, backslashes inside String.raw";
+const NESTED_GREP_JS_QUOTE_NOTE: &str = "JS string note: Normal quotes stripped";
 
 #[test]
 fn octal_escape_in_template_string_emits_hint() {
@@ -2612,22 +2613,40 @@ fn vars_rejects_non_object_values(bad_vars: serde_json::Value) {
 }
 
 #[test]
-fn nested_grep_exclude_lines_error_skips_generic_hint() {
+fn nested_grep_exclude_lines_glob_skips_generic_hint_but_delimiter_error_keeps_it() {
     let (reg, host) = setup();
     host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
         .expect("grep plugin should load");
     let ctx = shaped_ctx(&reg, |_| {});
 
-    let err = exec_code(
+    let glob_err = exec_code(
         &reg,
         &ctx,
         "await grep({ pattern: 'needle', exclude_lines: '*.test.ts' });",
     )
     .expect_err("glob in exclude_lines must fail");
-    assert!(err.contains(NESTED_GREP_EXCLUDE_HINT), "got: {err}");
     assert!(
-        !err.contains(NESTED_GREP_BALANCED_HINT),
-        "exclude_lines error should not stack pattern escaping hint: {err}"
+        glob_err.contains(NESTED_GREP_EXCLUDE_HINT),
+        "got: {glob_err}"
+    );
+    assert!(
+        !glob_err.contains(NESTED_GREP_BALANCED_HINT),
+        "exclude_lines glob error should not stack pattern escaping hint: {glob_err}"
+    );
+
+    let delim_err = exec_code(
+        &reg,
+        &ctx,
+        r#"await grep({ pattern: 'needle', exclude_lines: String.raw`expect\(|foo(` });"#,
+    )
+    .expect_err("unclosed group in exclude_lines must fail");
+    assert!(
+        delim_err.contains(NESTED_GREP_EXCLUDE_HINT),
+        "got: {delim_err}"
+    );
+    assert!(
+        delim_err.contains(NESTED_GREP_DELIMITER_HINT),
+        "exclude_lines delimiter error should keep JS delimiter hint: {delim_err}"
     );
 }
 
@@ -2691,4 +2710,86 @@ fn mcp_output_schema_type_error_hint_precision(code: &str, expect_hint: bool) {
         !err.contains("library_help"),
         "outputSchema TypeError must not redirect to library_help: {err}"
     );
+}
+
+#[test_case::test_case(
+    r#"await grep({ pattern: 'typeById\(' });"#,
+    true,
+    Some(r#"String.raw`typeById\(`"#)
+    ; "single_quoted_stripped_paren_standalone"
+)]
+#[test_case::test_case(
+    r#"await grep({ pattern: "return \{" });"#,
+    true,
+    Some(r#"String.raw`return \{`"#)
+    ; "double_quoted_stripped_brace_standalone"
+)]
+#[test_case::test_case(
+    r#"await grep({ pattern: 'needle', exclude_lines: 'expect\(' });"#,
+    true,
+    Some(r#"String.raw`expect\(`"#)
+    ; "exclude_lines_stripped_paren"
+)]
+#[test_case::test_case(
+    r#"await grep({ pattern: '`foo\(' });"#,
+    true,
+    None
+    ; "backtick_in_pattern_suggests_vars_only"
+)]
+#[test_case::test_case(
+    "await grep({ pattern: 'watch(' });",
+    false,
+    None
+    ; "no_backslash_in_source_skips_js_quote_note"
+)]
+fn nested_grep_js_stripped_delimiter_note_precision(
+    code: &str,
+    expect_note: bool,
+    expected_raw_rewrite: Option<&str>,
+) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(&reg, &ctx, code).expect_err("invalid nested grep pattern must fail");
+    assert!(err.contains(NESTED_GREP_DELIMITER_HINT), "got: {err}");
+    assert_eq!(
+        err.contains(NESTED_GREP_JS_QUOTE_NOTE),
+        expect_note,
+        "JS quote note mismatch for `{code}`: {err}"
+    );
+    if let Some(rewrite) = expected_raw_rewrite {
+        assert!(
+            err.contains(rewrite),
+            "expected `{rewrite}` suggestion in: {err}"
+        );
+    }
+    if expect_note && expected_raw_rewrite.is_none() {
+        let note = err
+            .split(NESTED_GREP_JS_QUOTE_NOTE)
+            .nth(1)
+            .expect("expected JS string note");
+        assert!(
+            !note.contains("String.raw`"),
+            "pattern containing backtick must not emit broken String.raw rewrite: {err}"
+        );
+    }
+}
+
+#[test]
+fn gather_nested_grep_surfaces_js_stripped_delimiter_note() {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let out = exec_code(
+        &reg,
+        &ctx,
+        r#"const [a] = await gather(grep({ pattern: 'typeById\(' })); console.log(a);"#,
+    )
+    .expect("gather catches child error and keeps result");
+    assert!(out.contains(NESTED_GREP_JS_QUOTE_NOTE), "got: {out}");
+    assert!(out.contains(r#"String.raw`typeById\(`"#), "got: {out}");
 }

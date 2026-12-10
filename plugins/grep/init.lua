@@ -43,15 +43,19 @@ end
 
 local function grep_error(err, ctx)
   local msg = "error: " .. tostring(err)
-  -- A direct call has no JS string to escape; control-char and exclude_lines errors carry their own guidance.
+  -- A direct call has no JS string to escape; control-char errors carry their own guidance,
+  -- and exclude_lines only skips generic regex hints when delimiters aren't the cause.
   if
     ctx
     and ctx:nested()
     and msg:find(INVALID_REGEX_SUBSTR, 1, true)
     and not msg:find(CONTROL_CHAR_SUBSTR, 1, true)
-    and not msg:find(EXCLUDE_LINES_ERR_SUBSTR, 1, true)
   then
-    msg = msg .. (has_delimiter_error(msg) and DELIMITER_REGEX_HINT or INVALID_REGEX_HINT)
+    if has_delimiter_error(msg) then
+      msg = msg .. DELIMITER_REGEX_HINT
+    elseif not msg:find(EXCLUDE_LINES_ERR_SUBSTR, 1, true) then
+      msg = msg .. INVALID_REGEX_HINT
+    end
   end
   return { llm_output = msg, is_error = true }
 end

@@ -9,14 +9,12 @@ local partial = require("maki.partial")
 local tool_filter = require("maki.tool_filter")
 local output_log = require("output_log")
 
-
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1
 local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_INPUT_SLOTS = { "tool.list_dir.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
-local INSPECT_HOOKED_ERR =
-  "fs cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
+local INSPECT_HOOKED_ERR = "fs cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
 local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
 local MKDIR_POWERSHELL_HINT = ", create the directory with the powershell tool instead"
 local REMOVAL_BASH = "use the bash tool"
@@ -76,6 +74,30 @@ local BROWSE_DEAD_TAB_PATTERNS = {
 }
 local BROWSE_UNCLOSED_STR_SUBSTR = "unexpected end of string"
 local BROWSE_EXECUTE_STACK_SUBSTR = "execute.js:"
+local GREP_TOOL_NAME = "grep"
+local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
+local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
+local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"
+local MAX_JS_GREP_QUOTE_PREVIEW = 120
+local REGEX_DELIM_BYTES = {
+  [40] = true,
+  [41] = true,
+  [91] = true,
+  [93] = true,
+  [123] = true,
+  [125] = true,
+}
+local SIMPLE_JS_ESCAPES = {
+  [92] = "\\",
+  [39] = "'",
+  [34] = '"',
+  [110] = "\n",
+  [114] = "\r",
+  [116] = "\t",
+  [98] = "\b",
+  [102] = "\f",
+  [118] = "\v",
+}
 local READ_CALL_ERR_PREFIX = "Error: read:"
 local PATH_NOT_FOUND_SUBSTR = "path not found:"
 local JS_PROMISE_ALL = "Promise.all("
@@ -266,7 +288,7 @@ local function is_ident_byte(b)
   return b and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 36)
 end
 
-local function js_lex_context(code, stop_pos, line_start, line_end)
+local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
   local stack = {}
   local i = 1
   local scan_end = line_end or (stop_pos and (stop_pos - 1) or 0)
@@ -415,6 +437,9 @@ local function js_lex_context(code, stop_pos, line_start, line_end)
           end
         end
         local next_i, unclosed = skip_quoted(b, i)
+        if not unclosed and on_quoted then
+          on_quoted(b, code:sub(i + 1, next_i - 2))
+        end
         if not stop_captured and next_i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = nil
@@ -661,6 +686,130 @@ local function js_template_interp_hint(code, err)
     end
   end
   return ""
+end
+
+local function decode_js_quoted_with_stripped_delims(raw)
+  local n = #raw
+  local k = 1
+  local parts = {}
+  local stripped_delim = false
+  while k <= n do
+    local bs = raw:find("\\", k, true)
+    if not bs then
+      parts[#parts + 1] = raw:sub(k)
+      break
+    end
+    if bs > k then
+      parts[#parts + 1] = raw:sub(k, bs - 1)
+    end
+    if bs == n then
+      parts[#parts + 1] = "\\"
+      break
+    end
+    local next_b = raw:byte(bs + 1)
+    local esc = SIMPLE_JS_ESCAPES[next_b]
+    if esc then
+      parts[#parts + 1] = esc
+      k = bs + 2
+    elseif next_b == 10 then
+      k = bs + 2
+    elseif next_b == 13 then
+      k = (raw:byte(bs + 2) == 10) and (bs + 3) or (bs + 2)
+    elseif next_b == 48 then
+      local after = raw:byte(bs + 2)
+      if not after or after < 48 or after > 55 then
+        parts[#parts + 1] = "\0"
+        k = bs + 2
+      else
+        return nil, false
+      end
+    elseif next_b == 120 then
+      local hex = raw:sub(bs + 2, bs + 3)
+      local cp = (#hex == 2 and hex:match("^%x%x$")) and tonumber(hex, 16) or nil
+      if cp then
+        parts[#parts + 1] = utf8.char(cp)
+        k = bs + 4
+      else
+        return nil, false
+      end
+    elseif next_b == 117 then
+      if raw:byte(bs + 2) == 123 then
+        local close = raw:find("}", bs + 3, true)
+        local hex = close and raw:sub(bs + 3, close - 1) or nil
+        local cp = (hex and hex:match("^%x+$")) and tonumber(hex, 16) or nil
+        if cp and cp <= 0x10FFFF then
+          parts[#parts + 1] = utf8.char(cp)
+          k = close + 1
+        else
+          return nil, false
+        end
+      else
+        local hex = raw:sub(bs + 2, bs + 5)
+        local cp = (#hex == 4 and hex:match("^%x%x%x%x$")) and tonumber(hex, 16) or nil
+        if cp and not (cp >= 0xD800 and cp <= 0xDFFF) then
+          parts[#parts + 1] = utf8.char(cp)
+          k = bs + 6
+        else
+          return nil, false
+        end
+      end
+    else
+      if REGEX_DELIM_BYTES[next_b] then
+        stripped_delim = true
+      end
+      parts[#parts + 1] = string.char(next_b)
+      k = bs + 2
+    end
+  end
+  return table.concat(parts), stripped_delim
+end
+
+local function js_grep_quote_escape_hint(code, tool_input, call_err)
+  if
+    type(tool_input) ~= "table"
+    or not call_err:find(GREP_INVALID_REGEX_SUBSTR, 1, true)
+    or call_err:find(GREP_CTRL_CHAR_SUBSTR, 1, true)
+  then
+    return ""
+  end
+  local target = call_err:find(GREP_EXCLUDE_ERR_SUBSTR, 1, true) and (tool_input.exclude_lines or tool_input.exclude)
+    or tool_input.pattern
+  if type(target) ~= "string" or target == "" then
+    return ""
+  end
+  local matched_note = nil
+  js_lex_context(code, nil, nil, #code, function(quote_b, raw)
+    if matched_note or not raw:find("\\", 1, true) then
+      return
+    end
+    local decoded, stripped = decode_js_quoted_with_stripped_delims(raw)
+    if stripped and decoded == target then
+      if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
+        matched_note =
+          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` or `String.raw` instead."
+      elseif raw:find("`", 1, true) then
+        local q = string.char(quote_b)
+        matched_note = string.format(
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` instead.',
+          q,
+          raw,
+          q,
+          decoded
+        )
+      else
+        local q = string.char(quote_b)
+        matched_note = string.format(
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Use ``String.raw`%s` `` or `vars` instead.',
+          q,
+          raw,
+          q,
+          decoded,
+          raw
+        )
+      end
+    end
+  end)
+  return matched_note or ""
 end
 
 local function js_runtime_hints(err)
@@ -1003,7 +1152,7 @@ local function common_description_parts(batch_disabled, mcp_lib_names)
       and " The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
     or ""
   local concurrency = string.format(
-    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: String.raw`x` }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
+    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: String.raw`fn\\(` }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
     concurrency_label,
     batch_note
   )
@@ -1452,6 +1601,9 @@ local function handler(input, ctx)
         local out, call_err = maki.agent.call_tool(ctx, name, tool_input, call_opts)
         if record.status == CALL_RUNNING then
           settle(call_err ~= nil)
+        end
+        if call_err and name == GREP_TOOL_NAME then
+          call_err = call_err .. js_grep_quote_escape_hint(input.code, tool_input, call_err)
         end
         return out, call_err
       end
