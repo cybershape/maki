@@ -2775,6 +2775,41 @@ impl MessagesPanel {
         self.active_scope_goal().is_some()
     }
 
+    fn mark_last_open_scope_closed(&mut self, before: usize) -> Option<String> {
+        let start_idx = self.messages[..before].iter().rposition(|m| {
+            matches!(
+                &m.role,
+                DisplayRole::ScopeDivider(div)
+                    if matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
+            )
+        })?;
+        let DisplayRole::ScopeDivider(start_div) = &mut self.messages[start_idx].role else {
+            return None;
+        };
+        let ScopeDividerKind::Start { closed, .. } = &mut start_div.kind else {
+            return None;
+        };
+        *closed = true;
+        Some(start_div.scope_id.clone())
+    }
+
+    pub fn close_open_scope(&mut self) {
+        let Some(scope_id) = self.mark_last_open_scope_closed(self.messages.len()) else {
+            return;
+        };
+        self.messages.push(DisplayMessage::new(
+            DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                scope_id,
+                kind: ScopeDividerKind::End {
+                    outcome: String::new(),
+                    stats_line: None,
+                },
+            })),
+            String::new(),
+        ));
+        self.cache.clear();
+    }
+
     fn handle_scope_tool_done(
         &mut self,
         event: &ToolDoneEvent,
@@ -2809,15 +2844,6 @@ impl MessagesPanel {
             return true;
         }
         if tool == SCOPE_CLOSE_TOOL || tool == SCOPE_NEXT_TOOL {
-            let Some(start_idx) = self.messages[..idx].iter().rposition(|m| {
-                matches!(
-                    &m.role,
-                    DisplayRole::ScopeDivider(div)
-                        if matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
-                )
-            }) else {
-                return false;
-            };
             let outcome = extract_scope_outcome(&self.messages[idx], event);
             let next_goal = (tool == SCOPE_NEXT_TOOL).then(|| {
                 scope_string_arg(
@@ -2826,17 +2852,8 @@ impl MessagesPanel {
                     &self.messages[idx].text,
                 )
             });
-
-            let scope_id = {
-                let DisplayRole::ScopeDivider(start_div) = &mut self.messages[start_idx].role
-                else {
-                    return false;
-                };
-                let ScopeDividerKind::Start { closed, .. } = &mut start_div.kind else {
-                    return false;
-                };
-                *closed = true;
-                start_div.scope_id.clone()
+            let Some(scope_id) = self.mark_last_open_scope_closed(idx) else {
+                return false;
             };
 
             self.messages[idx] = DisplayMessage::new(

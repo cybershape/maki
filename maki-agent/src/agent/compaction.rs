@@ -72,6 +72,7 @@ const FIELD_INSTRUCTIONS: &str = "instructions";
 pub(super) const FIELD_CONTINUE: &str = "continue";
 pub(super) const FIELD_DEFER: &str = "defer";
 const FIELD_COLLAPSE: &str = "collapse";
+const FIELD_OPEN_SCOPE: &str = "open_scope";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompactReason {
@@ -133,12 +134,19 @@ pub(super) enum CompactionPlan {
     Proceed(CompactSteer),
 }
 
+fn open_scope_defer_nudge(goal: &str) -> String {
+    format!(
+        "Context is nearing the compaction limit while work scope \"{goal}\" is open. If this scope is ready to wrap up, call scope_close now to fold its work and free context; otherwise continue and the next turn will compact it into the summary."
+    )
+}
+
 pub(super) async fn steer_compaction(
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
     reason: CompactReason,
     request: Option<&str>,
     can_defer: bool,
+    open_scope: Option<&str>,
 ) -> CompactionPlan {
     let verdict = hooks
         .fire(AgentSlot::CompactBefore, || {
@@ -147,6 +155,7 @@ pub(super) async fn steer_compaction(
                 "context_size": hooks.context_size,
                 "usable": usable(hooks.model, config),
                 "request_instructions": request,
+                FIELD_OPEN_SCOPE: open_scope,
             })
         })
         .await;
@@ -177,6 +186,10 @@ pub(super) async fn steer_compaction(
             "agent.compact.before skipped the compaction"
         );
         return CompactionPlan::Skipped;
+    }
+    if can_defer && let Some(goal) = open_scope {
+        info!(goal, "deferred automatic compaction for open work scope");
+        return CompactionPlan::Deferred(open_scope_defer_nudge(goal));
     }
     CompactionPlan::Proceed(CompactSteer {
         instructions: join_lines([request, added]),
@@ -513,10 +526,16 @@ pub(super) async fn compact_history(
     strip_reasoning_effort(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
     let active_scope_note = spine.active.as_ref().map(|scope| {
-        format!(
+        let mut note = format!(
             "Active open work scope at compaction (now folded into this summary; start fresh without calling scope_close): {}",
             scope.goal
-        )
+        );
+        if active_tasks.is_some() {
+            note.push_str(
+                "\nAny background tasks started inside that scope were NOT stopped by compaction and now continue as outer-session tasks (future scope_close calls will not auto-stop them); track or stop them explicitly if needed.",
+            );
+        }
+        note
     });
     let mut prompt = summary_prompt(config, instructions);
     if let Some(note) = active_tasks {
@@ -751,7 +770,9 @@ pub async fn compact(
     let plan = if history.is_empty() {
         CompactionPlan::Skipped
     } else {
-        steer_compaction(hooks, config, reason, instructions, false).await
+        let spine = SpineState::from_messages(history.as_slice());
+        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        steer_compaction(hooks, config, reason, instructions, false, open_scope).await
     };
     if hooks.cancel.is_cancelled() {
         return end(DoneReason::Cancelled, false, size_before);
@@ -807,12 +828,14 @@ pub async fn compact(
     let summarized_input = ledger.totals().since(&spent_before).usage.total_input();
     let context_size_before = size_before.max(summarized_input.min(u32::MAX as u64) as u32);
     let context_size_after = gauge.size();
+    let has_open_scope = SpineState::from_messages(history.as_slice()).has_open_scope();
     event_tx.send(AgentEvent::CompactionDone {
         context_size_before,
         context_size_after,
         context_window: hooks.model.context_window,
         summary,
         duration_ms: duration.as_millis() as u64,
+        has_open_scope,
     })?;
     end(DoneReason::Compact, true, context_size_after)
 }
@@ -2749,5 +2772,40 @@ mod tests {
         assert!(prompt.contains("[unsettled] bash (id: bg-bash)"));
         assert!(prompt.contains(ACTIVE_BASH_CMD));
         assert!(prompt.contains("Moved to the background by the user"));
+    }
+
+    #[tokio::test]
+    async fn compact_history_warns_when_open_scope_has_active_background_tasks() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    "s_open",
+                    crate::SCOPE_OPEN_TOOL,
+                    json!({ "goal": "debug dev server" }),
+                )],
+                ..Default::default()
+            },
+            receipt_message("s_open", "Opened work scope: debug dev server."),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    "bg-bash",
+                    "bash",
+                    json!({ "command": ACTIVE_BASH_CMD }),
+                )],
+                ..Default::default()
+            },
+            receipt_message("bg-bash", "Running in background (task bg-bash)."),
+        ]);
+
+        summarize_history(&provider, &mut history, 0, None).await;
+
+        let requests = provider.requests.lock().unwrap();
+        let prompt = requests[0].last().unwrap().user_text().unwrap();
+        assert!(prompt.contains("debug dev server"));
+        assert!(prompt.contains("were NOT stopped by compaction"));
+        assert!(prompt.contains("scope_close"));
     }
 }

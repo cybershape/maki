@@ -5914,3 +5914,61 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
         "clicking closed scope header must not collapse inner messages"
     );
 }
+
+#[test]
+fn close_open_scope_on_compaction_completes_box_border_without_divider() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let (width, height) = (80, 30);
+    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
+        let terminal = render(p, width, height);
+        buffer_text(&terminal)
+            .lines()
+            .filter(|row| !row.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    panel.tool_pending("s1".into(), "scope_open");
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "goal": "debug server" })),
+        ..start("s1", "scope_open")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "scope_open".into(),
+        output: Arc::new(ToolOutput::Plain("opened".into())),
+        ..done("s1")
+    });
+    panel.text_delta("checking logs");
+    panel.flush();
+
+    panel.close_open_scope();
+    panel.push(DisplayMessage::new(
+        DisplayRole::Notice,
+        "Compacted in 0.5s · context 100k → 10k tokens".into(),
+    ));
+    panel.push(DisplayMessage::new(DisplayRole::User, "continue".into()));
+
+    assert_eq!(panel.active_scope_goal(), None);
+    let rows = rows_at(&mut panel);
+    let top = rows
+        .iter()
+        .find(|r| r.starts_with("╭─ Scope · debug server"))
+        .expect("closed top border");
+    assert!(top.ends_with("─╮"), "{top:?}");
+    assert!(
+        !top.contains("00:"),
+        "closed top must drop live timer: {top:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.starts_with("├") && r.ends_with("┤")),
+        "compaction closure must not draw empty inner divider: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with("╰") && r.ends_with("╯")),
+        "expected closed bottom border: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with(" ❯ continue")),
+        "post-compaction messages must render outside scope box: {rows:?}"
+    );
+}

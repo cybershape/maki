@@ -798,6 +798,7 @@ pub enum AgentEvent {
         /// So a plugin can check the summary kept what matters.
         summary: String,
         duration_ms: u64,
+        has_open_scope: bool,
     },
     Retry {
         attempt: u32,

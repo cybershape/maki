@@ -317,9 +317,14 @@ impl Chat {
                 context_size_before,
                 context_size_after,
                 duration_ms,
+                has_open_scope,
                 ..
             } => {
                 self.messages_panel.flush();
+                if !has_open_scope && self.messages_panel.has_open_scope() {
+                    self.scope_turn_stats = None;
+                    self.messages_panel.close_open_scope();
+                }
                 self.messages_panel.push(DisplayMessage::new(
                     DisplayRole::Notice,
                     format!(
@@ -2781,6 +2786,7 @@ mod tests {
             context_window: 0,
             summary: COMPACTION_SUMMARY.into(),
             duration_ms,
+            has_open_scope: false,
         });
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
@@ -3059,5 +3065,44 @@ mod tests {
         chat.apply_chat_item(&chat_item(ChatItemStatus::Cancelled, None));
         let (role, _) = item_role(&chat, 0);
         assert_eq!(role.status, ChatItemStatus::Cancelled);
+    }
+
+    #[test_case(false, None ; "closes_ui_scope_when_compacted_away")]
+    #[test_case(true, Some("investigate") ; "keeps_ui_scope_when_backend_stays_open")]
+    fn compaction_done_syncs_open_scope_state(has_open_scope: bool, expected_goal: Option<&str>) {
+        let mut chat = chat();
+        chat.handle_event(AgentEvent::ToolPending {
+            id: "s1".into(),
+            name: SCOPE_OPEN_TOOL.into(),
+        });
+        chat.handle_event(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "s1".into(),
+            tool: SCOPE_OPEN_TOOL.into(),
+            summary: String::new(),
+            annotation: None,
+            input: None,
+            raw_input: Some(serde_json::json!({ "goal": "investigate" })),
+            output: None,
+            render_header: None,
+        })));
+        chat.handle_event(tool_done(
+            "s1",
+            SCOPE_OPEN_TOOL,
+            ToolOutput::Plain("ok".into()),
+        ));
+        assert_eq!(chat.active_scope(), Some("investigate"));
+
+        chat.handle_event(AgentEvent::CompactionStarted);
+        chat.handle_event(AgentEvent::CompactionDone {
+            context_size_before: 100_000,
+            context_size_after: 10_000,
+            context_window: 200_000,
+            summary: COMPACTION_SUMMARY.into(),
+            duration_ms: 500,
+            has_open_scope,
+        });
+
+        assert_eq!(chat.active_scope(), expected_goal);
+        assert_eq!(chat.scope_turn_stats.is_some(), has_open_scope);
     }
 }

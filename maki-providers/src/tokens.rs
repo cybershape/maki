@@ -149,6 +149,17 @@ impl ContextGauge {
         };
     }
 
+    /// Recounts from `messages` without renewing `deferred`, for edits like
+    /// collapsing a scope that shrink the prompt without running a compaction.
+    pub fn recount(&mut self, messages: &[Message], system: &str, tools: &Value) {
+        self.measured = 0;
+        self.appended = estimate_prompt_tokens(messages, system, tools);
+    }
+
+    pub fn clear_defer(&mut self) {
+        self.deferred = false;
+    }
+
     /// Whether a deferral of compaction is already owed to this transcript.
     pub fn defer_used(&self) -> bool {
         self.deferred

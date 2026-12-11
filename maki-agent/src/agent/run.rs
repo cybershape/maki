@@ -920,7 +920,14 @@ impl<'h> Agent<'h> {
             if spine_after.closed.len() > closed_before {
                 let compiled_after = spine_after.compile_for_model(self.history.as_slice());
                 if let Some((system, tools)) = self.history.request_prefix() {
-                    self.gauge.reset(&compiled_after, system, tools);
+                    self.gauge.recount(&compiled_after, system, tools);
+                    if !compaction::is_overflow(
+                        u64::from(self.gauge.size()),
+                        &self.model,
+                        &self.config,
+                    ) {
+                        self.gauge.clear_defer();
+                    }
                 } else {
                     self.gauge
                         .append(&self.history.as_slice()[history_len_before..]);
@@ -1406,9 +1413,17 @@ impl<'h> Agent<'h> {
         reason: CompactReason,
         instructions: Option<&str>,
     ) -> Result<bool, AgentError> {
-        let CompactionPlan::Proceed(steer) =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, instructions, false)
-                .await
+        let spine = SpineState::from_messages(self.history.as_slice());
+        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        let CompactionPlan::Proceed(steer) = compaction::steer_compaction(
+            &self.hooks(),
+            &self.config,
+            reason,
+            instructions,
+            false,
+            open_scope,
+        )
+        .await
         else {
             return Ok(false);
         };
@@ -1426,9 +1441,17 @@ impl<'h> Agent<'h> {
             && !self.gauge.defer_used()
             && u64::from(self.gauge.size()) + u64::from(min_output(&self.model))
                 <= u64::from(self.model.context_window);
-        let plan =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, None, can_defer)
-                .await;
+        let spine = SpineState::from_messages(self.history.as_slice());
+        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        let plan = compaction::steer_compaction(
+            &self.hooks(),
+            &self.config,
+            reason,
+            None,
+            can_defer,
+            open_scope,
+        )
+        .await;
         match plan {
             CompactionPlan::Skipped => Ok(()),
             CompactionPlan::Deferred(text) => {
@@ -1527,12 +1550,14 @@ impl<'h> Agent<'h> {
             self.gauge.reset(self.history.as_slice(), system, tools);
         }
         let context_size_after = self.gauge.size();
+        let has_open_scope = SpineState::from_messages(self.history.as_slice()).has_open_scope();
         self.event_tx.send(AgentEvent::CompactionDone {
             context_size_before,
             context_size_after,
             context_window: self.model.context_window,
             summary,
             duration_ms: duration.as_millis() as u64,
+            has_open_scope,
         })
     }
 
@@ -6642,5 +6667,193 @@ mod tests {
 
         // Full raw transcript remains intact in History.
         assert_eq!(history.len(), 10);
+    }
+
+    fn scope_mock_registry() -> Arc<ToolRegistry> {
+        let registry = ToolRegistry::new();
+        for name in [
+            crate::SCOPE_OPEN_TOOL,
+            crate::SCOPE_CLOSE_TOOL,
+            crate::SCOPE_NEXT_TOOL,
+            "bash",
+            "task",
+        ] {
+            registry
+                .register(
+                    Arc::new(PlainMockTool(name)),
+                    ToolSource {
+                        plugin: name.into(),
+                    },
+                )
+                .unwrap();
+        }
+        Arc::new(registry)
+    }
+
+    fn scope_tool_call(id: &str, name: &str, input: Value, input_tokens: u64) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(id, name, input)],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            usage: TokenUsage {
+                input: input_tokens,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn open_scope_auto_compact_defers_once_and_skips_compaction_on_close() {
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(vec![
+            scope_tool_call(
+                "s_open",
+                crate::SCOPE_OPEN_TOOL,
+                json!({ "goal": "run tests" }),
+                1_000,
+            ),
+            scope_tool_call(
+                "b1",
+                "bash",
+                json!({ "command": "cargo test" }),
+                u64::from(DEFER_GAUGE),
+            ),
+            scope_tool_call(
+                "s_close",
+                crate::SCOPE_CLOSE_TOOL,
+                json!({ "outcome": "all green" }),
+                u64::from(DEFER_GAUGE),
+            ),
+            text_response(StopReason::EndTurn),
+        ]);
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.registry = scope_mock_registry();
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        agent.auto_compact = true;
+
+        let reason = agent.run(default_input()).await.unwrap();
+        assert_eq!(reason, DoneReason::EndTurn);
+        assert!(!agent.gauge.defer_used());
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::Steered {
+                kind: SteerKind::CompactDeferred,
+                ..
+            }
+        )));
+        assert!(!has_event(&events, |e| matches!(
+            e,
+            AgentEvent::CompactionDone { .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn open_scope_auto_compact_compacts_after_defer_when_scope_stays_open() {
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(vec![
+            scope_tool_call(
+                "s_open",
+                crate::SCOPE_OPEN_TOOL,
+                json!({ "goal": "investigate" }),
+                1_000,
+            ),
+            scope_tool_call(
+                "b1",
+                "bash",
+                json!({ "command": "cargo test" }),
+                u64::from(DEFER_GAUGE),
+            ),
+            scope_tool_call(
+                "b2",
+                "bash",
+                json!({ "command": "cargo clippy" }),
+                u64::from(DEFER_GAUGE),
+            ),
+            summary_response(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.registry = scope_mock_registry();
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        agent.auto_compact = true;
+
+        let reason = agent.run(default_input()).await.unwrap();
+        assert_eq!(reason, DoneReason::EndTurn);
+        assert!(!agent.gauge.defer_used());
+        assert!(!SpineState::from_messages(agent.history.as_slice()).has_open_scope());
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::CompactionDone {
+                has_open_scope: false,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn open_scope_auto_compact_does_not_redefer_on_scope_next_while_still_full() {
+        let huge_prefix = "x".repeat(usize::try_from(DEFER_GAUGE).unwrap() * 4);
+        let mut history = History::new(vec![
+            Message::user(huge_prefix),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    "s_open",
+                    crate::SCOPE_OPEN_TOOL,
+                    json!({ "goal": "step 1" }),
+                )],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("s_open", "opened", false)],
+                ..Default::default()
+            },
+        ]);
+        let provider = MockProvider::new(vec![
+            scope_tool_call(
+                "s_next",
+                crate::SCOPE_NEXT_TOOL,
+                json!({ "outcome": "step 1 done", "goal": "step 2" }),
+                u64::from(DEFER_GAUGE),
+            ),
+            summary_response(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.registry = scope_mock_registry();
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        agent.auto_compact = true;
+
+        let reason = agent.run(default_input()).await.unwrap();
+        assert_eq!(reason, DoneReason::EndTurn);
+        assert!(!SpineState::from_messages(agent.history.as_slice()).has_open_scope());
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::Steered {
+                kind: SteerKind::CompactDeferred,
+                ..
+            }
+        )));
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::CompactionDone {
+                has_open_scope: false,
+                ..
+            }
+        )));
     }
 }

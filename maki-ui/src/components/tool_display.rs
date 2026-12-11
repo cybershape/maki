@@ -130,8 +130,11 @@ pub fn build_scope_divider_lines(
             outcome,
             stats_line,
         } => {
-            let mut lines = vec![horizontal_box_border(SCOPE_BOX_ML, SCOPE_BOX_MR, total_w)];
             let trimmed = outcome.trim();
+            let mut lines = Vec::new();
+            if !trimmed.is_empty() || stats_line.is_some() {
+                lines.push(horizontal_box_border(SCOPE_BOX_ML, SCOPE_BOX_MR, total_w));
+            }
             if !trimmed.is_empty() {
                 push_scope_outcome_lines(&mut lines, trimmed, total_w);
             }

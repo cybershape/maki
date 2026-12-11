@@ -470,6 +470,7 @@ mod tests {
                 context_window: 200_000,
                 summary: String::new(),
                 duration_ms: 0,
+                has_open_scope: false,
             },
             done(DoneReason::EndTurn),
             AgentEvent::Error {

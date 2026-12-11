@@ -266,7 +266,7 @@ The agent loop fires four slots of its own:
 | --- | --- | --- |
 | `agent.user_message` | before the model sees a user message | `{ text, images, source }` |
 | `agent.stop` | when the model ends its turn without calling a tool | `{ reason, last_message, num_turns }` |
-| `agent.compact.before` | before a compaction starts | `{ reason, context_size, usable, request_instructions }` |
+| `agent.compact.before` | before a compaction starts | `{ reason, context_size, usable, request_instructions, open_scope }` |
 | `agent.compact.prepare` | before the transcript goes to the summarizer | `{ results, budget, collapse }` |
 
 They follow the tool slot contract. `ctx` carries `session_id`, `task_id` (set
@@ -362,7 +362,8 @@ provider rejected the prompt as too long), `"manual"` (`/compact`), or
 [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact)).
 `usable` is the token budget `context_size` is measured against.
 `request_instructions` is what the user typed after `/compact`, or the
-`instructions` the plugin passed.
+`instructions` the plugin passed. `open_scope` is the active work scope's
+`goal` if one is open, or `nil`.
 
 Return a table with any of:
 
