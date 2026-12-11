@@ -18,6 +18,9 @@ local DEFAULT_OUTPUT_LINES = 3
 local WAITING_FOR_DEPS = "waiting for %s"
 local WAITING_FOR_SLOT = "waiting for a free subagent slot"
 local MOVED_RECEIPT = "Subagent %s"
+-- The runtime tail names task_stop beside the id tag; the plugin's own line
+-- anchors task_message there, where the model first learns the id.
+local STEER_NOTE = ". Message it with task_message while it runs"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 local MAX_CODENAME_LEN = 40
 local BAD_CODENAME = "name must be a non-empty single line of at most 40 bytes"
@@ -315,7 +318,7 @@ local function handler(input, ctx)
     return fail_early(prepared.error_context .. sess_err)
   end
   local function receipt()
-    return string.format(MOVED_RECEIPT, prepared.options.name)
+    return string.format(MOVED_RECEIPT, prepared.options.name) .. STEER_NOTE
   end
 
   -- pcall so a raised error cannot leak the permit or the session: left to

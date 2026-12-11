@@ -4,13 +4,13 @@
 
 local PARENT_DESCRIPTION =
   [[Message a running background subagent by codename, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-Set interrupt only when it must act now: it cuts the current step, running tools included.]]
+The call needs both id and message. Set interrupt only when it must act now: it cuts the current step, running tools included.]]
 local SUB_DESCRIPTION =
   [[Report to the parent agent mid-task: a key finding that changes the plan, a blocker needing direction, or a risk.
 The parent reads it at its next step, or wakes to read it when idle. You are run-to-completion: once you stop calling tools, your task closes and your final answer goes to the parent (you cannot wait idle for a reply).
 Keep working on independent work after reporting. If you are blocked with no local work left, NEVER sleep or poll: put the blocker and completed artifacts in your final answer and finish so the parent can dispatch a follow-up. Never report routine progress.]]
 local ID_DESCRIPTION =
-  "Parent only: task codename from its receipt (its call id also works). A batch's id reaches every subagent in it"
+  "Parent only: task codename from 'Subagent <name>' or the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it"
 local MESSAGE_DESCRIPTION = "What the subagent should know or do, or what the parent must know"
 local INTERRUPT_DESCRIPTION = "Parent only: cut the current step short"
 local REASON_DESCRIPTION = "Why you are calling this tool and what you expect."

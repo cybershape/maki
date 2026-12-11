@@ -286,7 +286,7 @@ Stop a background task by codename.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task codename (or call id) from its receipt |
+| `id` | string | yes | Task codename from 'Subagent <name>' or the <id> of the '(task <id>)' tag shown when the task moved to the background |
 
 ### `task_message` {#task_message}
 
@@ -296,7 +296,7 @@ Message a running subagent by id from the parent, or report to the parent from a
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Parent only: task codename from its receipt (its call id also works). A batch's id reaches every subagent in it |
+| `id` | string | yes | Parent only: task codename from 'Subagent <name>' or the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Parent only: cut the current step short |
 | `message` | string | yes | What the subagent should know or do, or what the parent must know |
 
