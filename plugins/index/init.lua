@@ -12,6 +12,9 @@ local opts = maki.api.register_options(output_limits.extend({
   max_file_size_mb = { default = 2, min = 1, desc = "Refuse to index files larger than this many MB." },
 }))
 
+local languages =
+  maki.api.declare_slot(indexer.LANGUAGES_SLOT, indexer.default_languages, { capability = { "fs_read" } })
+
 local function split_trailing_range(line)
   local pos = line:find(" %[%d[%d%-,]*%]$")
   if not pos then
@@ -174,8 +177,7 @@ Show a source file's imports, types, and function signatures with line numbers, 
     if meta and meta.is_dir then
       return dir_listing.view(output, ctx)
     end
-    local ext = (path or ""):match("%.([^%.]+)$") or ""
-    return render_index(output, ctx, ext)
+    return render_index(output, ctx, indexer.highlight_ext(input.path))
   end,
   handler = function(input, ctx)
     local raw: string? = input.path
@@ -201,19 +203,9 @@ Show a source file's imports, types, and function signatures with line numbers, 
       }
     end
 
-    local filename = maki.fs.basename(path) or path
-    local lang = indexer.FILENAME_TO_LANG[filename]
-
-    if not lang then
-      local ext = path:match("%.([^%.]+)$")
-      if not ext then
-        return { llm_output = "Unsupported file type: (no extension). Use the read tool instead.", is_error = true }
-      end
-
-      lang = indexer.EXT_TO_LANG[ext]
-      if not lang then
-        return { llm_output = "Unsupported file type: ." .. ext .. ". Use the read tool instead.", is_error = true }
-      end
+    local specs, resolve_err = indexer.resolve(languages, path)
+    if not specs then
+      return { llm_output = resolve_err, is_error = true }
     end
 
     local max_file_size = opts.max_file_size_mb * 1024 * 1024
@@ -233,16 +225,15 @@ Show a source file's imports, types, and function signatures with line numbers, 
       return { llm_output = "error: " .. err, is_error = true }
     end
 
-    local skeleton, line_meta = indexer.index_source(source, lang)
+    local skeleton, line_meta = indexer.index_specs(source, specs)
     if not skeleton then
       return { llm_output = "error: " .. tostring(line_meta), is_error = true }
     end
 
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
-    local ext = path:match("%.([^%.]+)$") or indexer.LANG_TO_EXT[lang] or ""
     return {
       llm_output = truncate(skeleton:gsub("\n+$", ""), max_lines, max_bytes),
-      body = render_index(skeleton, ctx, ext, line_meta),
+      body = render_index(skeleton, ctx, indexer.highlight_ext(path), line_meta),
     }
   end,
 })

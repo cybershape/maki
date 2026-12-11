@@ -5,6 +5,7 @@ pub mod chunks;
 pub mod docs;
 pub mod docs_render;
 mod error;
+pub(crate) mod grammar;
 pub use maki_agent::herdr;
 mod hook;
 mod jobs;
@@ -75,12 +76,15 @@ pub mod test_support {
 
     pub use crate::api::autocmd::content_omitted_message;
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
+    pub use crate::api::pack::{NO_PACK_DIR_ERR, PACK_PATH_ESCAPE_ERR};
+    pub use crate::api::treesitter::language::{GRAMMAR_NOT_FOUND_ERR, LANG_NOT_FOUND_ERR};
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
         SegmentEntry,
     };
     pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
     use crate::key::Key;
+    pub use crate::plugin_permissions::PERMISSION_DENIED;
     use crate::runtime::Request;
     pub use crate::runtime::layer_skipped_message;
     use crate::{EventHandle, KeybindTicket, KeymapReader, PluginPermissions, SessionEndReason};

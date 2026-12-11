@@ -348,9 +348,14 @@ return function(U)
     if not parser then
       return {}
     end
-    local root = parser:parse()[1]:root()
+    local trees = parser:parse()
+    if not trees then
+      return {}
+    end
+    local root = trees[1]:root()
     local ts_lang = require("lang.typescript")(U)
-    local queried = U.query_entries(ts_lang, "tsx", masked, root)
+    ts_lang.parser = "tsx"
+    local queried = U.query_entries(ts_lang, masked, root)
     local next_queried = 1
 
     local entries = {}
