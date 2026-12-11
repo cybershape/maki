@@ -142,6 +142,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "grep",
     "index",
     "infer",
+    "languages",
     "library_help",
     "list_dir",
     "memory",
@@ -164,9 +165,9 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
 /// their names stay free for MCP servers and are not valid tool names.
 pub const PROVIDER_BUILTINS: &[&str] = &[];
 
-/// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
-/// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+/// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
+/// register no tool, so their names stay free for MCP servers and are not valid tool names.
+pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "languages", "sessions", "thinking"];
 
 /// The builtin whose `enabled = false` hides its tools from the model instead
 /// of skipping the load: its picker and `task_stop` serve the background tasks
