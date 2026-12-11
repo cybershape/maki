@@ -239,6 +239,15 @@ fn shrunk_budget(current: u32, overflow: Overflow, window: u32, floor: u32) -> O
     (next >= floor && next < current).then_some(next)
 }
 
+/// A request the server answered.
+pub(crate) struct Answered {
+    pub response: StreamResponse,
+    /// The window or a budget retry cut the output budget below what an
+    /// empty prompt would get, so an answer cut at it says the prompt is too
+    /// big.
+    pub squeezed: bool,
+}
+
 /// One request, with everything that describes it. A struct and not a dozen
 /// positional arguments, because the retry loop below re-sends it with one
 /// field changed, and a caller swapping two `&str` would not be caught.
@@ -267,6 +276,10 @@ pub(crate) struct StreamRequest<'a> {
 pub(crate) struct StreamedResponse {
     pub response: StreamResponse,
     pub timing: TurnTiming,
+    /// The window or a budget retry cut the output budget below what an
+    /// empty prompt would get, so an answer cut at it says the prompt is too
+    /// big.
+    pub squeezed: bool,
 }
 
 pub(crate) async fn stream_with_retry(
@@ -296,16 +309,7 @@ pub(crate) async fn stream_with_retry(
     let measured = gauge.as_deref().map_or(0, ContextGauge::size);
     let prompt = estimate_prompt_tokens(messages, system, tools).max(measured);
     let floor = min_output(model);
-    let budget_opts = reasoning_frame.map_or(opts, |frame| RequestOptions {
-        thinking: ThinkingConfig::Effort(
-            messages
-                .iter()
-                .rev()
-                .find_map(|message| message.reasoning_effort(frame.id))
-                .unwrap_or(frame.effort),
-        ),
-        ..opts
-    });
+    let roomy = planned_output(model, budget_opts, output_budget, 0);
     let mut budget = planned_output(model, budget_opts, output_budget, prompt);
     let mut budget_retries = 0;
     // Counted here rather than off `retry`, which neither a budget retry nor a
@@ -377,6 +381,7 @@ pub(crate) async fn stream_with_retry(
                         ttft_ms: forwarded.ttft.map(|d| d.as_millis() as u64),
                         thinking_ms: forwarded.thinking.as_millis() as u64,
                     },
+                    squeezed: budget < roomy,
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -993,7 +998,7 @@ mod tests {
         };
         let mut gauge = ContextGauge::default();
 
-        let response = send(
+        let answered = send(
             &server,
             &strict_model(window),
             Some(&mut gauge),
@@ -1018,6 +1023,28 @@ mod tests {
             response.response.usage.input,
             "the session keeps the server's count, not the estimate under it"
         );
+    }
+
+    /// A summary cut at a budget the retry shrank says its prompt is too
+    /// big, not that the summary is.
+    #[tokio::test]
+    async fn a_shrunk_budget_is_squeezed() {
+        let server = StrictServer {
+            window: CROWDED_WINDOW,
+            requests: Mutex::default(),
+        };
+
+        let answered = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            Some(&mut ContextGauge::default()),
+            RetryPolicy::default(),
+        )
+        .await
+        .0
+        .expect("a shrunk budget is answered");
+
+        assert!(answered.squeezed, "the retry cut the budget");
     }
 
     const POOL_KEYS: [&str; 3] = ["sk-first", "sk-second", "sk-third"];

@@ -136,6 +136,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compaction",
     "completion",
     "edit",
     "glob",
@@ -167,7 +168,13 @@ pub const PROVIDER_BUILTINS: &[&str] = &[];
 
 /// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "languages", "sessions", "thinking"];
+pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "compaction",
+    "completion",
+    "languages",
+    "sessions",
+    "thinking",
+];
 
 /// The builtin whose `enabled = false` hides its tools from the model instead
 /// of skipping the load: its picker and `task_stop` serve the background tasks
