@@ -23,8 +23,10 @@ use maki_agent::{
     TaskHome, ToolDoneEvent,
 };
 use maki_config::{ProjectConfig, ToolOutputLines};
-use maki_lua::test_support::runtime;
-use maki_lua::{Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction};
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
+use maki_lua::{
+    MoveOutcome, Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction,
+};
 use maki_providers::{ContentBlock, Effort, Model, ThinkingConfig};
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
@@ -33,7 +35,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
-const PLUGIN: &str = "background_task_test";
+const TASK_PLUGIN: &str = "task";
 const GUARDED_PLUGIN: &str = "guarded_tool_test";
 const MOVER_PLUGIN: &str = "self_mover_test";
 const TASK_TOOL: &str = "task";
@@ -149,10 +151,14 @@ impl Host {
 
     fn task_with_slots(reg: Arc<ToolRegistry>, slots: u64) -> Self {
         let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-        host.load_source_with_opts(
-            PLUGIN,
+        load_source_as_bundled(
+            &host,
+            TASK_PLUGIN,
             &task_source(),
-            serde_json::Map::from_iter([("max_concurrent".into(), json!(slots))]),
+            BundledLoad {
+                opts: serde_json::Map::from_iter([("max_concurrent".into(), json!(slots))]),
+                ..BundledLoad::default()
+            },
         )
         .unwrap();
         Self::attached(reg, host)
@@ -700,9 +706,7 @@ fn task_message_hides_steering_inputs_when_background_is_false() {
 #[test]
 fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     let mut host = Host::task(Arc::new(ToolRegistry::new()));
-    host.host
-        .load_source_with_permissions(BATCH_PLUGIN, BATCH, PluginPermissions::trusted())
-        .unwrap();
+    load_source_as_bundled(&host.host, BATCH_PLUGIN, BATCH, BundledLoad::default()).unwrap();
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();

@@ -23,7 +23,7 @@ use maki_config::{
     ToolKey,
 };
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
 const LIBRARY_HELP_SRC: &str = include_str!("../../plugins/library_help/init.lua");
@@ -180,10 +180,20 @@ maki.api.register_tool({{
 
 fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", CODE_EXECUTION_SRC)
-        .expect("real plugin should load");
-    host.load_source("library_help", LIBRARY_HELP_SRC)
-        .expect("library_help should load");
+    load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        CODE_EXECUTION_SRC,
+        BundledLoad::default(),
+    )
+    .expect("real plugin should load");
+    load_source_as_bundled(
+        &host,
+        "library_help",
+        LIBRARY_HELP_SRC,
+        BundledLoad::default(),
+    )
+    .expect("library_help should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
     (reg, host)

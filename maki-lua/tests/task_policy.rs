@@ -15,10 +15,11 @@ use maki_agent::{
     AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent, ToolOutput,
 };
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
 const HERDR_PARENT_SRC: &str = include_str!("../../plugins/task/herdr_parent.lua");
@@ -392,22 +393,16 @@ fn load_task_host_with_opts(
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
-    let source = format!(
-        r#"{prelude}
-local builtin_require = require
-local function require(name)
-  if name == "herdr_parent" then
-    return (function()
-{HERDR_PARENT_SRC}
-    end)()
-  end
-  return builtin_require(name)
-end
-{TASK_PLUGIN_SRC}
-"#
-    );
-    host.load_source_with_opts("task_policy", &source, opts)
-        .unwrap();
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &format!("{prelude}\n{TASK_PLUGIN_SRC}"),
+        BundledLoad {
+            opts,
+            ..BundledLoad::default()
+        },
+    )
+    .unwrap();
     (reg, host)
 }
 
