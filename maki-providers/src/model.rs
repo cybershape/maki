@@ -318,6 +318,14 @@ impl ModelPricing {
         self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
     }
 
+    /// Whether replaying a cached prefix costs less than sending it fresh, the
+    /// only reason a compaction forks. An unpriced model counts as yes: it
+    /// bills nothing either way, and the fork still keeps the session's own
+    /// model writing the summary.
+    pub fn discounts_cached_input(&self) -> bool {
+        self.is_zero() || self.cache_read < self.input
+    }
+
     /// Cache multipliers Anthropic applies on top of the base input rate.
     const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
     const CACHE_READ_MULTIPLIER: f64 = 0.10;
@@ -1582,7 +1590,9 @@ mod tests {
     /// does not depend on when the test runs.
     const SCHEDULED_SLUG: &str = "scheduled-plugin";
     const SCHEDULED_MODEL: &str = "priced-model";
+    const FREE_SCHEDULED_MODEL: &str = "free-model";
     const SCHEDULED_SPEC: &str = "scheduled-plugin/priced-model";
+    const FREE_SCHEDULED_SPEC: &str = "scheduled-plugin/free-model";
     const UNPRICED_SCHEDULED_SPEC: &str = "scheduled-plugin/my-custom-model";
     const SCHEDULED_HOST: &str = "scheduled.example";
     const SURCHARGE: f64 = 2.0;
@@ -1605,6 +1615,7 @@ mod tests {
     const RECORDED_COST: f64 = 0.25;
     const TABLE_MUST_NOT_AGREE_BY_LUCK: &str =
         "the table has to disagree, or preferring the bill proves nothing";
+    const FREE_MEANS_A_KNOWN_ZERO: &str = "only an explicit zero from discovery makes a model free";
     const PAID_PRICING: ModelPricing = ModelPricing::per_million(3.0, 15.0, 0.0, 0.0);
 
     /// Two rows where one prefix extends the other, so row order cannot be
@@ -2183,6 +2194,42 @@ mod tests {
         let cleared = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(cleared.context_window, before, "{ROW_WINS}");
     }
+    #[test_case(ModelPricing::ZERO, true                                  ; "unpriced")]
+    #[test_case(ModelPricing::per_million(3.00, 15.00, 3.75, 0.30), true  ; "cheaper_cache_reads")]
+    #[test_case(ModelPricing::per_million(3.00, 15.00, 0.0, 3.00), false  ; "full_rate_cache_reads")]
+    fn cached_input_discount_comes_from_the_rates(pricing: ModelPricing, expected: bool) {
+        assert_eq!(pricing.discounts_cached_input(), expected);
+    }
+
+    /// "We could not read a price" must never reach the picker as "free", so
+    /// only an explicit zero from discovery sets the flag.
+    #[test_case(Some(ModelPricing::ZERO), true  ; "explicit_zero_is_free")]
+    #[test_case(Some(PAID_PRICING),       false ; "priced_is_not_free")]
+    #[test_case(None,                     false ; "unknown_price_is_not_free")]
+    fn discovered_pricing_decides_free(pricing: Option<ModelPricing>, expected: bool) {
+        let model_id = "test-discovered-free-model";
+        model_registry::set_known_models(
+            "ollama",
+            vec![ModelInfo {
+                pricing,
+                ..ModelInfo::id_only(model_id.to_string())
+            }],
+        );
+
+        let model = Model::from_base(ProviderRegistry::get("ollama").unwrap(), "ollama", model_id);
+        assert_eq!(model.is_free(), expected, "{FREE_MEANS_A_KNOWN_ZERO}");
+    }
+
+    /// The tri-state is the public one: a plugin has to be able to tell a `$0`
+    /// model from one nothing ever priced, which the boolean collapses.
+    #[test_case(FREE_SCHEDULED_SPEC,                   Some(true)  ; "curated_zero_is_free")]
+    #[test_case(SCHEDULED_SPEC,                        Some(false) ; "priced_is_not_free")]
+    #[test_case(UNPRICED_SCHEDULED_SPEC,               None        ; "no_price_table_is_unknown")]
+    fn free_separates_zero_from_unknown(spec: &str, expected: Option<bool>) {
+        register_scheduled();
+        assert_eq!(Model::from_spec(spec).unwrap().free(), expected);
+    }
+
     fn register_scheduled() {
         register_bundled(
             json!({
@@ -2196,6 +2243,10 @@ mod tests {
                     "prefixes": [SCHEDULED_MODEL],
                     "supports_vision": false,
                     "pricing": { "input": 0.5, "output": 2.0, "cache_write": 0.0, "cache_read": 0.0 },
+                }, {
+                    "prefixes": [FREE_SCHEDULED_MODEL],
+                    "supports_vision": false,
+                    "pricing": { "input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0 },
                 }],
             }),
             SCHEDULED_HOST,

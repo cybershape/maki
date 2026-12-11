@@ -914,6 +914,10 @@ impl Provider for ResponsesProvider {
         let auth = self.auth.lock().unwrap().clone();
         Box::pin(async move { self.do_list_models(&auth).await })
     }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5 * 60))
+    }
 }
 
 #[derive(Default)]

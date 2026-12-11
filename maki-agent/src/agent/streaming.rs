@@ -47,51 +47,11 @@ fn canonicalize_tool_names(message: &mut Message) {
     }
 }
 
-/// What the forwarder saw: the text the cancel path replays, plus the timing
-/// a per-turn stats line reads. `ttft` starts at the request, so it includes
-/// prompt processing; `thinking` sums every thinking span, which is what an
-/// interleaved-thinking dialect needs.
-struct ForwardedEvents {
-    streamed: String,
-    ttft: Option<Duration>,
-    thinking: Duration,
-    /// One entry per thinking span, in the order the blocks were streamed.
-    /// The response carries the text but not how long it took, so this is
-    /// what gets written onto each block before it is stored.
-    spans: Vec<Duration>,
-}
-
-/// Writes each measured span onto the thinking block it belongs to.
-///
-/// Spans and blocks are counted in the same order: a span ends when text or
-/// a tool call starts, which is also where the provider closes the block.
-/// A block past the spans keeps `None`, the same as one loaded from a
-/// session written before the field existed.
-fn stamp_thinking(message: &mut Message, spans: &[Duration]) {
-    let mut spans = spans.iter();
-    for block in &mut message.content {
-        if let ContentBlock::Thinking { duration_ms, .. } = block {
-            *duration_ms = spans.next().map(|span| span.as_millis() as u64);
-        }
-    }
-}
-
-fn end_thinking_span(
-    span: &mut Option<Instant>,
-    thinking: &mut Duration,
-    spans: &mut Vec<Duration>,
-) {
-    if let Some(start) = span.take() {
-        let took = start.elapsed();
-        *thinking += took;
-        spans.push(took);
-    }
-}
-
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
     started: Instant,
+    runs_tools: bool,
 ) -> ForwardedEvents {
     let mut streamed = String::new();
     let mut ttft = None;
@@ -111,6 +71,7 @@ async fn forward_provider_events(
                 ttft.get_or_insert_with(|| started.elapsed());
                 AgentEvent::ThinkingDelta { text }
             }
+            ProviderEvent::ToolUseStart { .. } if !runs_tools => continue,
             ProviderEvent::ToolUseStart { id, name } => {
                 end_thinking_span(&mut thinking_span, &mut thinking, &mut spans);
                 ttft.get_or_insert_with(|| started.elapsed());
@@ -239,13 +200,44 @@ fn shrunk_budget(current: u32, overflow: Overflow, window: u32, floor: u32) -> O
     (next >= floor && next < current).then_some(next)
 }
 
-/// A request the server answered.
-pub(crate) struct Answered {
+#[derive(Clone, Copy)]
+pub(crate) enum OutputBudget {
+    /// Output tokens this kind of turn may generate. A summary needs far less
+    /// than a coding turn, so the caller decides. See [`planned_output`].
+    Planned(u32),
+    /// The `max_tokens` an earlier request on the same prefix went out with,
+    /// sent as is: planning it again against another prompt, cutting it to
+    /// the window or shrinking it after a refusal would move the thinking
+    /// budget derived from it, and with it the cache. The caller checks it
+    /// fits, and a refusal is the caller's to fall back from.
+    Replayed(u32),
+}
+
+impl OutputBudget {
+    /// The `max_tokens` for a prompt of `prompt` tokens.
+    fn for_prompt(self, model: &Model, opts: RequestOptions, prompt: u32) -> u32 {
+        match self {
+            Self::Planned(budget) => planned_output(model, opts, budget, prompt),
+            Self::Replayed(budget) => budget,
+        }
+    }
+}
+
+/// A response plus the wall-clock metrics of the request that produced it.
+/// `timing` covers the whole call — retries included — while `ttft` and
+/// `thinking` describe only the attempt that answered, the one whose stream
+/// the user saw.
+pub(crate) struct StreamedResponse {
     pub response: StreamResponse,
-    /// The window or a budget retry cut the output budget below what an
-    /// empty prompt would get, so an answer cut at it says the prompt is too
-    /// big.
+    pub timing: TurnTiming,
+    /// The `max_tokens` it was answered under.
+    pub output_budget: u32,
+    /// The window or a budget retry cut `output_budget` below what an empty
+    /// prompt would get, so an answer cut at it says the prompt is too big.
     pub squeezed: bool,
+    /// When the answered attempt went out, which is when its prompt cache
+    /// entry was last read or written.
+    pub sent_at: Instant,
 }
 
 /// One request, with everything that describes it. A struct and not a dozen
@@ -258,30 +250,16 @@ pub(crate) struct StreamRequest<'a> {
     pub system: &'a str,
     pub tools: &'a Value,
     pub opts: RequestOptions,
-    /// Output tokens this kind of turn may generate. A summary needs far less
-    /// than a coding turn, so the caller decides.
-    pub output_budget: u32,
+    pub output_budget: OutputBudget,
     pub session_id: Option<&'a SessionRef>,
     pub reasoning_frame: Option<&'a ReasoningFrame>,
     pub retry: RetryPolicy,
 }
 
 /// `gauge` is `None` for a request whose messages are not the session's, as
-/// compaction's stripped and collapsed rewrite is: neither its size nor the
-/// count it comes back with says anything about the session.
-/// A response plus the wall-clock metrics of the request that produced it.
-/// `timing` covers the whole call — retries included — while `ttft` and
-/// `thinking` describe only the attempt that answered, the one whose stream
-/// the user saw.
-pub(crate) struct StreamedResponse {
-    pub response: StreamResponse,
-    pub timing: TurnTiming,
-    /// The window or a budget retry cut the output budget below what an
-    /// empty prompt would get, so an answer cut at it says the prompt is too
-    /// big.
-    pub squeezed: bool,
-}
-
+/// compaction's stripped and collapsed rewrite and a fork are: neither its
+/// size nor the count it comes back with says anything about the session,
+/// and no tool call it streams runs.
 pub(crate) async fn stream_with_retry(
     req: StreamRequest<'_>,
     mut gauge: Option<&mut ContextGauge>,
@@ -300,6 +278,7 @@ pub(crate) async fn stream_with_retry(
         reasoning_frame,
         retry,
     } = req;
+    let runs_tools = gauge.is_some();
     let opts = opts.clamped(model);
     // Covers image adaptation and every attempt, so it reads as the turn's
     // wall-clock wait rather than the winning request's alone.
@@ -309,8 +288,18 @@ pub(crate) async fn stream_with_retry(
     let measured = gauge.as_deref().map_or(0, ContextGauge::size);
     let prompt = estimate_prompt_tokens(messages, system, tools).max(measured);
     let floor = min_output(model);
-    let roomy = planned_output(model, budget_opts, output_budget, 0);
-    let mut budget = planned_output(model, budget_opts, output_budget, prompt);
+    let budget_opts = reasoning_frame.map_or(opts, |frame| RequestOptions {
+        thinking: ThinkingConfig::Effort(
+            messages
+                .iter()
+                .rev()
+                .find_map(|message| message.reasoning_effort(frame.id))
+                .unwrap_or(frame.effort),
+        ),
+        ..opts
+    });
+    let roomy = output_budget.for_prompt(model, budget_opts, 0);
+    let mut budget = output_budget.for_prompt(model, budget_opts, prompt);
     let mut budget_retries = 0;
     // Counted here rather than off `retry`, which neither a budget retry nor a
     // rotation spends, so the number otel and the status bar show never repeats
@@ -342,7 +331,7 @@ pub(crate) async fn stream_with_retry(
         let (ptx, prx) = unbounded_channel();
         let forwarder = tokio::spawn({
             let event_tx = event_tx.clone();
-            async move { forward_provider_events(prx, &event_tx, started).await }
+            async move { forward_provider_events(prx, &event_tx, started, runs_tools).await }
         });
         // `race` checks the token before it polls, so a run cancelled while a
         // retry slept on a server `Retry-After` never pays for the attempt it
@@ -381,7 +370,9 @@ pub(crate) async fn stream_with_retry(
                         ttft_ms: forwarded.ttft.map(|d| d.as_millis() as u64),
                         thinking_ms: forwarded.thinking.as_millis() as u64,
                     },
+                    output_budget: budget,
                     squeezed: budget < roomy,
+                    sent_at: started,
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -443,7 +434,9 @@ pub(crate) async fn stream_with_retry(
                     if let Some(gauge) = gauge.as_deref_mut() {
                         gauge.record(measured.unwrap_or(0));
                     }
-                    let Some(next) = (budget_retries < MAX_BUDGET_RETRIES)
+                    let shrinks = matches!(output_budget, OutputBudget::Planned(_))
+                        && budget_retries < MAX_BUDGET_RETRIES;
+                    let Some(next) = shrinks
                         .then(|| shrunk_budget(budget, overflow, model.context_window, floor))
                         .flatten()
                     else {
@@ -801,6 +794,17 @@ mod tests {
     struct StrictServer {
         window: u32,
         requests: Mutex<Vec<u32>>,
+        called: Mutex<Vec<Instant>>,
+    }
+
+    impl StrictServer {
+        fn new(window: u32) -> Self {
+            Self {
+                window,
+                requests: Mutex::default(),
+                called: Mutex::default(),
+            }
+        }
     }
 
     impl Provider for StrictServer {
@@ -819,6 +823,7 @@ mod tests {
                     * UNDERCOUNT_FACTOR) as u32;
                 let asked = model.output_tokens().unwrap_or(0);
                 self.requests.lock().unwrap().push(asked);
+                self.called.lock().unwrap().push(Instant::now());
                 if prompt + asked > self.window {
                     return Err(AgentError::api(
                         400,
@@ -873,6 +878,7 @@ mod tests {
         model: &Model,
         gauge: Option<&mut ContextGauge>,
         retry: RetryPolicy,
+        output_budget: OutputBudget,
     ) -> (Result<StreamedResponse, StreamError>, Vec<AgentEvent>) {
         let (tx, mut rx) = unbounded_channel();
         let result = stream_with_retry(
@@ -883,7 +889,7 @@ mod tests {
                 system: "",
                 tools: &json!([]),
                 opts: RequestOptions::default(),
-                output_budget: TURN_BUDGET,
+                output_budget,
                 session_id: None,
                 reasoning_frame: None,
                 retry,
@@ -923,10 +929,7 @@ mod tests {
     /// token before it polls at all.
     #[tokio::test]
     async fn a_cancelled_run_is_never_billed_for_a_request() {
-        let server = StrictServer {
-            window: STRICT_WINDOW,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(STRICT_WINDOW);
         let (trigger, cancel) = CancelToken::new();
         trigger.cancel();
         let (tx, _rx) = unbounded_channel();
@@ -939,7 +942,7 @@ mod tests {
                 system: "",
                 tools: &json!([]),
                 opts: RequestOptions::default(),
-                output_budget: TURN_BUDGET,
+                output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
                 reasoning_frame: None,
                 retry: RetryPolicy::default(),
@@ -968,10 +971,7 @@ mod tests {
         window: u32,
         expected: &[(u32, &str, u64)],
     ) {
-        let server = StrictServer {
-            window,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(window);
         let mut gauge = ContextGauge::default();
 
         let (result, events) = send(
@@ -979,6 +979,7 @@ mod tests {
             &strict_model(window),
             Some(&mut gauge),
             RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
         )
         .await;
 
@@ -992,10 +993,7 @@ mod tests {
     #[test_case(CROWDED_WINDOW, 2 ; "a_budget_that_does_not_fit_is_retried_smaller")]
     #[tokio::test]
     async fn a_strict_server_is_answered_without_dropping_context(window: u32, attempts: usize) {
-        let server = StrictServer {
-            window,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(window);
         let mut gauge = ContextGauge::default();
 
         let answered = send(
@@ -1003,6 +1001,7 @@ mod tests {
             &strict_model(window),
             Some(&mut gauge),
             RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
         )
         .await
         .0
@@ -1025,25 +1024,51 @@ mod tests {
         );
     }
 
-    /// A summary cut at a budget the retry shrank says its prompt is too
-    /// big, not that the summary is.
+    /// A fork's prompt cache was written under the thinking budget this sets,
+    /// so a smaller one would send it cold. The caller falls back instead.
     #[tokio::test]
-    async fn a_shrunk_budget_is_squeezed() {
-        let server = StrictServer {
-            window: CROWDED_WINDOW,
-            requests: Mutex::default(),
-        };
+    async fn a_replayed_budget_is_never_shrunk() {
+        let server = StrictServer::new(CROWDED_WINDOW);
+
+        let (result, _) = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Replayed(TURN_BUDGET),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "a refused replay is the caller's to answer"
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    /// The cache entry a request reads or writes lives from when the answered
+    /// attempt went out: not from the refused one before it, nor from the end
+    /// of a reply that may have streamed for minutes.
+    #[tokio::test]
+    async fn the_sent_time_is_when_the_answered_attempt_went_out() {
+        let server = StrictServer::new(CROWDED_WINDOW);
 
         let answered = send(
             &server,
             &strict_model(CROWDED_WINDOW),
             Some(&mut ContextGauge::default()),
             RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
         )
         .await
         .0
         .expect("a shrunk budget is answered");
 
+        let called = server.called.lock().unwrap().clone();
+        let [refused, accepted] = called[..] else {
+            panic!("{called:?}");
+        };
+        assert!((refused..=accepted).contains(&answered.sent_at));
         assert!(answered.squeezed, "the retry cut the budget");
     }
 
@@ -1151,7 +1176,14 @@ mod tests {
     /// attempt's half printed text is dropped instead of appended to, and a
     /// zero delay, because a fresh key waits for nothing.
     async fn send_pooled(server: &PooledServer) -> Result<StreamedResponse, StreamError> {
-        let (result, events) = send(server, &strict_model(STRICT_WINDOW), None, no_budget()).await;
+        let (result, events) = send(
+            server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            no_budget(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
 
         let retries = retries_of(&events);
         assert_eq!(
@@ -1283,7 +1315,14 @@ mod tests {
             ..no_budget()
         };
 
-        let (result, _) = send(&server, &strict_model(STRICT_WINDOW), None, budget).await;
+        let (result, _) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            budget,
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
 
         assert!(result.is_err(), "the lone key is never accepted");
         assert_eq!(server.keys_seen().len(), requests as usize);

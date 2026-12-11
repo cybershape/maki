@@ -615,6 +615,8 @@ pub enum Request {
         message: Option<Message>,
     },
     EndSession(EndSession),
+    /// Answered once every hook fired before it has been dispatched.
+    FlushHostHooks(oneshot::Sender<()>),
     ClickTool {
         tool_use_id: String,
         /// 1-based line in the tool's live buffer; 0 means the click landed
@@ -660,6 +662,7 @@ enum HostHook {
         message: Option<Box<Message>>,
     },
     EndSession(EndSession),
+    Flush(oneshot::Sender<()>),
 }
 
 /// Reap session-owned jobs and fire `SessionEnd`.
@@ -2668,6 +2671,9 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
+        }
+        HostHook::Flush(reply) => {
+            let _ = reply.send(());
         }
     }
 }
@@ -6438,6 +6444,9 @@ pub fn spawn(
                         }
                         Request::EndSession(end) => {
                             let _ = hook_tx.send(HostHook::EndSession(end));
+                        }
+                        Request::FlushHostHooks(reply) => {
+                            let _ = hook_tx.send(HostHook::Flush(reply));
                         }
                         Request::Describe {
                             plugin,

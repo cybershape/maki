@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use maki_agent::{
-    AgentInput, AgentMode, CompactReason, Delivery, ImageSource, InputSource, MailboxPreview,
+    AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, MailboxPreview,
     SessionMailbox,
 };
 use maki_lua::agent_autocmd::HostEvent;
@@ -368,8 +368,7 @@ impl App {
         };
         shared.push(QueueItem::Compact(Compaction {
             run_id: self.run_id,
-            instructions,
-            reason: CompactReason::Manual,
+            trigger: CompactTrigger::Manual(instructions),
             workflow: self.state.workflow,
         }));
     }

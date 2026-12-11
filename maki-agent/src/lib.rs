@@ -27,9 +27,9 @@ pub mod sleep;
 pub use session_control::{Activity, Delivery, EndReason, SessionControl};
 mod session_loop;
 pub use agent::{
-    ActiveScope, Agent, AgentParams, AgentRunParams, ClosedScope, CompactReason, Cutter,
-    DisplayItem, History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot,
-    RunContext, RunContextBuilder, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL,
+    ActiveScope, Agent, AgentParams, AgentRunParams, ClosedScope, CompactReason, CompactTrigger,
+    Cutter, DisplayItem, History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions,
+    ModelSlot, RunContext, RunContextBuilder, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL,
     SharedMessages, SpineState, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
     close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_instruction_file,
     is_instruction_path, observation_detail, observation_line, tool_retry_prompt, unbind_thinking,
@@ -62,11 +62,11 @@ pub use maki_providers::{
 };
 pub use types::{
     AgentEvent, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason, Envelope, EventSender,
-    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, NO_FILES_FOUND,
-    PartStatus, RunLedger, RunTotals, SessionEndReason, SessionEvents, SharedBuf, SnapshotLine,
-    SnapshotSpan, SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
-    ToolInput, ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, TurnTiming, UiWaker,
-    event_stream,
+    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
+    NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SessionEndReason,
+    SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, SteerKind,
+    SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolPart, ToolStartEvent,
+    TurnCompleteEvent, TurnTiming, UiWaker, event_stream,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -91,13 +91,10 @@ pub enum ExtractedCommand {
     /// since a command like `/compact` rewrites the history the later messages
     /// land in.
     Interrupt(Vec<AgentInput>),
-    /// Carries the guidance from `/compact <instructions>`, for this one
-    /// summary. {reason} tells a typed `/compact` from a plugin's
-    /// `maki.session.request_compact`.
-    Compact {
-        instructions: Option<String>,
-        reason: CompactReason,
-    },
+    /// A typed `/compact` with the user's words, or a plugin's request just as
+    /// it came out of the mailbox, so a request that was deferred once
+    /// remembers it.
+    Compact(CompactTrigger),
 }
 
 pub trait InterruptSource: Send + Sync {

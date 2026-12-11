@@ -21,7 +21,7 @@ use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
-use tokio::time::timeout_at;
+use tokio::time::{timeout, timeout_at};
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
@@ -53,6 +53,9 @@ const HERDR_CHILD_SOURCE: &str = concat!(
     include_str!("../../plugins/task/herdr_child.lua")
 );
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long teardown waits on Lua handlers and the Lua thread, so a hung
+/// handler cannot keep maki from exiting.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The runtime a host built outside `main`'s gets, which is every test.
 /// `main` enters its own multi-thread runtime first, so this one is never
 /// built in production.
@@ -351,7 +354,7 @@ impl Drop for PluginHost {
         std::thread::spawn(move || {
             let _ = done_tx.send(handle.join().is_err());
         });
-        match done_rx.recv_timeout(SHUTDOWN_TIMEOUT) {
+        match done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
             Ok(true) => tracing::warn!("lua thread panicked on shutdown"),
             Err(_) => tracing::warn!("lua thread did not stop within timeout, detaching"),
             Ok(false) => {}
@@ -1357,13 +1360,13 @@ impl EventHandle {
     /// that follows on the priority lane cannot skip ahead of them.
     ///
     /// Every session is queued first and the deadline is shared, so quitting
-    /// with many tabs open costs one `SHUTDOWN_TIMEOUT`, not one per tab.
+    /// with many tabs open costs one `TEARDOWN_TIMEOUT`, not one per tab.
     pub async fn end_sessions(
         &self,
         sessions: impl IntoIterator<Item = MakiId>,
         reason: SessionEndReason,
     ) {
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = Instant::now() + TEARDOWN_TIMEOUT;
         let waits: Vec<_> = sessions
             .into_iter()
             .filter_map(|session| {
@@ -1395,6 +1398,17 @@ impl EventHandle {
             }))
             .ok()?;
         Some(reply_rx)
+    }
+
+    /// Returns once the handlers of every event fired so far have run, or
+    /// after `TEARDOWN_TIMEOUT`. A headless host awaits it before it ends its
+    /// input, so a `request_compact` from the last `TurnEnd` is queued while
+    /// the session still takes it.
+    pub async fn dispatched(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(Request::FlushHostHooks(reply_tx)).is_ok() {
+            let _ = timeout(TEARDOWN_TIMEOUT, reply_rx).await;
+        }
     }
 
     /// Whether the keystroke reached the Lua thread's queue. `false` says the

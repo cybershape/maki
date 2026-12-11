@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{
-    AgentInput, AgentMode, CompactReason, EarlierInput, ExtractedCommand, ImageSource,
-    InterruptSource,
+    AgentInput, AgentMode, CompactRequest, CompactTrigger, EarlierInput, ExtractedCommand,
+    ImageSource, InputId, InterruptSource, RunOrigin,
 };
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
@@ -78,8 +78,8 @@ impl QueuedInput {
 
 pub(crate) struct Compaction {
     pub(crate) run_id: u64,
-    pub(crate) instructions: Option<String>,
-    pub(crate) reason: CompactReason,
+    /// A `/compact` or a plugin's request: only those two are queued.
+    pub(crate) trigger: CompactTrigger,
     /// The session's workflow mode when it was asked for: the frame left
     /// behind must carry the tools the next run sends.
     pub(crate) workflow: bool,
@@ -87,9 +87,13 @@ pub(crate) struct Compaction {
 
 impl Compaction {
     fn label(&self) -> Cow<'static, str> {
-        match self.instructions {
-            Some(ref extra) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
-            None => Cow::Borrowed(COMPACT_LABEL),
+        match &self.trigger {
+            CompactTrigger::Manual(Some(extra))
+            | CompactTrigger::Requested(CompactRequest {
+                instructions: Some(extra),
+                ..
+            }) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
+            _ => Cow::Borrowed(COMPACT_LABEL),
         }
     }
 }
@@ -110,6 +114,26 @@ pub(crate) enum QueueRun {
 }
 
 impl QueueRun {
+    /// The UI's run id stands for the input, since Esc cancels by it. Only a
+    /// plugin's compaction request answers nobody: a run woken by background
+    /// work is a prompt without text here.
+    pub(crate) fn origin(&self, run_id: InputId) -> RunOrigin {
+        match self {
+            Self::Messages(messages) => RunOrigin::Prompt {
+                input: run_id,
+                text: messages
+                    .last()
+                    .map(|queued| queued.text.clone())
+                    .unwrap_or_default(),
+            },
+            Self::Compact(Compaction {
+                trigger: CompactTrigger::Requested(_),
+                ..
+            }) => RunOrigin::Requested,
+            Self::Compact(_) => RunOrigin::Compact { input: run_id },
+        }
+    }
+
     /// Forgets whatever the user cancelled before we got to it, and reports
     /// the id the rest rides on: the newest one, the only run the UI still
     /// considers current.
@@ -325,10 +349,7 @@ impl InterruptSource for QueueReceiver {
             let QueueItem::Compact(compaction) = items.remove(compact_idx).unwrap() else {
                 unreachable!()
             };
-            return Some(ExtractedCommand::Compact {
-                instructions: compaction.instructions,
-                reason: compaction.reason,
-            });
+            return Some(ExtractedCommand::Compact(compaction.trigger));
         }
         let steer_idx = items
             .iter()
@@ -390,6 +411,8 @@ mod tests {
     const OTHER_PLAN_PATH: &str = "other-plan.md";
     const NOT_AN_INTERRUPT: &str = "expected an interrupt carrying the queued messages";
     const GUIDANCE: &str = "keep the failing test names";
+    const NOT_A_QUEUED_COMPACTION: &str = "expected the compaction as it was queued";
+    const RUN_ID: u64 = 4;
 
     fn input(message: &str) -> AgentInput {
         AgentInput {
@@ -447,8 +470,7 @@ mod tests {
     fn compact(instructions: Option<&str>) -> QueueItem {
         QueueItem::Compact(Compaction {
             run_id: 0,
-            instructions: instructions.map(str::to_string),
-            reason: CompactReason::Manual,
+            trigger: CompactTrigger::Manual(instructions.map(str::to_string)),
             workflow: false,
         })
     }
@@ -535,6 +557,30 @@ mod tests {
         let mut run = QueueRun::Messages(vec![queued(FIRST, 1), queued(SECOND, 2)]);
 
         assert_eq!(run.drop_cancelled(min_run_id), expected);
+    }
+
+    fn compaction(trigger: CompactTrigger) -> QueueRun {
+        QueueRun::Compact(Compaction {
+            run_id: RUN_ID,
+            trigger,
+            workflow: false,
+        })
+    }
+
+    fn requested(deferred: bool) -> CompactTrigger {
+        CompactTrigger::Requested(CompactRequest {
+            instructions: Some(GUIDANCE.into()),
+            deferred,
+        })
+    }
+
+    /// A turn starts with the message that drives the burst, and only a
+    /// plugin's compaction answers nobody.
+    #[test_case(QueueRun::Messages(vec![queued(FIRST, RUN_ID), queued(SECOND, RUN_ID)]), RunOrigin::Prompt { input: RUN_ID, text: SECOND.into() } ; "message_burst")]
+    #[test_case(compaction(CompactTrigger::Manual(None)), RunOrigin::Compact { input: RUN_ID } ; "user_compact")]
+    #[test_case(compaction(requested(false)), RunOrigin::Requested ; "plugin_compact")]
+    fn a_run_opens_with_its_origin(run: QueueRun, expected: RunOrigin) {
+        assert_eq!(run.origin(RUN_ID), expected);
     }
 
     #[test]
@@ -640,7 +686,7 @@ mod tests {
         tx.push(plan_message(THIRD).into_steer());
         tx.push(steer(FIRST));
 
-        assert!(matches!(rx.poll(), Some(ExtractedCommand::Compact { .. })));
+        assert!(matches!(rx.poll(), Some(ExtractedCommand::Compact(_))));
         let Some(ExtractedCommand::Interrupt(inputs)) = rx.poll() else {
             panic!("{NOT_AN_INTERRUPT}");
         };
@@ -651,14 +697,23 @@ mod tests {
         assert_eq!(runs(&rx), vec![vec![SECOND, FIRST]]);
     }
 
-    #[test]
-    fn poll_carries_compact_guidance() {
+    /// The agent gets the trigger as queued: the guidance, and a plugin
+    /// request's defer bit, so a request deferred once is not deferred again.
+    #[test_case(|| CompactTrigger::Manual(Some(GUIDANCE.into())) ; "manual")]
+    #[test_case(|| requested(false) ; "requested")]
+    #[test_case(|| requested(true) ; "requested_deferred")]
+    fn poll_hands_the_queued_trigger_over(trigger: fn() -> CompactTrigger) {
         let (tx, rx, _notify_rx) = queue();
-        tx.push(compact(Some(GUIDANCE)));
+        tx.push(QueueItem::Compact(Compaction {
+            run_id: 0,
+            trigger: trigger(),
+            workflow: false,
+        }));
 
-        assert!(
-            matches!(rx.poll(), Some(ExtractedCommand::Compact { instructions: Some(extra), .. }) if extra == GUIDANCE)
-        );
+        let Some(ExtractedCommand::Compact(polled)) = rx.poll() else {
+            panic!("{NOT_A_QUEUED_COMPACTION}");
+        };
+        assert_eq!(polled, trigger());
     }
 
     #[test_case(&[FIRST] ; "single_message_stays_alone")]

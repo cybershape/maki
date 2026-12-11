@@ -342,7 +342,7 @@ impl Chat {
             | AgentEvent::PermissionRequest { .. }
             | AgentEvent::AuthRequired
             | AgentEvent::Retry { .. } => {}
-            AgentEvent::QueueDrained => {}
+            AgentEvent::QueueDrained | AgentEvent::RunStarted { .. } => {}
             AgentEvent::ToolMovable { id, movable } => {
                 self.messages_panel.set_tool_movable(&id, movable);
             }

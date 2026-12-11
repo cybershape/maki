@@ -32,7 +32,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::sleep::SleepDetector;
 use maki_agent::{
-    AgentConfig, AgentEvent, CancelToken, CompactReason, Envelope, HostPrompt, McpCommand,
+    AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
@@ -1903,7 +1903,7 @@ impl<'t> EventLoop<'t> {
         for index in 0..self.sessions.len() {
             if let Some(request) = self.sessions[index].app.take_requested_compact() {
                 self.sessions[index].app.mark_compacting();
-                self.queue_compact(index, request.instructions, CompactReason::Requested);
+                self.queue_compact(index, CompactTrigger::Requested(request));
                 dirty = Dirty::YES;
             }
             let actions = self.sessions[index].app.start_woken_run();
@@ -1916,13 +1916,12 @@ impl<'t> EventLoop<'t> {
 
     /// Pushes a compaction to the queue, so a mid-run request lands at the
     /// run's next boundary instead of racing its history.
-    fn queue_compact(&mut self, idx: usize, instructions: Option<String>, reason: CompactReason) {
+    fn queue_compact(&mut self, idx: usize, trigger: CompactTrigger) {
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications(None);
         rt.handles.queue.push(QueueItem::Compact(Compaction {
             run_id: rt.app.run_id,
-            instructions,
-            reason,
+            trigger,
             workflow: rt.app.state.workflow,
         }));
     }
@@ -2803,7 +2802,7 @@ impl<'t> EventLoop<'t> {
                 self.rebuild_models();
             }
             Action::Compact(instructions) => {
-                self.queue_compact(idx, instructions, CompactReason::Manual);
+                self.queue_compact(idx, CompactTrigger::Manual(instructions));
             }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
