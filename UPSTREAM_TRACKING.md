@@ -10,16 +10,25 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `ad5c34ea88a38b862eb79101d1ec54da5242b691`
-  - **Commit date**: `Wed Dec 9 14:18:54 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `feat(ui): add /permissions to view and remove rules`
+  - **Commit SHA**: `ebe6ca2fa307a4a1cedac18908b01fefba70f20b`
+  - **Commit date**: `Fri Dec 11 17:01:15 2026 +0100`
+  - **Commit author**: `Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>`
+  - **Commit message**: `fix(docgen): escape angle brackets in parameter table cells`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `ad5c34ea`.
+> `upstream/main` has been synchronized through commit `ebe6ca2f`.
+>
+> All 6 commits after `ad5c34ea` (`5605c99d` already present as `6554b31d`, plus `14e29a73`, `3232def2`, `798e3a66`, `cb768fe0`, and `ebe6ca2f`) are now integrated:
+>
+> - `3232def2` (`fix(deps): move off yanked serde and ecdsa`): kept `Cargo.lock` free of `ecdsa` (only used by removed AWS/Bedrock providers) while bumping `serde`/`serde_core`/`serde_derive` to `1.0.230` and removing the obsolete `RUSTSEC-2026-0387` ignore from `deny.toml`.
+> - `798e3a66` (`feat(ui): show cache hit rate per model and provider in /usage`): adapted `maki-ui/src/components/usage_modal.rs` to show the `hit` rate in `totals_row`, `header_row`, and `model_row` while preserving `show_cost` gating, single-provider quota layout, and `no usage endpoint for this provider` wording.
+> - `cb768fe0` (`fix(plugins): anchor task ids to the (task <id>) tag the model reads`): adapted `plugins/task/init.lua`, `plugins/task/message.lua`, and `plugins/task/stop.lua` to append `STEER_NOTE` unconditionally in `receipt()` (as background tasks are forced and `Runner.allow_background` was removed), require both `id` and `message`, and anchor both codenames (`'Subagent <name>'`) and `'(task <id>)'` tags.
+> - `ebe6ca2f` (`fix(docgen): escape angle brackets in parameter table cells`): kept `documented_schema` and `#[tokio::test]` in `maki-docgen/src/gen_tools.rs` alongside `cell_text` escaping, and regenerated `site/docs/content/tools/_index.md`.
+>
+> Previously, `upstream/main` was synchronized through commit `ad5c34ea`:
 >
 > The single commit after `0ea7d7bb` (`ad5c34ea`: `feat(ui): add /permissions to view and remove rules`) was cherry-picked. Conflicts in `maki-config/src/lib.rs`, `maki-ui/src/app/mod.rs`, `maki-ui/src/app/view.rs`, `maki-ui/src/app/tests.rs`, and `maki-ui/src/event_loop.rs` were resolved by keeping both this fork's `Serialize` derive on `PermissionRule` and `HistoryPicker` alongside `PartialEq, Eq` and `KeyboardOwner::Permissions`, while keeping `/workflow` removed in `site/docs/content/commands/_index.md`.
 >
