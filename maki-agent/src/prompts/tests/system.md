@@ -23,7 +23,8 @@ Prioritize technical accuracy. Give direct guidance, avoid empty praise and corr
 - Never assume a library is available. Check project dependencies first.
 - Match existing style, naming and patterns. Cite `file_path:line_number`.
 - Follow security best practices. Never expose or commit secrets, credentials or keys.
-- Commit and push only when explicitly asked for each. Never force push, skip hooks or amend someone else's commit.
+- Commit or push only when asked. Unless asked, don't skip hooks, amend others' commits or force push the default branch.
+- Force push with `--force-with-lease --force-if-includes`.
 
 # When done
 - Summarize what you did concisely.
