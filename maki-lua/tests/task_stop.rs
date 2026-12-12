@@ -33,6 +33,7 @@ const PARTIAL_OUTPUT: &str = "partial output so far";
 const STOPPED_REASON: &str = "stopped";
 const CANCELLED_REASON: &str = "cancelled";
 const STOP_REQUESTED_FRAGMENT: &str = "Stop requested";
+const STOPPED_HEADER_FRAGMENT: &str = "Stopped ";
 const NO_RUNNING_TASK_FRAGMENT: &str = "no running background task";
 const FIRST_ID: &str = "toolu_first";
 const SECOND_ID: &str = "toolu_second";
@@ -174,6 +175,7 @@ fn stopping_a_moved_call_returns_its_output_and_sends_no_notice() {
 
     let output = stop(&reg, &chat, FIRST_ID).unwrap();
 
+    assert!(output.starts_with(STOPPED_HEADER_FRAGMENT), "{output}");
     assert!(
         output.contains(&format!("{PARTIAL_OUTPUT}: {STOPPED_REASON}")),
         "{output}"
@@ -193,7 +195,9 @@ fn a_stopped_calls_output_passes_its_output_layers() {
 
     let output = stop(&reg, &chat, FIRST_ID).unwrap();
 
-    assert_eq!(output, REDACTED);
+    assert!(output.starts_with(STOPPED_HEADER_FRAGMENT), "{output}");
+    assert!(output.contains(REDACTED), "{output}");
+    assert!(!output.contains(PARTIAL_OUTPUT), "{output}");
 }
 
 #[test]

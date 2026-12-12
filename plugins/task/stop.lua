@@ -8,6 +8,8 @@ local STOP_REQUESTED_REPLY = "Stop requested. Its output arrives later and will 
 -- A subagent inside a batch has no final reply of its own. The batch sends
 -- what it did, named by the subagent's own id.
 local NESTED_STOPPED_REPLY = "Stopped. What it did so far arrives later as the result of task %s."
+local STOPPED_OUTPUT_PREFIX_FMT = "Stopped %s."
+local STOPPED_OUTPUT_FMT = "Stopped %s.\n\n%s"
 
 local function header_buf(name)
   local buf = maki.ui.buf()
@@ -15,13 +17,31 @@ local function header_buf(name)
   return buf
 end
 
+local function stopped_label(stopped, id)
+  if stopped.name and stopped.name ~= "" and stopped.name ~= id then
+    return string.format("%s (%s)", stopped.name, id)
+  end
+  return (stopped.name and stopped.name ~= "") and stopped.name or id
+end
+
+local function stopped_output_reply(stopped, id)
+  local label = stopped_label(stopped, id)
+  if stopped.output == "" then
+    return string.format(STOPPED_OUTPUT_PREFIX_FMT, label)
+  end
+  return string.format(STOPPED_OUTPUT_FMT, label, stopped.output)
+end
+
 -- The model stops a task by id, but the user knows it by name, so the row
 -- shows the name. A handler's header is not saved with the session, so the
 -- name also goes in the state for a restore to show. A refused stop keeps
 -- the id.
 local function reply(stopped, id)
+  local output = stopped.output and stopped_output_reply(stopped, id)
+    or (stopped.parent and NESTED_STOPPED_REPLY:format(id))
+    or STOP_REQUESTED_REPLY
   return {
-    llm_output = stopped.output or (stopped.parent and NESTED_STOPPED_REPLY:format(id)) or STOP_REQUESTED_REPLY,
+    llm_output = output,
     header = header_buf(stopped.name),
     state = { name = stopped.name },
   }

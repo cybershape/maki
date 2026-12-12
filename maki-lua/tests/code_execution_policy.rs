@@ -1503,8 +1503,8 @@ fn describe_names_the_js_sandbox_and_signatures() {
         "expected JS object signature, got: {desc}"
     );
     assert!(
-        desc.contains("grep({ pattern: String.raw`fn\\(` })"),
-        "concurrency example should use String.raw with escaped paren for grep: {desc}"
+        desc.contains("grep({ pattern: vars.pat })"),
+        "concurrency example should use vars.pat for grep: {desc}"
     );
     assert!(
         desc.contains("`vars`"),
@@ -2221,13 +2221,13 @@ fn object_key_syntax_hint_precision(code: &str, expect_hint: bool) {
 const OCTAL_TEMPLATE_HINT_SUBSTR: &str = "JS template literals forbid octal escapes";
 const STRING_QUOTE_HINT_SUBSTR: &str = "broke out of a JavaScript string literal";
 const BROWSE_DEAD_TAB_HINT_SUBSTR: &str = "That browser tab is closed or detached";
-const BROWSE_NEWLINE_HINT_SUBSTR: &str = "String.fromCharCode(10)";
+const BROWSE_NEWLINE_HINT_SUBSTR: &str = "vars.script";
 const SLEEP_TIMEOUT_HINT_SUBSTR: &str = "counts toward the 1s script execution budget";
 const NESTED_GREP_BALANCED_HINT: &str = "Check balanced parentheses and backslash escapes";
-const NESTED_GREP_DELIMITER_HINT: &str = "silently stripped to `(`";
-const NESTED_GREP_WORD_BOUNDARY_HINT: &str = "`\\b` becomes backspace `U+0008`";
+const NESTED_GREP_DELIMITER_HINT: &str = "strip `\\(` to `(`";
+const NESTED_GREP_WORD_BOUNDARY_HINT: &str = "into backspace `U+0008`";
 const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
-const NESTED_GREP_ESCAPING_NOTE: &str = "inside JSON tool arguments, backslashes inside String.raw";
+const NESTED_GREP_ESCAPING_NOTE: &str = "backslashes in JSON `vars`";
 const NESTED_GREP_JS_QUOTE_NOTE: &str = "JS string note: Normal quotes stripped";
 
 #[test]
@@ -2714,39 +2714,30 @@ fn mcp_output_schema_type_error_hint_precision(code: &str, expect_hint: bool) {
 
 #[test_case::test_case(
     r#"await grep({ pattern: 'typeById\(' });"#,
-    true,
-    Some(r#"String.raw`typeById\(`"#)
+    true
     ; "single_quoted_stripped_paren_standalone"
 )]
 #[test_case::test_case(
     r#"await grep({ pattern: "return \{" });"#,
-    true,
-    Some(r#"String.raw`return \{`"#)
+    true
     ; "double_quoted_stripped_brace_standalone"
 )]
 #[test_case::test_case(
     r#"await grep({ pattern: 'needle', exclude_lines: 'expect\(' });"#,
-    true,
-    Some(r#"String.raw`expect\(`"#)
+    true
     ; "exclude_lines_stripped_paren"
 )]
 #[test_case::test_case(
     r#"await grep({ pattern: '`foo\(' });"#,
-    true,
-    None
+    true
     ; "backtick_in_pattern_suggests_vars_only"
 )]
 #[test_case::test_case(
     "await grep({ pattern: 'watch(' });",
-    false,
-    None
+    false
     ; "no_backslash_in_source_skips_js_quote_note"
 )]
-fn nested_grep_js_stripped_delimiter_note_precision(
-    code: &str,
-    expect_note: bool,
-    expected_raw_rewrite: Option<&str>,
-) {
+fn nested_grep_js_stripped_delimiter_note_precision(code: &str, expect_note: bool) {
     let (reg, host) = setup();
     host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
         .expect("grep plugin should load");
@@ -2759,20 +2750,15 @@ fn nested_grep_js_stripped_delimiter_note_precision(
         expect_note,
         "JS quote note mismatch for `{code}`: {err}"
     );
-    if let Some(rewrite) = expected_raw_rewrite {
-        assert!(
-            err.contains(rewrite),
-            "expected `{rewrite}` suggestion in: {err}"
-        );
-    }
-    if expect_note && expected_raw_rewrite.is_none() {
+    if expect_note {
         let note = err
             .split(NESTED_GREP_JS_QUOTE_NOTE)
             .nth(1)
             .expect("expected JS string note");
+        assert!(note.contains("vars.pat"), "got: {err}");
         assert!(
             !note.contains("String.raw`"),
-            "pattern containing backtick must not emit broken String.raw rewrite: {err}"
+            "JS quote note must steer to vars rather than String.raw: {err}"
         );
     }
 }
@@ -2791,5 +2777,5 @@ fn gather_nested_grep_surfaces_js_stripped_delimiter_note() {
     )
     .expect("gather catches child error and keeps result");
     assert!(out.contains(NESTED_GREP_JS_QUOTE_NOTE), "got: {out}");
-    assert!(out.contains(r#"String.raw`typeById\(`"#), "got: {out}");
+    assert!(out.contains("vars.pat"), "got: {out}");
 }

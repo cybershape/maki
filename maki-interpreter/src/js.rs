@@ -48,7 +48,7 @@ const OBJECT_ARGS_HINT: &str =
 const TOO_DEEP_ERR: &str = "value nesting exceeds maximum depth";
 const SCAN_LIMIT_ERR: &str = "directory listing exceeded sandbox limit";
 const NULL_BYTE_ERR_PREFIX: &str = "source contains raw NUL byte (0x00)";
-const NULL_BYTE_HINT: &str = "The script did not run. Remove the raw NUL at the reported position. If you used it as a placeholder or to avoid nested escaping, pass multiline/template content via `vars` or use a printable marker instead. If the string must contain NUL, use String.fromCharCode(0).";
+const NULL_BYTE_HINT: &str = "The script did not run. Remove the raw NUL at the reported position. Pass multiline, template, `$`, backtick, or regex content via `vars` instead of inline placeholders or escapes. If the string must intentionally contain NUL, use String.fromCharCode(0).";
 
 const JS_BOOTSTRAP: &str = r#"
 (function () {

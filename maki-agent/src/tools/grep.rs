@@ -19,7 +19,7 @@ const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_LINE_BYTES: usize = 500;
 
 const INVALID_REGEX_CTRL_PREFIX: &str = "pattern contains";
-const INVALID_REGEX_ESCAPING_NOTE: &str = "pass via `vars` (in `code_execution`), or use String.raw / double-escaped '\\\\' (inside JSON tool arguments, backslashes inside String.raw or `vars` must still be written '\\\\')";
+const INVALID_REGEX_ESCAPING_NOTE: &str = "pass via `vars` in `code_execution` (writing backslashes in JSON `vars` arguments as `\\\\`), never inside inline JS strings";
 
 fn control_char_hint(byte: u8) -> Option<&'static str> {
     match byte {

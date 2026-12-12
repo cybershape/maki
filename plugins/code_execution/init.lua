@@ -53,11 +53,11 @@ local JS_GATHER_BRACKET_HINT =
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_TEMPLATE_INTERP_HINT =
-  "\n\nHint: JavaScript template literals (including `String.raw`) still evaluate `${...}` interpolation. Pass Kotlin/Shell/template strings via `vars` (e.g. `vars.old`, `vars.new`) or escape literal `${...}` as `\\${...}` / use normal quotes."
+  "\n\nHint: JavaScript template literals (including `String.raw`) still evaluate `${...}` interpolation. Pass Kotlin/Shell/template strings via `vars` (e.g. `vars.old`, `vars.new`) instead of template literals."
 local JS_STRING_QUOTE_HINT =
-  "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Pass complex commands/strings via the `vars` parameter (`vars.cmd`), use backticks (`` `...` ``), or call the `bash` tool directly."
+  "\n\nHint: Unescaped quotes (or Bash `'\\''` inside JS `'...'`) broke out of a JavaScript string literal. Pass complex commands/strings via `vars` (e.g. `vars.cmd`) instead, or call the `bash` tool directly."
 local JS_OCTAL_TEMPLATE_HINT =
-  "\n\nHint: JS template literals forbid octal escapes like `\\000`. Use `\\x00`, `String.raw` / `\\\\000`, or single quotes instead."
+  "\n\nHint: JS template literals forbid octal escapes like `\\000`. Pass complex commands/strings via `vars` (e.g. `vars.cmd`) instead."
 local JS_SLEEP_TIMEOUT_HINT =
   "\n\nHint: `sleep()` counts toward the %ds script execution budget. Do NOT poll files or background tasks in a loop; end your turn so background results wake you automatically."
 local JS_EXISTS_HINT =
@@ -65,7 +65,7 @@ local JS_EXISTS_HINT =
 local JS_BROWSE_DEAD_TAB_HINT =
   "\n\nHint: That browser tab is closed or detached; do not retry the same `tab` ID. Call `browse.tabs({ action: 'list' })` or `browse.tabs({ action: 'new', url })` to get a live tab."
 local JS_BROWSE_NEWLINE_HINT =
-  "\n\nHint: Outer JS expanded `\\n` into a literal newline inside the `browse.execute` string. Pass the script via `vars` (`vars.script`), use `String.fromCharCode(10)`, or use `String.raw` (or `\\\\n` inside normal JS strings) instead."
+  "\n\nHint: Outer JS expanded `\\n` into a literal newline inside the `browse.execute` string. Pass the script via `vars` (e.g. `vars.script`) instead."
 local BROWSE_ERR_MARKER = "browse__"
 local BROWSE_DEAD_TAB_PATTERNS = {
   "Detached while handling command",
@@ -786,25 +786,15 @@ local function js_grep_quote_escape_hint(code, tool_input, call_err)
     if stripped and decoded == target then
       if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
         matched_note =
-          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` or `String.raw` instead."
-      elseif raw:find("`", 1, true) then
+          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) instead."
+      else
         local q = string.char(quote_b)
         matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` instead.',
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) instead.',
           q,
           raw,
           q,
           decoded
-        )
-      else
-        local q = string.char(quote_b)
-        matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Use ``String.raw`%s` `` or `vars` instead.',
-          q,
-          raw,
-          q,
-          decoded,
-          raw
         )
       end
     end
@@ -1152,7 +1142,7 @@ local function common_description_parts(batch_disabled, mcp_lib_names)
       and " The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
     or ""
   local concurrency = string.format(
-    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: String.raw`fn\\(` }))` (close `gather(...)` with `)`, not `])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
+    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: vars.pat }))` (close `gather(...)` with `)`, not `])`, unless you opened `gather([...])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
     concurrency_label,
     batch_note
   )
@@ -1184,10 +1174,10 @@ Purpose:
 Execution Model & Globals:
 - Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
 - All built-in tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\`. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) or wrap them in `String.raw` (e.g. ``grep({ pattern: String.raw`foo\(|bar\{` })``) so JS keeps backslashes; in JSON tool arguments, backslashes inside `String.raw` or `vars` must still be written `\\` (otherwise JSON decodes `\b`/`\t` before JS runs).
+- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\`. Inside `code_execution`, you MUST pass patterns containing backslashes or regex metacharacters via `vars` (e.g. `vars: { pat: 'foo\\(|bar\\{' }` and `grep({ pattern: vars.pat })`) instead of inline JS strings — never rely on normal quotes or `String.raw` (JSON still decodes `\b`/`\t` before JS runs); inside JSON tool arguments, backslashes in `vars` must be written `\\`.
 - Tool results are complete. Only what you print/return is capped.
 %s
-- Built-in globals (no import needed): `vars` (optional JSON object from the tool's `vars` parameter, `{}` when omitted — pass complex regexes, shell commands, template strings with `${...}`, or multiline strings here to avoid nested JS escaping and template interpolation), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
+- Built-in globals (no import needed): `vars` (JSON object from the tool's `vars` parameter, `{}` when omitted — REQUIRED for regexes containing escapes/delimiters, shell commands with quotes/variables, multiline or template strings with `${...}` or backticks, and `browse.execute` scripts), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
 - Fresh sandbox each run: no state persists between executions.
 %s
 - NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
@@ -1206,7 +1196,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "Optional JSON object bound as global `vars` before `code` runs. Pass complex regexes, shell commands, template strings with `${...}`, or multiline strings here (e.g. `vars.cmd`, `vars.pat`) to avoid nested JS escaping and template interpolation.",
+      description = "Optional JSON object bound as global `vars` before `code` runs. REQUIRED for regexes with escapes/delimiters, shell commands with quotes, multiline/template strings with `${...}` or backticks, and `browse.execute` scripts (e.g. `vars.pat`, `vars.cmd`, `vars.old`, `vars.script`).",
     },
     timeout = {
       type = "integer",
@@ -1217,11 +1207,22 @@ local schema = {
 
 local examples = {
   {
+    vars = {
+      def_pat = [[fn parse_config\(]],
+      caller_pat = [[parse_config\(]],
+    },
     code = [[const [definitions, callers] = await gather(
-  grep({ pattern: String.raw`fn parse_config\(`, glob: '*.rs', limit: 5 }),
-  grep({ pattern: String.raw`parse_config\(`, glob: '*test*.rs', limit: 5 })
+  grep({ pattern: vars.def_pat, glob: '*.rs', limit: 5 }),
+  grep({ pattern: vars.caller_pat, glob: '*test*.rs', limit: 5 })
 );
 console.log(definitions, callers);]],
+  },
+  {
+    vars = {
+      old_tpl = [[status("Error: ${msg}")]],
+      new_tpl = [[status("Failed: ${msg}")]],
+    },
+    code = [[await edit({ path: 'src/app.kt', old_string: vars.old_tpl, new_string: vars.new_tpl });]],
   },
   {
     code = [[const content = await webfetch({ url: 'https://example.com/docs' });

@@ -32,10 +32,13 @@ use crate::{
 const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If the summary lists running sub-tasks or background tasks, keep track of them and wait for or coordinate with them rather than duplicating their work. If you learned important project context during this session, consider saving it to memory before it's lost.";
 const ACTIVE_TASKS_HEADER: &str = "Active or unsettled sub-tasks and background tasks at the time of compaction (MUST be listed in the summary with each task's assignment and current progress):";
 const TASK_TOOL: &str = "task";
+const TASK_STOP_TOOL: &str = "task_stop";
 const BASH_TOOL: &str = "bash";
 const POWERSHELL_TOOL: &str = "powershell";
 const BATCH_TOOL: &str = "batch";
 const REPORT_PREFIX: &str = "[Report from ";
+const STOP_REQUESTED_PREFIX: &str = "Stop requested.";
+const NESTED_STOPPED_PREFIX: &str = "Stopped. What it did so far";
 const FUNCTIONS_PREFIX: &str = "functions.";
 const MAX_TASK_TEXT_BYTES: usize = 200;
 const MAX_RECEIPT_TEXT_BYTES: usize = 240;
@@ -388,6 +391,46 @@ fn format_active_task_line(
     }
 }
 
+/// Records `(stop_msg_idx, target)` for every `task_stop` call whose output
+/// arrived inline, since `hand_to_waiter` settles the mailbox without adding a
+/// `TaskAnswer::Settles` notice to history.
+fn task_stop_settled_targets(history: &[Message]) -> Vec<(usize, &str)> {
+    let results: HashMap<&str, (bool, &str)> = history
+        .iter()
+        .flat_map(|msg| &msg.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                content,
+                ..
+            } => Some((tool_use_id.as_str(), (*is_error, content.as_str()))),
+            _ => None,
+        })
+        .collect();
+    let mut stopped = Vec::new();
+    for (msg_idx, msg) in history.iter().enumerate() {
+        for (call_id, name, input) in msg.tool_uses() {
+            if name != TASK_STOP_TOOL {
+                continue;
+            }
+            let Some(&(is_error, content)) = results.get(call_id) else {
+                continue;
+            };
+            if is_error
+                || content.starts_with(STOP_REQUESTED_PREFIX)
+                || content.starts_with(NESTED_STOPPED_PREFIX)
+            {
+                continue;
+            }
+            if let Some(target) = non_empty_str(input, "id") {
+                stopped.push((msg_idx, target));
+            }
+        }
+    }
+    stopped
+}
+
 /// Captures unsettled background tasks from the summarized prefix before tool
 /// result collapse can hide dynamic receipts (such as foreground bash calls
 /// moved to background).
@@ -402,24 +445,42 @@ fn active_background_tasks_note(
         .filter_map(Message::settles)
         .map(|s| s.task.as_str())
         .collect();
+    let stopped_targets = task_stop_settled_targets(history);
+    let task_names: HashMap<&str, &str> = prefix
+        .iter()
+        .flat_map(Message::tool_uses)
+        .filter(|(_, name, _)| *name == TASK_TOOL)
+        .filter_map(|(id, _, input)| Some((id, non_empty_str(input, "name")?)))
+        .collect();
+    let stopped_via_task_stop = |start_idx: usize, id: &str| {
+        let task_name = task_names.get(id).copied();
+        stopped_targets.iter().any(|&(stop_idx, target)| {
+            stop_idx >= start_idx && (target == id || task_name == Some(target))
+        })
+    };
     let outstanding: Option<HashSet<String>> = session_id
         .and_then(|s| SessionMailbox::open(s.id()).ok())
         .map(|m| m.outstanding_receipts().into_iter().collect());
 
     let mut active_ids = Vec::new();
     let mut seen = HashSet::new();
-    for id in prefix
-        .iter()
-        .flat_map(|msg| msg.receipts.iter().map(String::as_str))
-    {
-        if !settled.contains(id) && seen.insert(id) {
-            active_ids.push(id);
+    for (msg_idx, msg) in prefix.iter().enumerate() {
+        for id in msg.receipts.iter().map(String::as_str) {
+            if !settled.contains(id) && !stopped_via_task_stop(msg_idx, id) && seen.insert(id) {
+                active_ids.push(id);
+            }
         }
     }
     if let Some(live) = &outstanding {
-        for (call_id, _, _) in prefix.iter().flat_map(Message::tool_uses) {
-            if live.contains(call_id) && !settled.contains(call_id) && seen.insert(call_id) {
-                active_ids.push(call_id);
+        for (msg_idx, msg) in prefix.iter().enumerate() {
+            for (call_id, _, _) in msg.tool_uses() {
+                if live.contains(call_id)
+                    && !settled.contains(call_id)
+                    && !stopped_via_task_stop(msg_idx, call_id)
+                    && seen.insert(call_id)
+                {
+                    active_ids.push(call_id);
+                }
             }
         }
     }
@@ -2721,6 +2782,63 @@ mod tests {
         assert!(note.contains("completed_parts: [Background task call-batch (Finch) finished]"));
 
         assert!(!note.contains("DoneTask"));
+    }
+
+    #[test]
+    fn active_background_tasks_note_excludes_tasks_stopped_with_output() {
+        let session = MakiId::generate();
+        let mailbox = SessionMailbox::register(session);
+        assert!(mailbox.track("call-bg"));
+        assert!(mailbox.track("call-named"));
+        // `hand_to_waiter` settles without pushing a `TaskAnswer::Settles` notice.
+        mailbox.settle("call-bg", None);
+        mailbox.settle("call-named", None);
+
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::tool_use(
+                        "call-bg",
+                        "bash",
+                        json!({ "command": ACTIVE_BASH_CMD, "background": true }),
+                    ),
+                    ContentBlock::tool_use(
+                        "call-named",
+                        "task",
+                        json!({ "name": "Preview", "description": "Dev server", "prompt": "run" }),
+                    ),
+                ],
+                ..Default::default()
+            },
+            receipt_message("call-bg", "Running in the background."),
+            receipt_message("call-named", "Subagent Preview"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::tool_use("stop-1", "task_stop", json!({ "id": "call-bg" })),
+                    ContentBlock::tool_use("stop-2", "task_stop", json!({ "id": "Preview" })),
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::tool_result(
+                        "stop-1",
+                        "Stopped call-bg.\n\n[stopped by task_stop]",
+                        false,
+                    ),
+                    ContentBlock::tool_result("stop-2", "Stopped Preview.", false),
+                ],
+                ..Default::default()
+            },
+        ];
+
+        let session_ref = SessionRef::from_id(session);
+        assert!(
+            active_background_tasks_note(&history, history.len(), Some(&session_ref)).is_none()
+        );
     }
 
     #[tokio::test]

@@ -24,9 +24,9 @@ local DELIMITER_ERR_SUBSTRS = {
   "repetition quantifier expects a valid decimal",
 }
 local INVALID_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) or wrap in String.raw / double-escape `\\\\`; inside JSON tool arguments, backslashes inside String.raw or `vars` must still be written `\\\\`."
+  "\n\nHint: Check balanced parentheses and backslash escapes. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) instead of inline JS strings; backslashes in JSON `vars` arguments must be written `\\\\`."
 local DELIMITER_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). In JS strings, a single `\\(` is silently stripped to `(` and `\\b` becomes backspace `U+0008`; pass the pattern via `vars` (e.g. `vars.pat`) or use String.raw (e.g. ``String.raw`foo\\(|bar\\{` ``) / double-escape `\\\\(`; inside JSON tool arguments, backslashes inside String.raw or `vars` (e.g. `\\b`, `\\(`) must still be written `\\\\` so JSON does not decode `\\b` to `U+0008` before JS runs."
+  '\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). Inside `code_execution`, normal JS quotes strip `\\(` to `(` and turn `\\b` into backspace `U+0008`; pass the pattern via `vars` (e.g. `vars.pat`) instead (writing backslashes in JSON `vars` arguments as `\\\\`, e.g. `"\\\\b"`, `"\\\\("`).'
 
 local function has_delimiter_error(msg)
   for _, substr in ipairs(DELIMITER_ERR_SUBSTRS) do
@@ -277,7 +277,7 @@ maki.api.register_tool({
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution` pass patterns via `vars` (e.g. `vars.pat`) or wrap them in `String.raw` (e.g. ``String.raw`foo\(|Bar\{` ``) so JS does not strip `\` (in JSON tool arguments, backslashes inside `String.raw` or `vars` must still be written `\\`).
+- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution`, ALWAYS pass patterns containing escapes or delimiters via `vars` (e.g. `vars.pat`; in JSON tool arguments write backslashes in `vars` as `\\`) instead of inline JS strings.
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
   schema = {
