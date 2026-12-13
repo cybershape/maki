@@ -10,16 +10,20 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `ebe6ca2fa307a4a1cedac18908b01fefba70f20b`
-  - **Commit date**: `Fri Dec 11 17:01:15 2026 +0100`
-  - **Commit author**: `Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>`
-  - **Commit message**: `fix(docgen): escape angle brackets in parameter table cells`
+  - **Commit SHA**: `26916dcb99ee76e3ce7f4ac8390d3576e86a164e`
+  - **Commit date**: `Sun Dec 13 11:31:49 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `fix(ui): align the columns of provider quota lines`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `ebe6ca2f`.
+> `upstream/main` has been synchronized through commit `26916dcb`.
+>
+> The single commit after `ebe6ca2f` (`26916dcb`: `fix(ui): align the columns of provider quota lines`) was cherry-picked and adapted in `maki-ui/src/components/usage_modal.rs` to align `quota_lines` columns (`label`, `share`, `detail`, `reset`) with `QUOTA_GAP` while preserving `show_cost` gating on `$` details, the single-provider `PREFIX`-indented quota layout without `quota_block`, and `no usage endpoint for this provider` wording.
+>
+> Previously, `upstream/main` was synchronized through commit `ebe6ca2f`:
 >
 > All 6 commits after `ad5c34ea` (`5605c99d` already present as `6554b31d`, plus `14e29a73`, `3232def2`, `798e3a66`, `cb768fe0`, and `ebe6ca2f`) are now integrated:
 >
