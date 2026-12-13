@@ -285,8 +285,11 @@ fn parse_scope(scope: Option<String>, task: u64) -> LuaResult<Option<u64>> {
 /// from then on the parent's next run would drop its events as stale, so they
 /// go to the chat it moved to. One a plugin opened by chat session id reports
 /// to the chat's tab, which shows it as a task owned by that plugin. Headless
-/// there is no tab, so `ui` is `None` and only the registry keeps the cost
-/// for `maki.agent.list()`.
+/// there is no tab, so `ui` is `None`. A moved ctx session then reports to
+/// `host`, the stream of the chat it moved to, as a foreground one does, so a
+/// headless driver (ACP, SDK, `-p`) sees and controls it. A plugin session
+/// has no such stream, and only the registry keeps its cost for
+/// `maki.agent.list()`.
 #[derive(Clone)]
 enum Upstream {
     TaskTerminal(EventSender),
@@ -298,6 +301,7 @@ enum Upstream {
         session: MakiId,
         plugin: Arc<str>,
         ui: Option<UnboundedSender<UiAction>>,
+        host: Option<EventSender>,
         registry: BackgroundTasks,
         id: String,
     },
@@ -399,7 +403,43 @@ impl Upstream {
                     envelope: Box::new(envelope),
                 });
             }
-            Self::Chat { ui: None, .. } => {}
+            Self::Chat {
+                ui: None,
+                host: Some(host),
+                ..
+            } => {
+                // What a parent would drop too: it learns of the end from
+                // the session's history, and a `StreamClosed` would end its
+                // own stream.
+                if !matches!(
+                    envelope.event,
+                    AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
+                ) {
+                    let _ = host.send_envelope(envelope);
+                }
+            }
+            Self::Chat {
+                ui: None,
+                host: None,
+                ..
+            } => {}
+        }
+    }
+
+    /// Nobody can answer an ask sent here: no tab, and no host stream that
+    /// carries the answer back.
+    fn unattended(&self, event: &AgentEvent, info: Option<&SubagentInfo>) -> bool {
+        match self {
+            Self::Chat {
+                ui: None,
+                host: Some(_),
+                ..
+            } => {
+                !matches!(event, AgentEvent::PermissionRequest { .. })
+                    || info.is_none_or(|info| info.answer_tx.is_none())
+            }
+            Self::Chat { ui: None, .. } => true,
+            _ => false,
         }
     }
 
@@ -407,8 +447,8 @@ impl Upstream {
     /// move and for a session that already reports to a chat.
     fn adopted(&self) -> Option<Self> {
         let Self::Parent {
+            tx,
             adoption: Some(adoption),
-            ..
         } = self
         else {
             return None;
@@ -418,6 +458,7 @@ impl Upstream {
             session: home.chat,
             plugin: Arc::clone(&adoption.plugin),
             ui: adoption.ui.clone(),
+            host: adoption.ui.is_none().then(|| tx.clone()),
             registry: adoption.registry.clone(),
             id: adoption.id.clone(),
         })
@@ -487,9 +528,9 @@ impl Upstream {
 ///
 /// A ctx session switches to the chat between two events once its call moved,
 /// so none is reordered. The parent's run is still live at the switch, so the
-/// events it already got are not stale yet. Headless, nobody reads that chat,
-/// so every ask sent there is answered as unattended instead of parking the
-/// session for good.
+/// events it already got are not stale yet. Headless, an ask sent there is
+/// answered as unattended instead of parking the session for good, unless the
+/// chat's stream can carry the answer back (see `Upstream::unattended`).
 async fn relay_session_events(
     mut sub_events: SessionEvents,
     mut upstream: Upstream,
@@ -500,7 +541,7 @@ async fn relay_session_events(
     let mut cost = None;
     while let Some(mut envelope) = sub_events.next().await {
         upstream.follow_move();
-        if matches!(upstream, Upstream::Chat { ui: None, .. })
+        if upstream.unattended(&envelope.event, subagent_info.get())
             && let Some(answer) = unattended_answer(&envelope.event)
         {
             if let Some(answers) = subagent_info.get().and_then(|i| i.answer_tx.as_ref()) {
@@ -1420,6 +1461,7 @@ async fn session(
             session: *session,
             plugin: Arc::clone(&plugin),
             ui,
+            host: None,
             registry: registry.clone(),
             id: ui_id.clone(),
         },
@@ -3581,6 +3623,7 @@ mod tests {
             session,
             plugin: Arc::from(PLUGIN),
             ui: Some(ui_tx),
+            host: None,
             registry: BackgroundTasks::default(),
             id: PARENT_ID.into(),
         }
@@ -3626,6 +3669,7 @@ mod tests {
             session,
             plugin: Arc::from(PLUGIN),
             ui: watched.then_some(ui_tx),
+            host: None,
             registry: BackgroundTasks::default(),
             id: PARENT_ID.into(),
         };
