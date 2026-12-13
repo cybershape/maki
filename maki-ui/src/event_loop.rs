@@ -227,8 +227,11 @@ struct RunNotificationState {
 }
 
 impl RunNotificationState {
-    fn reset(&mut self) {
-        *self = Self::default();
+    fn reset(&mut self, input: Option<&str>) {
+        *self = Self {
+            last_input: input.and_then(normalize_preview),
+            ..Self::default()
+        };
     }
 
     fn on_queue_item_consumed(&mut self, text: &str) {
@@ -553,11 +556,11 @@ impl SessionRuntime {
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
-    fn reset_run_notifications(&mut self) {
+    fn reset_run_notifications(&mut self, input: Option<&str>) {
         if self.notifications.waiting_for_drain() {
             self.app.clear_exit_request();
         }
-        self.notifications.reset();
+        self.notifications.reset(input);
     }
 }
 
@@ -1904,7 +1907,7 @@ impl<'t> EventLoop<'t> {
     /// run's next boundary instead of racing its history.
     fn queue_compact(&mut self, idx: usize, instructions: Option<String>, reason: CompactReason) {
         let rt = &mut self.sessions[idx];
-        rt.reset_run_notifications();
+        rt.reset_run_notifications(None);
         rt.handles.queue.push(QueueItem::Compact(Compaction {
             run_id: rt.app.run_id,
             instructions,
@@ -2687,7 +2690,7 @@ impl<'t> EventLoop<'t> {
 
     fn respawn_agent(&mut self, idx: usize, history: Vec<Message>, reason: Respawn) {
         let rt = &mut self.sessions[idx];
-        rt.reset_run_notifications();
+        rt.reset_run_notifications(None);
         rt.handles.respawn(
             history,
             &rt.slot,
@@ -2716,7 +2719,7 @@ impl<'t> EventLoop<'t> {
         match action {
             Action::SendMessage(input) => {
                 let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
+                rt.reset_run_notifications(Some(&input.message));
                 let mut input = *input;
                 prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
                 let run_id = rt.app.run_id;
@@ -2729,7 +2732,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::CancelAgent { run_id } => {
                 let rt = &mut self.sessions[idx];
-                rt.notifications.reset();
+                rt.notifications.reset(None);
                 rt.handles.cancel_run(run_id);
             }
             Action::CancelSubagent { tool_use_id } => {
@@ -3358,8 +3361,25 @@ mod tests {
         state.on_queue_item_consumed(CONSUMED_INPUT);
         assert_eq!(state.outcome, None);
         assert_eq!(state.last_input.as_deref(), Some(CONSUMED_INPUT));
-        state.reset();
+        state.reset(None);
         assert_eq!(state.last_input, None);
+    }
+
+    #[test_case("第二轮输入", Some("第二轮输入") ; "direct_follow_up")]
+    #[test_case("", None ; "no_text_clears_previous_input")]
+    fn working_title_after_direct_send(input: &str, expected: Option<&str>) {
+        let mut state = RunNotificationState::default();
+        state.reset(Some(CONSUMED_INPUT));
+        state.on_turn_complete(&assistant_msg(FINAL_OUTPUT));
+        state.on_done(&done_event());
+        state.on_drain();
+        state.reset(Some(input));
+        let (_, title) = program_state_of(
+            &SessionStatus::Working,
+            state.outcome.as_ref(),
+            state.last_input.as_deref(),
+        );
+        assert_eq!(title.as_deref(), expected);
     }
 
     #[test]
