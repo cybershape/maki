@@ -1209,7 +1209,7 @@ local examples = {
   {
     vars = {
       def_pat = [[fn parse_config\(]],
-      caller_pat = [[parse_config\(]],
+      caller_pat = [[\bparse_config\(]],
     },
     code = [[const [definitions, callers] = await gather(
   grep({ pattern: vars.def_pat, glob: '*.rs', limit: 5 }),
