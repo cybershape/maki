@@ -5,7 +5,7 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 maki.api.register_prompt_hint({
   slot = "tool_usage",
   content = table.concat({
-    "- Open a work scope (**scope_open** / **scope_close** / **scope_next**) whenever a sequential local subtask will span multiple turns or produce substantial intermediate output (exploratory reads, large diffs or logs, build/test/lint verification loops, debugging, temporary servers) and subsequent work only needs its conclusion, verification result, and side effects (`code_execution` only compacts one turn, whereas **scope_open** folds multi-turn history out). Reserve **task** strictly for independent parallel work.",
+    "- Open a work scope (**scope_open** / **scope_close** / **scope_next**) whenever a sequential local subtask will span multiple turns or produce substantial intermediate output (multi-file investigation, large diffs or logs, build/test/lint verification loops, debugging, temporary servers) and subsequent work will not need the raw file contents or full output (`code_execution` only compacts one turn, whereas **scope_open** folds multi-turn history out). If you are about to edit or inspect the same files next, keep reading and editing inside the same scope instead of closing early. Reserve **task** strictly for independent parallel work.",
     "- Call **scope_open** in parallel with your first tool calls in the same turn (no extra round-trip). If a routine check unexpectedly returns large output or expands into multi-step investigation or verification, call **scope_open** mid-task and continue from what you already know without redoing completed checks.",
   }, "\n"),
 })
@@ -16,11 +16,12 @@ maki.api.register_prompt_hint({
 })
 
 local OPEN_DESCRIPTION =
-  [[Open an inline work scope whenever a local subtask will span multiple turns or generate substantial intermediate output (exploratory reads, large diffs or logs, build/test/lint loops, debugging, temporary local servers), while subsequent work only needs its conclusion, verification result, and side effects.
+  [[Open an inline work scope whenever a local subtask will span multiple turns or generate substantial intermediate output (multi-file investigation, large diffs or logs, build/test/lint loops, debugging, temporary local servers), while subsequent work will not need the raw file contents or full outputs—only its conclusion, verification result, and side effects.
 
 While a scope is open:
 - You may call scope_open in the same turn alongside your first tool calls (no extra round-trip needed).
 - If a check unexpectedly produces large output or turns into multi-step investigation, open a scope mid-task and continue forward without repeating checks already done before scope_open.
+- If the next step will edit or closely inspect the same files you are reading, keep those edits inside this scope rather than closing early after read-only exploration.
 - You keep working in the same session across multiple turns until you call scope_close or scope_next.
 - Nesting scopes is NOT allowed and launching subagents (task) is NOT allowed.
 - Background bash/powershell commands (background: true) ARE allowed inside a scope, e.g. for a temporary dev server or watcher, and will be automatically stopped when the scope closes or advances.
@@ -31,7 +32,7 @@ local CLOSE_DESCRIPTION = [[Close the active inline work scope and return a conc
 Rules:
 - Must be called alone in its own turn after all inner tool calls are finished.
 - Any background bash/powershell commands started inside this scope will be automatically stopped, and their unread/late output will NOT enter the outer context.
-- Put EVERYTHING the outer task needs into `outcome`: conclusion, key findings, verification results, and ALL modified file paths or side effects.]]
+- Put EVERYTHING the outer task needs into `outcome`: conclusion, verification results, ALL modified file paths or side effects, and exact file paths, line ranges, and symbol names for anything the outer task will still edit or reference.]]
 
 local NEXT_DESCRIPTION =
   [[Close the active inline work scope with `outcome` and immediately open a sibling scope with `goal`.
@@ -39,7 +40,7 @@ local NEXT_DESCRIPTION =
 Rules:
 - Must be called alone in its own turn after all inner tool calls are finished.
 - Any background bash/powershell commands started inside the closing scope will be automatically stopped before starting the next scope.
-- `outcome` must capture all findings and modified file paths from the closing scope.]]
+- `outcome` must capture all findings, modified file paths, and exact file paths, line ranges, and symbol names needed by the next scope.]]
 
 local function outcome_buf(text)
   return ToolView.restore(text or "", BODY_VIEW)

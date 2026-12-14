@@ -8,8 +8,7 @@ pub const SCOPE_CLOSE_TOOL: &str = "scope_close";
 pub const SCOPE_NEXT_TOOL: &str = "scope_next";
 pub const TASK_TOOL: &str = "task";
 
-const SCOPE_CLOSED_HEADER: &str =
-    "[Work scope closed — already completed, do not call scope_close again]";
+const SCOPE_CLOSED_HEADER: &str = "[Work scope folded — you already completed these steps and closed this scope; intermediate tool calls were hidden to save context. Do not re-verify completed work or call scope_close again.]";
 const GOAL_KEY: &str = "goal";
 const OUTCOME_KEY: &str = "outcome";
 
@@ -539,7 +538,10 @@ mod tests {
         assert!(matches!(
             &compiled[2].content[0],
             ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
-                if tool_use_id == "c_open" && content.contains("API returns 200")
+                if tool_use_id == "c_open"
+                    && content.contains(SCOPE_CLOSED_HEADER)
+                    && content.contains("you already completed")
+                    && content.contains("API returns 200")
         ));
         assert_eq!(compiled[3], ctx_update);
         assert_eq!(compiled[4], outer_obs);
