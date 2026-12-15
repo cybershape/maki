@@ -10,16 +10,20 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `26916dcb99ee76e3ce7f4ac8390d3576e86a164e`
-  - **Commit date**: `Sun Dec 13 11:31:49 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `fix(ui): align the columns of provider quota lines`
+  - **Commit SHA**: `8df1519f8caf7209616d0eedd17de9e8bd5076a2`
+  - **Commit date**: `Mon Dec 14 18:20:55 2026 -0300`
+  - **Commit author**: `Thibault Saunier <tsaunier@igalia.com>`
+  - **Commit message**: `fix(providers): show the server's words for an error it says will not change`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `26916dcb`.
+> `upstream/main` has been synchronized through commit `8df1519f`.
+>
+> Both commits after `26916dcb` (`f221a36f`: `fix(providers): stop waiting out an error the server says will not change`, and `8df1519f`: `fix(providers): show the server's words for an error it says will not change`) were cherry-picked (`9055d375` and `cd24560e`). In `f221a36f`, `maki-agent/src/agent/streaming.rs` was resolved to use `e.backoff_kind()` while keeping this fork's wake-grace check (`retry.is_in_wake_grace()`) and `system_sleep_triggers_retry_and_announces` test, and golden files for removed/skipped providers (`deepseek`, `mistral`, `openrouter`, `regolo`, `requesty`, `synthetic`, `tensorx`) stayed deleted. In `8df1519f`, `maki-providers/src/error.rs` kept only `SPEND_CAP` alongside the fork's existing test constants.
+>
+> Previously, `upstream/main` was synchronized through commit `26916dcb`:
 >
 > The single commit after `ebe6ca2f` (`26916dcb`: `fix(ui): align the columns of provider quota lines`) was cherry-picked and adapted in `maki-ui/src/components/usage_modal.rs` to align `quota_lines` columns (`label`, `share`, `detail`, `reset`) with `QUOTA_GAP` while preserving `show_cost` gating on `$` details, the single-provider `PREFIX`-indented quota layout without `quota_block`, and `no usage endpoint for this provider` wording.
 >
