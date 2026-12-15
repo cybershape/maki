@@ -377,6 +377,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.compact_tools,
+            self.ui_config.clock_format,
         );
         self.main_chat().load_messages(display_msgs);
         let cost = self.state.cost;
@@ -412,6 +413,7 @@ impl App {
                 self.state.session.tool_outputs(),
                 &self.ui_config.tool_output_lines,
                 self.ui_config.compact_tools,
+                self.ui_config.clock_format,
             );
             // Plugin tasks are never routed through `chat_index`.
             if sa.plugin.is_none() {
