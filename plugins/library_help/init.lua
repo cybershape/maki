@@ -1,29 +1,88 @@
 local ToolView = require("maki.tool_view")
 local mcp_bindings = require("maki.mcp_bindings").libraries
 
-local function returns_lines(output_schema, type_fn, indent)
-  if type(output_schema) ~= "table" then
+local MAX_SCHEMA_DEPTH = 8
+local MAX_SCHEMA_NODES = 512
+
+local function local_ref(root, ref)
+  if type(ref) ~= "string" or (ref ~= "#" and ref:sub(1, 2) ~= "#/") then
     return nil
   end
-  local lines = { indent .. "Returns: " .. type_fn(output_schema) }
-  local props = output_schema.properties
-  if type(props) == "table" then
-    local names = {}
-    for k in pairs(props) do
-      names[#names + 1] = k
+  local target = root
+  for part in ref:gmatch("/([^/]*)") do
+    if type(target) ~= "table" then
+      return nil
     end
-    table.sort(names)
-    for _, k in ipairs(names) do
-      local prop = props[k]
-      local pdesc = type(prop) == "table" and prop.description or nil
-      if pdesc and #pdesc > 0 then
-        lines[#lines + 1] = string.format("%s- %s (%s): %s", indent, k, type_fn(prop), pdesc)
-      else
-        lines[#lines + 1] = string.format("%s- %s (%s)", indent, k, type_fn(prop))
+    local key = part:gsub("~1", "/"):gsub("~0", "~")
+    local index = tonumber(key)
+    target = target[key] or (index and target[index + 1])
+  end
+  return target
+end
+
+local function sorted_names(properties)
+  local names = {}
+  for name in pairs(properties) do
+    table.insert(names, name)
+  end
+  table.sort(names)
+  return names
+end
+
+local function expand_output(root)
+  local active = {}
+  local remaining = MAX_SCHEMA_NODES
+  local truncated = false
+  local function expand(schema, depth)
+    if remaining == 0 then
+      truncated = true
+      return nil
+    end
+    remaining -= 1
+    if type(schema) ~= "table" then
+      return {}
+    end
+    local node = { type = schema.type, description = schema.description }
+    if active[schema] or depth >= MAX_SCHEMA_DEPTH then
+      return node
+    end
+    active[schema] = true
+    local target = local_ref(root, schema["$ref"])
+    if type(target) == "table" then
+      node = expand(target, depth + 1) or node
+      node.description = schema.description or node.description
+    end
+    if type(schema.required) == "table" then
+      node.required = schema.required
+    end
+    if type(schema.properties) == "table" then
+      node.properties = node.properties or {}
+      for _, name in ipairs(sorted_names(schema.properties)) do
+        local child = expand(schema.properties[name], depth + 1)
+        if not child then
+          break
+        end
+        node.properties[name] = child
       end
     end
+    if type(schema.items) == "table" then
+      node.items = expand(schema.items, depth + 1)
+    end
+    local variants = schema.anyOf or schema.oneOf
+    if type(variants) == "table" then
+      node.anyOf = {}
+      for i, variant in ipairs(variants) do
+        node.anyOf[i] = expand(variant, depth + 1)
+        if not node.anyOf[i] then
+          break
+        end
+      end
+    end
+    active[schema] = nil
+    return node
   end
-  return lines
+  local output = expand(root, 0)
+  return output, truncated
 end
 
 local JS_TYPES = {
@@ -62,6 +121,36 @@ local function js_type(prop)
     return "any[]"
   end
   return JS_TYPES[t] or "any"
+end
+
+local function append_returns(lines, schema, indent)
+  local function append_child(child, name)
+    local desc = child.description
+    local described = type(desc) == "string" and #desc > 0
+    local child_indent = indent
+    if name or described then
+      local label = js_type(child)
+      if name then
+        local required = schema.required and table.find(schema.required, name)
+        label = string.format("%s (%s%s)", name, label, required and ", required" or "")
+      end
+      table.insert(lines, indent .. "- " .. label .. (described and ": " .. desc or ""))
+      child_indent = indent .. "  "
+    end
+    append_returns(lines, child, child_indent)
+  end
+
+  if schema.properties then
+    for _, name in ipairs(sorted_names(schema.properties)) do
+      append_child(schema.properties[name], name)
+    end
+  end
+  for _, variant in ipairs(schema.anyOf or {}) do
+    append_child(variant)
+  end
+  if schema.items then
+    append_child(schema.items)
+  end
 end
 
 local function format_js_doc(name, desc, schema, output_schema)
@@ -107,7 +196,12 @@ local function format_js_doc(name, desc, schema, output_schema)
   end
 
   local sig_args_str = #sig_lines > 0 and ("{\n" .. table.concat(sig_lines, "\n") .. "\n}") or ""
-  local ret_type = output_schema and ("Promise<" .. js_type(output_schema) .. ">") or "Promise<string>"
+  local output, truncated
+  if type(output_schema) == "table" then
+    output, truncated = expand_output(output_schema)
+  end
+  local return_type = output and js_type(output) or "string"
+  local ret_type = "Promise<" .. return_type .. ">"
   local doc_lines = {
     string.format("async function %s(%s): %s", name, sig_args_str, ret_type),
   }
@@ -135,11 +229,12 @@ local function format_js_doc(name, desc, schema, output_schema)
       end
     end
   end
-  local returns = returns_lines(output_schema, js_type, "")
-  if returns then
+  if output then
     table.insert(doc_lines, "")
-    for _, line in ipairs(returns) do
-      table.insert(doc_lines, line)
+    table.insert(doc_lines, "Returns: " .. return_type)
+    append_returns(doc_lines, output, "")
+    if truncated then
+      table.insert(doc_lines, "[Output schema truncated]")
     end
   end
   return table.concat(doc_lines, "\n")

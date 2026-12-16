@@ -1179,6 +1179,133 @@ fn library_help_renders_output_schema_returns() {
     );
 }
 
+fn output_schema_help(output: serde_json::Value) -> String {
+    let (reg, _host) = setup_global();
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(echo_session_with_output(
+            &[(OUTPUT_SCHEMA_TOOL, serde_json::json!({ "type": "object" }))],
+            Some(output),
+        ));
+    });
+    run_tool(
+        &reg,
+        &ctx,
+        "library_help",
+        serde_json::json!({ "library_name": "srv", "function_name": "get_data" }),
+    )
+    .expect("library_help should render the output schema")
+}
+
+#[test_case::test_case("anyOf" ; "any_of")]
+#[test_case::test_case("oneOf" ; "one_of")]
+fn library_help_expands_nullable_array_items(union: &str) {
+    let out = output_schema_help(serde_json::json!({
+        (union): [
+            { "type": "null" },
+            {
+                "type": "array",
+                "description": "Matching rows",
+                "items": {
+                    "type": "object",
+                    "required": ["score"],
+                    "properties": {
+                        "score": { "type": "number", "description": "Relevance" },
+                        "author": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": ["string", "null"], "description": "Display name" }
+                            }
+                        }
+                    }
+                }
+            }
+        ]
+    }));
+    assert!(out.contains("Promise<null | object[]>"), "got: {out}");
+    assert!(
+        out.ends_with(concat!(
+            "Returns: null | object[]\n",
+            "- object[]: Matching rows\n",
+            "  - author (object)\n",
+            "    - name (string | null): Display name\n",
+            "  - score (number, required): Relevance"
+        )),
+        "got: {out}"
+    );
+}
+
+#[test]
+fn library_help_expands_shared_refs_and_stops_at_cycles() {
+    let out = output_schema_help(serde_json::json!({
+        "type": "object",
+        "$defs": {
+            "dir/node": {
+                "type": "object",
+                "description": "Entry",
+                "properties": {
+                    "id": { "type": "integer", "description": "Entry ID" },
+                    "next": { "$ref": "#/$defs/dir~1node" }
+                }
+            }
+        },
+        "properties": {
+            "first": { "$ref": "#/$defs/dir~1node", "description": "Head" },
+            "rest": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "array", "items": { "$ref": "#/$defs/dir~1node" } }
+                ]
+            }
+        }
+    }));
+    assert!(
+        out.contains("- first (object): Head\n  - id (number): Entry ID"),
+        "got: {out}"
+    );
+    assert!(
+        out.contains("- rest (null | object[])\n  - object: Entry\n    - id (number): Entry ID"),
+        "got: {out}"
+    );
+    assert_eq!(out.matches("- next (object)").count(), 2, "got: {out}");
+}
+
+#[test]
+fn library_help_bounds_repeated_output_references() {
+    let fields = (0..32)
+        .map(|i| (format!("value{i}"), serde_json::json!({ "type": "string" })))
+        .collect::<serde_json::Map<_, _>>();
+    let references = (0..32)
+        .map(|i| {
+            (
+                format!("row{i}"),
+                serde_json::json!({ "$ref": "#/$defs/row" }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let out = output_schema_help(serde_json::json!({
+        "type": "object",
+        "$defs": { "row": { "type": "object", "properties": fields } },
+        "properties": references
+    }));
+    assert!(
+        out.contains("- row0 (object)\n  - value0 (string)"),
+        "got: {out}"
+    );
+    assert!(!out.contains("- row9 (object)"), "got: {out}");
+    assert!(out.ends_with("[Output schema truncated]"), "got: {out}");
+}
+
+#[test]
+fn library_help_limits_nested_output_depth() {
+    let mut schema = serde_json::json!({ "type": "string", "description": "Deep leaf" });
+    for _ in 0..12 {
+        schema = serde_json::json!({ "type": "object", "properties": { "child": schema } });
+    }
+    let out = output_schema_help(schema);
+    assert_eq!(out.matches("- child (object)").count(), 8, "got: {out}");
+    assert!(!out.contains("Deep leaf"), "got: {out}");
+}
+
 #[test]
 fn library_help_without_output_schema_returns_string() {
     let (reg, _host) = setup_global();
