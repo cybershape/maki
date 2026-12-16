@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::fmt::Write;
+use std::fmt::{self, Write};
+use std::iter;
 use std::ops::AddAssign;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -141,12 +142,24 @@ pub struct InstructionBlock {
     pub content: String,
 }
 
+impl fmt::Display for InstructionBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Instructions from: {}\n{}", self.path, self.content)
+    }
+}
+
+impl InstructionBlock {
+    fn observation(&self) -> Message {
+        Message {
+            instruction_path: Some(self.path.clone()),
+            ..Message::observation(self.to_string())
+        }
+    }
+}
+
 fn append_instructions(out: &mut String, blocks: &[InstructionBlock]) {
     for block in blocks {
-        out.push_str("\n\n---\nInstructions from: ");
-        out.push_str(&block.path);
-        out.push('\n');
-        out.push_str(&block.content);
+        let _ = write!(out, "\n\n---\n{block}");
     }
 }
 
@@ -413,12 +426,16 @@ impl ToolOutput {
         }
     }
 
-    pub fn as_text(&self) -> String {
-        let mut out = match self {
+    fn result_text(&self) -> String {
+        match self {
             Self::Diff { summary, .. } => summary.clone(),
             Self::TodoList(_) => "ok".into(),
             _ => self.as_display_text(),
-        };
+        }
+    }
+
+    pub fn as_text(&self) -> String {
+        let mut out = self.result_text();
         if let Some(blocks) = self.instructions() {
             append_instructions(&mut out, blocks);
         }
@@ -599,7 +616,8 @@ impl ToolDoneEvent {
     }
 }
 
-pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
+pub fn tool_results(results: Vec<ToolDoneEvent>) -> impl Iterator<Item = Message> {
+    let mut instructions = Vec::new();
     let mut content = Vec::with_capacity(results.len());
     let mut images = Vec::new();
     let mut receipts = Vec::new();
@@ -607,9 +625,12 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
         if r.backgrounded {
             receipts.push(r.id.clone());
         }
+        if let Some(blocks) = r.output.instructions() {
+            instructions.extend(blocks.iter().map(InstructionBlock::observation));
+        }
         content.push(ContentBlock::ToolResult {
             tool_use_id: r.id,
-            content: r.output.as_text(),
+            content: r.output.result_text(),
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
@@ -622,12 +643,13 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
     content.extend(images);
-    Message {
+    iter::once(Message {
         role: Role::User,
         content,
         receipts,
         ..Default::default()
-    }
+    })
+    .chain(instructions)
 }
 
 /// Why a run ended. The provider's `StopReason` describes one turn, this
@@ -1768,7 +1790,9 @@ mod tests {
                 written_path: None,
                 backgrounded: false,
             },
-        ]);
+        ])
+        .next()
+        .unwrap();
         assert!(matches!(msg.role, Role::User));
         assert_eq!(msg.content.len(), 2);
         assert_eq!(msg.receipts, ["t1"]);
@@ -1804,7 +1828,9 @@ mod tests {
             done("t1", image("aGVsbG8=")),
             done("t2", ToolOutput::Plain("ok".into())),
             done("t3", image("aW1n")),
-        ]);
+        ])
+        .next()
+        .unwrap();
         assert_eq!(msg.content.len(), 5);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")

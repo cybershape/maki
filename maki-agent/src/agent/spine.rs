@@ -9,6 +9,8 @@ pub const SCOPE_NEXT_TOOL: &str = "scope_next";
 pub const TASK_TOOL: &str = "task";
 
 const SCOPE_CLOSED_HEADER: &str = "[Work scope folded — you already completed these steps and closed this scope; intermediate tool calls were hidden to save context. Do not re-verify completed work or call scope_close again.]";
+const SCOPE_INPUT: &str = "[The preceding input arrived during the folded scope. Apply it in order and avoid repeating completed work.]";
+const SCOPE_EFFORT: &str = "[Reasoning setting changed during the folded scope.]";
 const GOAL_KEY: &str = "goal";
 const OUTCOME_KEY: &str = "outcome";
 
@@ -227,9 +229,8 @@ impl SpineState {
     /// - Messages outside closed scopes pass through unchanged (preserving KV cache prefixes).
     /// - Each closed scope `[open_msg_idx .. span_end_exclusive]` collapses into a synthetic
     ///   `scope_open` + `ToolResult` pair containing only `goal` and `outcome`.
-    /// - `ContextUpdate` messages and outer `Observation`s inside a closed span are hoisted
-    ///   immediately after the collapsed pair so `History::told()` and outer background task
-    ///   results are never lost.
+    /// - Replay earlier inputs, context updates, outer notifications and reasoning changes
+    ///   in their original order after the pair. The stored transcript stays untouched.
     pub fn compile_for_model(&self, messages: &[Message]) -> Vec<Message> {
         if self.closed.is_empty() {
             return messages.to_vec();
@@ -243,18 +244,11 @@ impl SpineState {
                 push_with_stripped_next_thinking(&mut compiled, slice, cursor, closed_idx, self);
             }
             let span = &messages[scope.open_msg_idx..scope.span_end_exclusive];
-            let hoisted = collect_hoisted(span);
-            let effort_blocks = collect_latest_reasoning_effort(span);
-            let (call_msg, mut result_msg) =
+            let (call_msg, result_msg) =
                 collapsed_pair(&scope.open_call_id, &scope.goal, &scope.outcome);
-            if !effort_blocks.is_empty() {
-                let mut content = effort_blocks;
-                content.extend(result_msg.content);
-                result_msg.content = content;
-            }
             compiled.push(call_msg);
             compiled.push(result_msg);
-            compiled.extend(hoisted);
+            compiled.extend(collect_hoisted(span));
             cursor = scope.span_end_exclusive;
         }
 
@@ -343,6 +337,23 @@ fn collect_receipts(messages: &[Message]) -> Vec<String> {
     out
 }
 
+fn is_scope_input(msg: &Message) -> bool {
+    if msg.role != Role::User || msg.is_from_host() || msg.display_text.as_deref() == Some("") {
+        return false;
+    }
+    let mut content = msg.content.as_slice();
+    if let [ContentBlock::ReasoningEffort { .. }, rest @ ..] = content {
+        content = rest;
+    }
+    !content.is_empty()
+        && content.iter().all(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::Image { .. }
+            )
+        })
+}
+
 fn collect_hoisted(span: &[Message]) -> Vec<Message> {
     let inner_receipts: HashSet<&str> = span
         .iter()
@@ -350,6 +361,14 @@ fn collect_hoisted(span: &[Message]) -> Vec<Message> {
         .collect();
     let mut hoisted = Vec::new();
     for msg in span {
+        if is_scope_input(msg) {
+            let mut input = msg.clone();
+            input.content.push(ContentBlock::Text {
+                text: SCOPE_INPUT.into(),
+            });
+            hoisted.push(input);
+            continue;
+        }
         if msg.is_context_update() {
             hoisted.push(msg.clone());
             continue;
@@ -360,25 +379,18 @@ fn collect_hoisted(span: &[Message]) -> Vec<Message> {
                 .is_some_and(|settled| inner_receipts.contains(settled.task.as_str()));
             if !belongs_to_inner {
                 hoisted.push(msg.clone());
+                continue;
             }
+        }
+        if let Some(block @ ContentBlock::ReasoningEffort { frame, .. }) = msg.content.first()
+            && msg.reasoning_effort(*frame).is_some()
+        {
+            let mut update = Message::synthetic(SCOPE_EFFORT.into());
+            update.content.insert(0, block.clone());
+            hoisted.push(update);
         }
     }
     hoisted
-}
-
-fn collect_latest_reasoning_effort(span: &[Message]) -> Vec<ContentBlock> {
-    let mut by_frame: Vec<ContentBlock> = Vec::new();
-    for msg in span {
-        for block in &msg.content {
-            if let ContentBlock::ReasoningEffort { frame, .. } = block {
-                by_frame.retain(
-                    |b| !matches!(b, ContentBlock::ReasoningEffort { frame: f, .. } if f == frame),
-                );
-                by_frame.push(block.clone());
-            }
-        }
-    }
-    by_frame
 }
 
 fn collapsed_pair(call_id: &str, goal: &str, outcome: &str) -> (Message, Message) {
@@ -403,7 +415,8 @@ fn collapsed_pair(call_id: &str, goal: &str, outcome: &str) -> (Message, Message
 fn estimate_saved_tokens(span: &[Message], call_id: &str, goal: &str, outcome: &str) -> u32 {
     let raw = estimate_message_tokens(span);
     let (a, u) = collapsed_pair(call_id, goal, outcome);
-    let compact = estimate_message_tokens(&[a, u]);
+    let compact = estimate_message_tokens(&[a, u])
+        .saturating_add(estimate_message_tokens(&collect_hoisted(span)));
     raw.saturating_sub(compact)
 }
 

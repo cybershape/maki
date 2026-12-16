@@ -704,6 +704,7 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
     pub display_text: Option<String>,
     pub kind: MessageKind,
+    pub instruction_path: Option<String>,
     /// Calls whose results here are background receipts: each moved, and a
     /// later notice [`settles`](Self::settles) it.
     pub receipts: Vec<String>,
@@ -731,6 +732,8 @@ struct RawMessage {
     kind: Option<RawKind>,
     #[serde(default)]
     facts: Option<Arc<FactsUpdate>>,
+    #[serde(default)]
+    instruction_path: Option<String>,
     #[serde(default)]
     receipts: Vec<String>,
     #[serde(default, deserialize_with = "settles_or_none")]
@@ -790,6 +793,7 @@ impl TryFrom<RawMessage> for Message {
             content: raw.content,
             display_text: raw.display_text,
             kind,
+            instruction_path: raw.instruction_path,
             receipts: raw.receipts,
             answers: raw
                 .settles
@@ -810,6 +814,7 @@ impl Serialize for Message {
             + usize::from(self.display_text.is_some())
             + usize::from(!self.kind.is_turn())
             + usize::from(facts.is_some())
+            + usize::from(self.instruction_path.is_some())
             + usize::from(!self.receipts.is_empty())
             + usize::from(self.answers.is_some())
             + usize::from(self.markdown)
@@ -825,6 +830,9 @@ impl Serialize for Message {
         }
         if let Some(facts) = facts {
             state.serialize_field("facts", facts)?;
+        }
+        if let Some(path) = &self.instruction_path {
+            state.serialize_field("instruction_path", path)?;
         }
         if !self.receipts.is_empty() {
             state.serialize_field("receipts", &self.receipts)?;
@@ -877,6 +885,7 @@ impl Message {
             content: _,
             display_text,
             kind,
+            instruction_path,
             receipts,
             answers,
             markdown,
@@ -887,6 +896,7 @@ impl Message {
             content,
             display_text: display_text.clone(),
             kind: kind.clone(),
+            instruction_path: instruction_path.clone(),
             receipts: receipts.clone(),
             answers: answers.clone(),
             markdown: *markdown,

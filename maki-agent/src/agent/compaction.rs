@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::slice;
 use std::time::{Duration, Instant};
 
 use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
-    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role, TaskAnswer,
+    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
+    TaskAnswer, estimate_message_tokens,
 };
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
@@ -29,7 +31,7 @@ use crate::{
     AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
 };
 
-const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If the summary lists running sub-tasks or background tasks, keep track of them and wait for or coordinate with them rather than duplicating their work. If you learned important project context during this session, consider saving it to memory before it's lost.";
+const CONTINUE_AFTER_COMPACT: &str = "Continue unfinished work from the summary, respecting the user's latest instructions and constraints. Ask for clarification if you are unsure how to proceed. If the summary lists running sub-tasks or background tasks, keep track of them and wait for or coordinate with them rather than duplicating their work. If you learned important project context during this session, consider saving it to memory before it's lost.";
 const ACTIVE_TASKS_HEADER: &str = "Active or unsettled sub-tasks and background tasks at the time of compaction (MUST be listed in the summary with each task's assignment and current progress):";
 const TASK_TOOL: &str = "task";
 const TASK_STOP_TOOL: &str = "task_stop";
@@ -44,6 +46,8 @@ const MAX_TASK_TEXT_BYTES: usize = 200;
 const MAX_RECEIPT_TEXT_BYTES: usize = 240;
 const MAX_BATCH_CHILD_BYTES: usize = 60;
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
+const INSTRUCTION_WINDOW_PERCENT: u32 = 10;
+const OMITTED_INSTRUCTIONS: &str = "Some subdirectory instructions did not fit after compaction. Before editing, read the target files again to load applicable directory instructions.";
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
 /// cheap ones, so one giant MCP dump could sit in the protected tail and blow
@@ -708,6 +712,7 @@ fn rebuild_history(
     history: &[Message],
     summarized: usize,
     post_compaction_instructions: Option<&str>,
+    mut instruction_budget: u32,
 ) -> (Vec<Message>, usize) {
     let carried_at = history.get(summarized).and_then(|m| m.created_at);
     let stamp = |msg: Message| {
@@ -726,8 +731,34 @@ fn rebuild_history(
         normalize(post_compaction_instructions)
             .map(|text| stamp(Message::synthetic(text.to_owned()))),
     );
+    let (prefix, tail) = history.split_at(summarized);
+    let mut seen: HashSet<_> = tail
+        .iter()
+        .filter_map(|m| m.instruction_path.as_deref())
+        .collect();
+    let start = new_history.len();
+    let mut omitted = false;
+    for message in prefix.iter().rev().filter(|m| m.is_observation()) {
+        let Some(path) = message.instruction_path.as_deref() else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        let tokens = estimate_message_tokens(slice::from_ref(message));
+        if tokens <= instruction_budget {
+            instruction_budget -= tokens;
+            new_history.push(stamp(message.clone()));
+        } else {
+            omitted = true;
+        }
+    }
+    new_history[start..].reverse();
+    if omitted {
+        new_history.push(stamp(Message::observation(OMITTED_INSTRUCTIONS.into())));
+    }
     let summary_len = new_history.len();
-    new_history.extend_from_slice(&history[summarized..]);
+    new_history.extend_from_slice(tail);
     (new_history, summary_len)
 }
 
@@ -770,6 +801,7 @@ fn finish_compact(
         history.as_slice(),
         summarized,
         config.post_compaction_instructions.as_deref(),
+        percent_of(hooks.model.context_window, INSTRUCTION_WINDOW_PERCENT),
     );
     history.restart(new_history);
 
@@ -1135,12 +1167,57 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+    use crate::agent::LoadedInstructions;
     use crate::agent::frame::RunContext;
     use crate::agent::hook::testing::script;
     use crate::cancel::CancelToken;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
+    use std::path::Path;
+
+    #[tokio::test]
+    async fn compact_keeps_recent_rules_once_and_releases_evicted_paths() {
+        const ROOT: &str = "AGENTS.md";
+        const OLD: &str = "old/AGENTS.md";
+        const RECENT: &str = "recent/AGENTS.md";
+        const TAIL: &str = "tail/AGENTS.md";
+        let rule = |path: &str| Message {
+            instruction_path: Some(path.into()),
+            ..Message::observation(path.into())
+        };
+        let history = [rule(OLD), rule(RECENT), rule(TAIL), rule(TAIL)];
+        let roots = LoadedInstructions::new();
+        roots.contains_or_insert(ROOT.into());
+        assert!(roots.for_history(&history).contains(Path::new(OLD)));
+        let summary = || text_response(StopReason::EndTurn).message;
+        let budget = estimate_message_tokens(&history[1..2]);
+        let (rebuilt, count) = rebuild_history(summary(), &history, 3, None, budget);
+        assert_eq!(rebuilt.len() - count, 1);
+        assert_eq!(
+            rebuilt[count - 1].first_text_content(),
+            Some(OMITTED_INSTRUCTIONS)
+        );
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(rebuilt);
+        summarize_history(&provider, &mut history, 0, None).await;
+        let again = history.as_slice();
+        assert!(
+            !again
+                .iter()
+                .any(|m| m.first_text_content() == Some(OMITTED_INSTRUCTIONS))
+        );
+        let paths: Vec<_> = again
+            .iter()
+            .filter_map(|m| m.instruction_path.as_deref())
+            .collect();
+        assert_eq!(paths, [RECENT, TAIL]);
+        let loaded = roots.for_history(again);
+        assert!(!loaded.contains(Path::new(OLD)));
+        for path in [ROOT, RECENT, TAIL] {
+            assert!(loaded.contains(Path::new(path)));
+        }
+    }
 
     #[test]
     fn rebuild_history_keeps_timestamps_monotonic_at_the_join() {
@@ -1178,7 +1255,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (rebuilt, summary_len) = rebuild_history(summary, &history, 1, None);
+        let (rebuilt, summary_len) = rebuild_history(summary, &history, 1, None, 0);
         assert_eq!(
             summary_len, 2,
             "a prompt and its summary head the transcript"

@@ -25,14 +25,14 @@ While a scope is open:
 - You keep working in the same session across multiple turns until you call scope_close or scope_next.
 - Nesting scopes is NOT allowed and launching subagents (task) is NOT allowed.
 - Background bash/powershell commands (background: true) ARE allowed inside a scope, e.g. for a temporary dev server or watcher, and will be automatically stopped when the scope closes or advances.
-- When you close or advance the scope, all intermediate tool calls, outputs, and uncollected background output inside it are folded out of your model context; ONLY the text you pass as `outcome` returns to the outer task.]]
+- Closing or advancing hides intermediate tool calls, their results and uncollected background output. The outer task receives `outcome` and the original user inputs, attachments and parent interventions in order.]]
 
 local CLOSE_DESCRIPTION = [[Close the active inline work scope and return a concise `outcome` to the outer task.
 
 Rules:
 - Must be called alone in its own turn after all inner tool calls are finished.
 - Any background bash/powershell commands started inside this scope will be automatically stopped, and their unread/late output will NOT enter the outer context.
-- Put EVERYTHING the outer task needs into `outcome`: conclusion, verification results, ALL modified file paths or side effects, and exact file paths, line ranges, and symbol names for anything the outer task will still edit or reference.]]
+- Include the conclusion, verification results, all modified file paths or side effects, and exact file paths, line ranges, and symbol names for anything the outer task will still edit or reference. User inputs and parent interventions are preserved automatically.]]
 
 local NEXT_DESCRIPTION =
   [[Close the active inline work scope with `outcome` and immediately open a sibling scope with `goal`.
@@ -40,7 +40,7 @@ local NEXT_DESCRIPTION =
 Rules:
 - Must be called alone in its own turn after all inner tool calls are finished.
 - Any background bash/powershell commands started inside the closing scope will be automatically stopped before starting the next scope.
-- `outcome` must capture all findings, modified file paths, and exact file paths, line ranges, and symbol names needed by the next scope.]]
+- `outcome` must capture all findings, modified file paths, and exact file paths, line ranges, and symbol names needed by the next scope. User inputs and parent interventions are preserved automatically.]]
 
 local function outcome_buf(text)
   return ToolView.restore(text or "", BODY_VIEW)
@@ -85,7 +85,7 @@ maki.api.register_tool({
     end
     return {
       llm_output = string.format(
-        "Opened work scope: %s. Any background bash/powershell started here will be stopped automatically when this scope closes; only your `outcome` returns to the outer context.",
+        "Opened work scope: %s. Any background bash/powershell started here will be stopped automatically when this scope closes. User inputs and parent interventions return alongside your `outcome`.",
         goal
       ),
       state = { goal = goal },

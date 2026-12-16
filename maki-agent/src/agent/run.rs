@@ -203,6 +203,7 @@ pub struct Agent<'h> {
     num_turns: u32,
     recent_calls: RecentCalls,
     auto_compact: bool,
+    root_instructions: LoadedInstructions,
     loaded_instructions: LoadedInstructions,
     instruction_files: Arc<Vec<String>>,
     rollback_len: usize,
@@ -267,6 +268,7 @@ impl<'h> Agent<'h> {
             num_turns: 0,
             recent_calls: RecentCalls::new(&[]),
             auto_compact: compaction::auto_compact_enabled(),
+            root_instructions: LoadedInstructions::new(),
             loaded_instructions: LoadedInstructions::new(),
             instruction_files: Arc::default(),
             rollback_len: 0,
@@ -342,7 +344,7 @@ impl<'h> Agent<'h> {
         loaded: LoadedInstructions,
         files: Arc<Vec<String>>,
     ) -> Self {
-        self.loaded_instructions = loaded;
+        self.root_instructions = loaded;
         self.instruction_files = files;
         self
     }
@@ -477,6 +479,7 @@ impl<'h> Agent<'h> {
     }
 
     fn begin(&mut self, opts: RequestOptions) {
+        self.loaded_instructions = self.root_instructions.for_history(self.history.as_slice());
         self.rollback_len = self.history.len();
         self.carry_from = self.history.len();
         self.stop_continuations = 0;
@@ -1358,6 +1361,7 @@ impl<'h> Agent<'h> {
             loaded_instructions: self.loaded_instructions.clone(),
             instruction_files: self.instruction_files.clone(),
             call_instructions: CallInstructions::default(),
+            in_work_scope: false,
             call: None,
             mailbox: self.mailbox.clone(),
             cancel: self.cancel.clone(),
@@ -1523,6 +1527,7 @@ impl<'h> Agent<'h> {
             &self.ledger,
         )
         .await?;
+        self.loaded_instructions = self.root_instructions.for_history(self.history.as_slice());
         let carry_from = self.history.len() - carried;
         self.rollback_len = carry_from;
         self.carry_from = carry_from;
@@ -1729,8 +1734,8 @@ mod tests {
     use maki_providers::{
         ContentBlock, Effort, FastPricing, ImageMediaType, Message, Model, ModelPricing,
         ProviderEvent, RequestOptions, ResolvedAuth, ResponsesProvider, Role, StopReason,
-        StreamResponse, ThinkingConfig, ThinkingSupport, Timeouts, TokenUsage,
-        adapt_images_for_model,
+        StreamResponse, TaskAnswer, TaskEnd, TaskSettled, ThinkingConfig, ThinkingSupport,
+        Timeouts, TokenUsage, adapt_images_for_model,
     };
     use maki_storage::StateDir;
     use maki_storage::frame::{FactsUpdate, PlanChange};
@@ -1756,8 +1761,8 @@ mod tests {
     use crate::template::Vars;
     use crate::tools::RequestTools;
     use crate::tools::{
-        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError, Tool,
-        ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
+        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
+        TODOWRITE_TOOL_NAME, Tool, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
     };
     use crate::{EarlierInput, Envelope, ToolOutput};
 
@@ -2292,21 +2297,34 @@ mod tests {
         }
     }
 
+    const RESPONSES_DONE: Canned = Canned::sse(concat!(
+        "event: response.output_text.delta\ndata: {\"delta\":\"done\"}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
+    ));
+
+    fn responses_provider(url: String) -> ResponsesProvider {
+        let auth = ResolvedAuth::bearer("responses", "test-key")
+            .unwrap()
+            .with_base_url(Some(url));
+        ResponsesProvider::new(
+            "responses".into(),
+            None,
+            Arc::new(Mutex::new(auth)),
+            Timeouts::default(),
+        )
+    }
+
     #[tokio::test]
     async fn responses_effort_updates_preserve_the_wire_prefix_across_restore() {
-        const ANSWER: &str = concat!(
-            "event: response.output_text.delta\ndata: {\"delta\":\"done\"}\n\n",
-            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
-        );
         const SCRIPT: &[Canned] = &[
-            Canned::sse(ANSWER),
+            RESPONSES_DONE,
             Canned::json(503, r#"{"error":{"message":"temporarily unavailable"}}"#),
-            Canned::sse(ANSWER),
-            Canned::sse(ANSWER),
-            Canned::sse(ANSWER),
-            Canned::sse(ANSWER),
-            Canned::sse(ANSWER),
-            Canned::sse(ANSWER),
+            RESPONSES_DONE,
+            RESPONSES_DONE,
+            RESPONSES_DONE,
+            RESPONSES_DONE,
+            RESPONSES_DONE,
+            RESPONSES_DONE,
         ];
         const MODEL: &str = "responses/proxy/GpT-6.2-sol";
         const OLDER_MODEL: &str = "responses/gpt-6.1-sol";
@@ -2321,15 +2339,7 @@ mod tests {
         ];
 
         let (url, recorded) = serve(SCRIPT);
-        let auth = ResolvedAuth::bearer("responses", "test-key")
-            .unwrap()
-            .with_base_url(Some(url));
-        let provider: Arc<dyn Provider> = Arc::new(ResponsesProvider::new(
-            "responses".into(),
-            None,
-            Arc::new(Mutex::new(auth)),
-            Timeouts::default(),
-        ));
+        let provider: Arc<dyn Provider> = Arc::new(responses_provider(url));
         let mut history = History::new(Vec::new());
         let mut before_raise = 0;
         let temp = tempfile::tempdir().unwrap();
@@ -6077,15 +6087,14 @@ mod tests {
         let mut crossing = tool_call_response("glob", "t1");
         crossing.usage.input = u64::from(DEFER_GAUGE);
         let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                crossing,
-                tool_call_response("glob", "t2"),
-                summary_response(),
-                text_response(StopReason::EndTurn),
-            ]),
-            &mut history,
-        );
+        let provider = MockProvider::new(vec![
+            crossing,
+            tool_call_response("glob", "t2"),
+            summary_response(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
         agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
         agent.auto_compact = true;
         script(
@@ -6115,14 +6124,21 @@ mod tests {
             0,
             "nothing pins the nudge past the save turn"
         );
-        let continue_text = compaction::continue_message(None);
-        assert!(
-            agent
-                .history
-                .as_slice()
-                .iter()
-                .any(|m| m.first_text_content() == Some(continue_text.as_str())),
-            "the model is told to go on after the compaction"
+        let requests = requests.lock().unwrap();
+        let [_, _, summary, resumed] = requests.as_slice() else {
+            panic!("expected two work turns, a summary and a continuation");
+        };
+        for request in [summary, resumed] {
+            let prompt = request.messages.last().unwrap().to_string();
+            assert!(!request.system.contains(TODOWRITE_TOOL_NAME));
+            assert!(!prompt.contains(TODOWRITE_TOOL_NAME));
+            assert!(!request.tools.to_string().contains(TODOWRITE_TOOL_NAME));
+        }
+        let continuation: Message =
+            serde_json::from_value(resumed.messages.last().unwrap().clone()).unwrap();
+        assert_eq!(
+            continuation.first_text_content(),
+            Some(compaction::continue_message(None).as_str())
         );
     }
 
@@ -6703,6 +6719,143 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test_case(crate::SCOPE_CLOSE_TOOL ; "close")]
+    #[test_case(crate::SCOPE_NEXT_TOOL ; "advance")]
+    #[tokio::test]
+    async fn folded_scope_replays_inputs_and_effort_on_the_responses_wire(boundary: &str) {
+        const SCRIPT: &[Canned] = &[RESPONSES_DONE; 2];
+        const INNER: &str = "inner-task";
+        const HIDDEN: &str = "private tool output";
+        const ATTACHED: &str = "YWJj";
+        const IMAGE_ONLY: &str = "ZGVm";
+        const TOOL_IMAGE: &str = "Z2hp";
+        let model = Model::from_spec("responses/gpt-6.2-sol").unwrap();
+        let first = MakiId::generate();
+        let second = MakiId::generate();
+        let with_effort = |mut message: Message, frame, effort| {
+            message
+                .content
+                .insert(0, ContentBlock::ReasoningEffort { frame, effort });
+            message
+        };
+        let result = |id: &str, text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result(id, text, false)],
+            ..Default::default()
+        };
+        let mut inner = result(INNER, HIDDEN);
+        inner.receipts.push(INNER.into());
+        inner.content.push(ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, TOOL_IMAGE.into()),
+        });
+        let wake = Message {
+            answers: Some(TaskAnswer::Settles(TaskSettled {
+                task: INNER.into(),
+                end: TaskEnd::Finished,
+            })),
+            ..Message::observation(HIDDEN.into())
+        };
+        let inputs = [
+            Message::user("use red".into()),
+            with_effort(
+                interrupt_message(
+                    "use green".into(),
+                    image_input(ATTACHED).images,
+                    InputSource::Tui,
+                ),
+                first,
+                Effort::High,
+            ),
+            interrupt_message("use blue".into(), Vec::new(), InputSource::Tui),
+            interrupt_message("keep the tests".into(), Vec::new(), InputSource::Plugin),
+            with_effort(
+                Message::user_with_images(String::new(), image_input(IMAGE_ONLY).images),
+                second,
+                Effort::Medium,
+            ),
+        ];
+        let mut messages = vec![
+            Message::user("prefix".into()),
+            scope_tool_call("open", crate::SCOPE_OPEN_TOOL, json!({"goal":"palette"}), 0).message,
+            result("open", HIDDEN),
+            scope_tool_call(INNER, "bash", json!({}), 0).message,
+            inner,
+            Message::synthetic(HIDDEN.into()),
+        ];
+        messages.extend(inputs.iter().cloned());
+        messages.extend([
+            with_effort(wake, first, Effort::Medium),
+            scope_tool_call("end", boundary, json!({"outcome":"done", "goal":"next"}), 0).message,
+            result("end", "next scope opened"),
+            Message::user("new request".into()),
+        ]);
+        let state = SpineState::from_messages(&messages);
+        let compiled = state.compile_for_model(&messages);
+        let tail = &messages[state.closed[0].span_end_exclusive..];
+        assert_eq!(compiled[0], messages[0]);
+        assert!(compiled.ends_with(tail));
+        let replayed = &compiled[3..compiled.len() - tail.len()];
+        assert_eq!(replayed.len(), inputs.len() + 1);
+        assert_eq!(
+            replayed.last().unwrap().reasoning_effort(first),
+            Some(Effort::Medium)
+        );
+        for (original, replayed) in inputs.iter().zip(replayed) {
+            assert_eq!(replayed.role, Role::User);
+            assert_eq!(replayed.display_text, original.display_text);
+            assert!(replayed.content.starts_with(&original.content));
+            assert!(
+                matches!(replayed.content.last(), Some(ContentBlock::Text { text }) if text.contains("folded scope"))
+            );
+        }
+        let (url, requests) = serve(SCRIPT);
+        let provider = responses_provider(url);
+        let (tx, _rx) = unbounded_channel();
+        for id in [first, second] {
+            let frame = ReasoningFrame {
+                id,
+                model: model.spec(),
+                effort: Effort::Low,
+            };
+            provider
+                .stream_message_with_reasoning_frame(
+                    &model,
+                    &compiled,
+                    "",
+                    &json!([]),
+                    &tx,
+                    RequestOptions::default(),
+                    None,
+                    Some(&frame),
+                )
+                .await
+                .unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), SCRIPT.len());
+        for (request, expected) in requests
+            .iter()
+            .zip([&["high", "medium"][..], &["medium"][..]])
+        {
+            let body = request.json();
+            let input = body["input"].as_array().unwrap();
+            let updates: Vec<_> = input
+                .iter()
+                .filter(|item| item["type"] == "configuration_update")
+                .map(|item| item["reasoning"]["effort"].as_str().unwrap())
+                .collect();
+            assert_eq!(updates, expected);
+            let wire = body["input"].to_string();
+            assert!(!wire.contains(TOOL_IMAGE));
+            assert!(!wire.contains(HIDDEN));
+            assert_eq!(wire.matches(USER_INTERRUPT_TAG).count(), 4);
+            assert_eq!(wire.matches(PARENT_INTERRUPT_TAG).count(), 2);
+            for needle in [ATTACHED, IMAGE_ONLY] {
+                assert_eq!(wire.matches(needle).count(), 1);
+            }
         }
     }
 

@@ -308,6 +308,44 @@ fn summary_mixed(ok: usize, total: usize, failed: usize) -> String {
         .replacen("{}", &failed.to_string(), 1)
 }
 
+#[test_case(true ; "inside_scope")]
+#[test_case(false ; "outside_scope")]
+fn work_scope_only_blocks_task_in_mixed_batch(in_work_scope: bool) {
+    const TASK_RESULT: &str = "task started";
+    const READ_RESULT: &str = "read succeeded";
+    const TASK_ERROR: &str = "cannot call task inside an open work scope";
+    const SCOPE_ERROR: &str = "scope tools cannot be called inside batch";
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut source = BATCH_PLUGIN_SRC.to_owned();
+    for (name, result) in [("read", READ_RESULT), ("task", TASK_RESULT)] {
+        source.push_str(&format!(
+            r#"
+            maki.api.register_tool({{
+                name = "{name}", description = "test child",
+                schema = {{ type = "object", properties = {{}} }},
+                handler = function() return "{result}" end,
+            }})
+        "#
+        ));
+    }
+    host.load_source_with_permissions(BATCH_TOOL, &source, PluginPermissions::trusted())
+        .unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.in_work_scope = in_work_scope;
+    let input = batch_input(json!([
+        { "tool": "read", "parameters": {} },
+        { "tool": "task", "parameters": {} },
+        { "tool": "scope_open", "parameters": {} }
+    ]));
+    let out = output_text(exec_with_ctx(&reg, BATCH_TOOL, input, &ctx).unwrap());
+    assert!(out.contains(READ_RESULT), "{out}");
+    assert!(out.contains(SCOPE_ERROR), "{out}");
+    assert_eq!(out.contains(TASK_RESULT), !in_work_scope, "{out}");
+    assert_eq!(out.contains(TASK_ERROR), in_work_scope, "{out}");
+}
+
 #[test]
 fn all_success_exact_llm_output() {
     let (reg, _host) = load_batch_host();

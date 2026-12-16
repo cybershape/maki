@@ -186,6 +186,14 @@ pub async fn run(
 ) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
     let name = resolved.name;
+    if name == TASK_TOOL && ctx.in_work_scope {
+        return ToolDoneEvent::new(
+            id,
+            Arc::from(name),
+            ToolOutput::Plain(TASK_IN_OPEN_SCOPE_ERR.into()),
+            true,
+        );
+    }
     let hook = Hook::of(ctx, &resolved, origin);
 
     let verdict = match &hook {
@@ -1401,7 +1409,6 @@ fn scope_guard_error(
     spine: &SpineState,
     total_calls: usize,
     seen_open: &mut bool,
-    opens_this_turn: bool,
 ) -> Option<&'static str> {
     match ScopeToolKind::from_name(name) {
         Some(ScopeToolKind::Open) => {
@@ -1422,9 +1429,6 @@ fn scope_guard_error(
             } else {
                 None
             }
-        }
-        None if name == TASK_TOOL && (spine.has_open_scope() || opens_this_turn) => {
-            Some(TASK_IN_OPEN_SCOPE_ERR)
         }
         None => None,
     }
@@ -1457,8 +1461,8 @@ pub(super) async fn process_tool_calls(
         mailbox.set_scope_receipts(scope_receipts_before.clone());
     }
     let total_calls = tool_uses.len();
-    let opens_this_turn = !spine_before.has_open_scope()
-        && tool_uses.iter().any(|(_, name, _, err)| {
+    let in_work_scope = spine_before.has_open_scope()
+        || tool_uses.iter().any(|(_, name, _, err)| {
             err.is_none() && ScopeToolKind::from_name(name) == Some(ScopeToolKind::Open)
         });
     let mut seen_open = false;
@@ -1483,13 +1487,9 @@ pub(super) async fn process_tool_calls(
                 ToolOutput::Plain(text.into()),
                 true,
             ));
-        } else if let Some(scope_err) = scope_guard_error(
-            &name,
-            &spine_before,
-            total_calls,
-            &mut seen_open,
-            opens_this_turn,
-        ) {
+        } else if let Some(scope_err) =
+            scope_guard_error(&name, &spine_before, total_calls, &mut seen_open)
+        {
             warn!(tool = %name, reason = scope_err, "scope invariant rejected tool call");
             immediate_errors.push(ToolDoneEvent::new(
                 id,
@@ -1521,6 +1521,7 @@ pub(super) async fn process_tool_calls(
         let tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
             call_instructions: CallInstructions::default(),
+            in_work_scope,
             cancel: scope.cancel().clone(),
             call: Some(Arc::clone(&scope)),
             ..ctx.clone()
@@ -1555,11 +1556,12 @@ pub(super) async fn process_tool_calls(
     });
     let mut all_results = results;
     all_results.extend(immediate_errors);
-    let tool_msg = crate::types::tool_results(all_results);
-    event_tx.send(AgentEvent::ToolResultsSubmitted {
-        message: Box::new(tool_msg.clone()),
-    })?;
-    history.push(tool_msg);
+    for message in crate::types::tool_results(all_results) {
+        event_tx.send(AgentEvent::ToolResultsSubmitted {
+            message: Box::new(message.clone()),
+        })?;
+        history.push(message);
+    }
     if closed_scope && let Some(mailbox) = &ctx.mailbox {
         for receipt in &scope_receipts_before {
             mailbox.forget(receipt);
@@ -1666,6 +1668,7 @@ mod tests {
 
     use super::*;
     use crate::agent::history::History;
+    use crate::agent::spine::SCOPE_OPEN_TOOL;
     use crate::call_scope::{MovedTrigger, TaskHome};
     use crate::cancel::CancelToken;
     use crate::live_session::{AgentSeed, BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
@@ -3086,6 +3089,135 @@ mod tests {
             ctx.loaded_instructions
                 .contains(&PathBuf::from(INSTRUCTION_PATH)),
             "attaching is what marks the file seen"
+        );
+    }
+
+    fn scope_pair(name: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(name, name, json!({}))],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(name, "ok", false)],
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test_case(true ; "already_open")]
+    #[test_case(false ; "opening_in_parallel")]
+    #[tokio::test]
+    async fn work_scope_rejects_direct_and_nested_tasks(already_open: bool) {
+        let (tx, _rx) = unbounded_channel();
+        let events = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&events), None);
+        ctx.local_tools = Arc::new(HashMap::from([(
+            PROBE_TOOL.to_owned(),
+            local_tool(ToolAudience::all(), |input, ctx| {
+                Box::pin(async move {
+                    let done =
+                        run(TEST_ID.into(), TASK_TOOL, &input, &ctx, CallOrigin::Nested).await;
+                    assert!(done.is_error);
+                    Err(done.output.as_text())
+                })
+            }),
+        )]));
+        let mut turn = probe_turn(&[PROBE_TOOL]);
+        turn.message
+            .content
+            .push(ContentBlock::tool_use(TASK_TOOL, TASK_TOOL, json!({})));
+        let mut history = History::new(if already_open {
+            scope_pair(SCOPE_OPEN_TOOL).into()
+        } else {
+            turn.message.content.push(ContentBlock::tool_use(
+                SCOPE_OPEN_TOOL,
+                SCOPE_OPEN_TOOL,
+                json!({}),
+            ));
+            Vec::new()
+        });
+        process_tool_calls(
+            turn,
+            &mut RecentCalls::new(&[]),
+            &mut history,
+            &events,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let results = &history.as_slice().last().unwrap().content;
+        for id in [PROBE_TOOL, TASK_TOOL] {
+            assert!(
+                results.iter().any(|block| matches!(block,
+                    ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }
+                    if tool_use_id == id && content == TASK_IN_OPEN_SCOPE_ERR
+                )),
+                "{results:?}"
+            );
+        }
+    }
+
+    #[test_case(SCOPE_CLOSE_TOOL)]
+    #[test_case(SCOPE_NEXT_TOOL)]
+    #[tokio::test]
+    async fn directory_instructions_survive_scope_folding_and_restore(close: &str) {
+        let (tx, mut rx) = unbounded_channel();
+        let events = EventSender::new(tx, 0);
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&events), None);
+        ctx.local_tools = Arc::new(HashMap::from([(
+            PROBE_TOOL.to_owned(),
+            local_tool(ToolAudience::all(), |_, ctx| {
+                ctx.call_instructions
+                    .record(vec![instruction(INSTRUCTION_PATH)]);
+                Box::pin(async { Ok(CHILD_TEXT.into()) })
+            }),
+        )]));
+        let mut history = History::new(scope_pair(SCOPE_OPEN_TOOL).into());
+        process_tool_calls(
+            probe_turn(&["first", "second"]),
+            &mut RecentCalls::new(&[]),
+            &mut history,
+            &events,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let submitted: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|env| match env.event {
+                AgentEvent::ToolResultsSubmitted { message } => Some(*message),
+                _ => None,
+            })
+            .collect();
+        let [results, rule] = submitted.as_slice() else {
+            panic!("expected results followed by one rule")
+        };
+        assert!(
+            results.content.iter().all(
+                |b| matches!(b, ContentBlock::ToolResult {content, ..} if content == CHILD_TEXT)
+            )
+        );
+        assert!(rule.is_observation());
+        assert_eq!(rule.instruction_path.as_deref(), Some(INSTRUCTION_PATH));
+        for message in scope_pair(close) {
+            history.push(message);
+        }
+        let stored = serde_json::to_vec(history.as_slice()).unwrap();
+        let restored = History::restored(serde_json::from_slice(&stored).unwrap());
+        let messages = restored.as_slice();
+        let spine = SpineState::from_messages(messages);
+        assert_eq!(spine.closed.len(), 1);
+        let folded = spine.compile_for_model(messages);
+        let rules: Vec<_> = folded
+            .iter()
+            .filter(|m| m.instruction_path.is_some())
+            .collect();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].first_text_content(),
+            Some(instruction(INSTRUCTION_PATH).to_string().as_str())
         );
     }
 

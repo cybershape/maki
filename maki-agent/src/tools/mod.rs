@@ -425,6 +425,7 @@ pub struct ToolContext {
     pub instruction_files: Arc<Vec<String>>,
     /// Per model call, shared with its nested calls.
     pub call_instructions: CallInstructions,
+    pub in_work_scope: bool,
     /// The model call this context serves, shared by its nested calls. `None`
     /// outside a model call (one-shots, plugin-opened sessions).
     pub call: Option<Arc<CallScope>>,
@@ -745,6 +746,7 @@ pub fn interpreter_ctx(
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::new(default_instruction_files()),
         call_instructions: CallInstructions::default(),
+        in_work_scope: false,
         call: None,
         mailbox: None,
         cancel,

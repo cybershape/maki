@@ -9,6 +9,7 @@ use crate::prompt::{PromptId, ResolvedPrompts};
 use crate::template::Vars;
 use crate::tools::RequestTools;
 use maki_config::{InstructionsConfig, project};
+use maki_providers::Message;
 use maki_providers::model::Model;
 
 const INSTRUCTION_FILES: &[&str] = &[
@@ -38,6 +39,17 @@ pub struct LoadedInstructions(Arc<Mutex<HashSet<PathBuf>>>);
 impl LoadedInstructions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn for_history(&self, history: &[Message]) -> Self {
+        let mut paths = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        paths.extend(
+            history
+                .iter()
+                .filter(|m| m.is_observation())
+                .filter_map(|m| m.instruction_path.as_ref().map(PathBuf::from)),
+        );
+        Self(Arc::new(Mutex::new(paths)))
     }
 
     pub fn contains(&self, path: &Path) -> bool {
