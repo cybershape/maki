@@ -62,6 +62,7 @@ const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
 const HC_TERMINAL_SOCKET_VAR: &str = "HC_TERMINAL_SOCKET";
+const REX_TERM_PROGRAM: &str = "rex";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -84,6 +85,10 @@ enum TerminalMux {
 /// client skips a write the native clipboard already made. So both go out
 /// there: the native write covers a client without wl-copy, xclip or xsel on
 /// a terminal that ignores OSC 52.
+///
+/// Rex does the same for a pane on another host's server, and over SSH the
+/// native clipboard is the remote machine's. A macOS host's pasteboard always
+/// accepts the write, so stopping there would never reach the user's clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardRoute {
     NativeElseOsc52,
@@ -570,6 +575,7 @@ impl TerminalCaps {
         };
         let clipboard = if mux == TerminalMux::Herdr
             || get(HC_TERMINAL_SOCKET_VAR).is_some_and(|value| !value.is_empty())
+            || clipboard_may_be_remote(&get)
         {
             ClipboardRoute::NativeAndOsc52
         } else {
@@ -581,6 +587,14 @@ impl TerminalCaps {
             clipboard,
         }
     }
+}
+
+/// Rex sets no SSH variables, and its panes look the same whether the server
+/// runs here or on another host, so every Rex pane counts.
+fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TERM_PROGRAM").as_deref() == Some(REX_TERM_PROGRAM)
+        || get("SSH_CONNECTION").is_some()
+        || get("SSH_TTY").is_some()
 }
 
 /// An allowlist rather than trusting what the terminal advertises: one that
@@ -1081,6 +1095,9 @@ mod tests {
     #[test_case(&[(HC_TERMINAL_SOCKET_VAR, "/tmp/herdr-app.sock"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "herdr_app_socket_enables_dual_write_inside_tmux")]
     #[test_case(&[(HC_TERMINAL_SOCKET_VAR, "")], None, ClipboardRoute::NativeElseOsc52 ; "empty_herdr_app_socket")]
     #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
+    #[test_case(&[("TERM_PROGRAM", REX_TERM_PROGRAM), ("TERM", "xterm-rex")], None, ClipboardRoute::NativeAndOsc52 ; "rex_pane_may_belong_to_a_remote_server")]
+    #[test_case(&[("SSH_CONNECTION", "100.64.0.1 50000 100.64.0.2 22")], None, ClipboardRoute::NativeAndOsc52 ; "ssh_session")]
+    #[test_case(&[("SSH_TTY", "/dev/pts/0"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "tmux_over_ssh")]
     fn caps_from_env(
         env: &[(&str, &str)],
         image_protocol: Option<ProtocolType>,
