@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 use maki_providers::{ContentBlock, Message, Role, estimate_message_tokens};
 use serde_json::{Value, json};
 
+use crate::tools::ToolRegistry;
+
 pub const SCOPE_OPEN_TOOL: &str = "scope_open";
 pub const SCOPE_CLOSE_TOOL: &str = "scope_close";
 pub const SCOPE_NEXT_TOOL: &str = "scope_next";
@@ -206,6 +208,12 @@ impl SpineState {
         }
 
         Self { closed, active }
+    }
+
+    pub fn active_scope(&self, registry: &ToolRegistry) -> Option<&ActiveScope> {
+        self.active
+            .as_ref()
+            .filter(|_| registry.has(SCOPE_CLOSE_TOOL))
     }
 
     pub fn has_open_scope(&self) -> bool {

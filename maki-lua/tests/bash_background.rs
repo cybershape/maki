@@ -5,15 +5,20 @@
 mod common;
 
 use std::collections::HashMap;
+use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::iter;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
 use common::{Chat, Gate, WAIT, done_result, poll_until, request_move};
 use maki_agent::agent::tool_dispatch;
+use maki_agent::herdr::bash;
 use maki_agent::template::Vars;
 use maki_agent::tools::{
     CallOrigin, DescriptionContext, ToolAudience, ToolFilter, ToolOutputMode, ToolRegistry,
@@ -34,6 +39,8 @@ use test_case::test_case;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
+const HERDR_FIXTURE: &str = "MAKI_TEST_BASH_CORE";
+const HERDR_SOCKET: &str = "HC_SOCKET";
 const RECEIPT_HEAD: &str = "Running in the background.";
 const LOG_LABEL: &str = "Full output: ";
 const BASH_DIR: &str = "bash";
@@ -152,6 +159,7 @@ impl Run {
                 ctx.mailbox = Some(mailbox);
                 ctx.output_mode = ToolOutputMode::Compact;
                 ctx.config.rtk = false;
+                ctx.config.core_tasks = env::var_os(HERDR_FIXTURE).is_some();
                 ctx.registry = Arc::clone(&reg);
                 // A batch dispatches its children through the permission
                 // check, and this chat has nobody to answer a prompt.
@@ -549,6 +557,87 @@ fn a_bash_in_a_moved_batch_logs_the_output_it_prints_after_the_move() {
         format!("before\n{READY_LINE}\nafter-1\nafter-2\n")
     );
     assert!(notice.contains("after-1\nafter-2"), "{notice}");
+}
+
+#[test]
+fn herdr_runs_background_bash_with_the_original_output_contract() {
+    const SCRIPT: &str = "printf 'out:%s:%s\\n' \"$NO_COLOR\" \"$GIT_TERMINAL_PROMPT\"; printf 'stderr-line\\n' >&2; exit 17";
+    const EXPECTED: &str = "out:1:0";
+    const EXIT: &str = "Exit code: 17";
+    if let Some(case) = env::var_os(HERDR_FIXTURE) {
+        let tool = case.to_str().unwrap();
+        let gate = Gate::closed();
+        let input = json!({"command": gate.command(READY_COMMAND, SCRIPT), "background": true});
+        let input = if tool == BATCH_TOOL {
+            json!({"tool_calls": [{"tool": BASH_TOOL, "parameters": input}]})
+        } else {
+            input
+        };
+        let run = Run::launch(json!({}), tool, input, gate);
+        let reply = run.reply().unwrap();
+        assert!(reply.contains(MOVED_AS_ASKED), "{reply}");
+        run.release();
+        let notice = run.final_notice();
+        for text in [EXPECTED, "stderr-line", EXIT] {
+            assert!(notice.contains(text), "{notice}");
+        }
+        drop(run);
+        let foreground = Run::launch(
+            json!({}),
+            BASH_TOOL,
+            json!({"command": READY_COMMAND}),
+            Gate::closed(),
+        );
+        assert_eq!(foreground.reply().unwrap(), READY_LINE);
+        return;
+    }
+    for tool in [BASH_TOOL, BATCH_TOOL] {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (done, result) = sync_channel(1);
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(stream);
+            for (method, response) in [
+                ("hello", json!({"generation": 1, "framed": false})),
+                ("terminal.run", json!({"address": "fixture"})),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let reply = json!({"id":request["id"], "jsonrpc":"2.0", "result":response});
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+                if method == "terminal.run" {
+                    let params = &request["params"];
+                    assert_eq!(params["argv"][1], "--herdr-bash");
+                    assert_eq!(params["env"], json!({}));
+                    assert!(!line.contains("stderr-line"));
+                    let path = Path::new(params["argv"][2].as_str().unwrap());
+                    done.send(runtime().block_on(bash::worker(path))).unwrap();
+                }
+            }
+        });
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "herdr_runs_background_bash_with_the_original_output_contract",
+                "--nocapture",
+            ])
+            .env(HERDR_FIXTURE, tool)
+            .env(HERDR_SOCKET, socket)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(result.recv_timeout(WAIT).unwrap().unwrap(), 17);
+        worker.join().unwrap();
+    }
 }
 
 #[test]

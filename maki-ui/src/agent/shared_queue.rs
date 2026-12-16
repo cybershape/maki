@@ -336,11 +336,19 @@ impl InterruptSource for QueueReceiver {
         let QueueItem::Steer(steer) = items.remove(steer_idx).unwrap() else {
             unreachable!()
         };
+        let key = steer.batch_key();
         let mut steers = vec![steer.input];
-        while let Some(idx) = items
-            .iter()
-            .position(|item| matches!(item, QueueItem::Steer(_)))
+        let mut idx = steer_idx;
+        while key.is_some()
+            && let Some(item) = items.get(idx)
         {
+            let QueueItem::Steer(next) = item else {
+                idx += 1;
+                continue;
+            };
+            if next.batch_key() != key {
+                break;
+            }
             let QueueItem::Steer(next) = items.remove(idx).unwrap() else {
                 unreachable!()
             };
@@ -379,6 +387,7 @@ mod tests {
     const THIRD: &str = "third";
     const PROMPT_NAME: &str = "server/review";
     const PLAN_PATH: &str = "plan.md";
+    const OTHER_PLAN_PATH: &str = "other-plan.md";
     const NOT_AN_INTERRUPT: &str = "expected an interrupt carrying the queued messages";
     const GUIDANCE: &str = "keep the failing test names";
 
@@ -581,6 +590,65 @@ mod tests {
 
         assert_eq!(messages, [FIRST, SECOND, THIRD]);
         assert!(rx.poll().is_none());
+    }
+
+    #[test]
+    fn poll_keeps_distinct_plan_paths_in_separate_turns() {
+        let (tx, rx, _notify_rx) = queue();
+        tx.push(plan_message(FIRST).into_steer());
+        let mut other = queued(SECOND, 0);
+        other.input.mode = AgentMode::Plan(OTHER_PLAN_PATH.into());
+        tx.push(QueueItem::Steer(other));
+
+        for path in [PLAN_PATH, OTHER_PLAN_PATH] {
+            let Some(ExtractedCommand::Interrupt(inputs)) = rx.poll() else {
+                panic!("{NOT_AN_INTERRUPT}");
+            };
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].mode, AgentMode::Plan(path.into()));
+        }
+    }
+
+    #[test_case(plan_message(SECOND) ; "plan_between_builds")]
+    #[test_case(workflow_message(SECOND) ; "workflow_change")]
+    #[test_case(prompt_message(SECOND) ; "standalone_prompt")]
+    fn poll_stops_at_the_first_incompatible_steer(middle: QueueItem) {
+        let (tx, rx, _notify_rx) = queue();
+        tx.push(steer(FIRST));
+        tx.push(message(SECOND));
+        tx.push(middle.into_steer());
+        tx.push(steer(THIRD));
+        tx.push(message(FIRST));
+
+        for expected in [FIRST, SECOND, THIRD] {
+            let Some(ExtractedCommand::Interrupt(inputs)) = rx.poll() else {
+                panic!("{NOT_AN_INTERRUPT}");
+            };
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].message, expected);
+        }
+        assert!(rx.poll().is_none());
+        assert_eq!(runs(&rx), vec![vec![SECOND, FIRST]]);
+    }
+
+    #[test]
+    fn poll_groups_plan_steers_across_messages_after_compaction() {
+        let (tx, rx, _notify_rx) = queue();
+        tx.push(plan_message(FIRST).into_steer());
+        tx.push(message(SECOND));
+        tx.push(compact(None));
+        tx.push(plan_message(THIRD).into_steer());
+        tx.push(steer(FIRST));
+
+        assert!(matches!(rx.poll(), Some(ExtractedCommand::Compact { .. })));
+        let Some(ExtractedCommand::Interrupt(inputs)) = rx.poll() else {
+            panic!("{NOT_AN_INTERRUPT}");
+        };
+        let texts: Vec<_> = inputs.iter().map(|i| i.message.as_str()).collect();
+        assert_eq!(texts, [FIRST, THIRD]);
+        let plan = AgentMode::Plan(PLAN_PATH.into());
+        assert!(inputs.iter().all(|input| input.mode == plan));
+        assert_eq!(runs(&rx), vec![vec![SECOND, FIRST]]);
     }
 
     #[test]

@@ -62,6 +62,13 @@ pub fn discovery_complete(provider: &str) -> bool {
     read().known_models.contains_key(provider)
 }
 
+pub(crate) fn has_live_models(provider: &str) -> bool {
+    read()
+        .known_models
+        .get(provider)
+        .is_some_and(|entry| entry.live)
+}
+
 /// Typed `provider_info` for a discovered model. Key by the builtin slug, not
 /// `model.provider`: a dynamic wrap's model carries its own slug.
 pub fn provider_info<T: Send + Sync + 'static>(provider: &str, model_id: &str) -> Option<Arc<T>> {
@@ -77,13 +84,20 @@ pub fn set_known_models(provider: &str, models: Vec<ModelInfo>) {
 }
 
 pub fn all_known_models() -> HashMap<String, Vec<ModelInfo>> {
-    read().known_models.clone()
+    read()
+        .known_models
+        .iter()
+        .map(|(slug, entry)| (slug.clone(), entry.models.clone()))
+        .collect()
 }
 
 pub fn restore_cached_models(models: HashMap<String, Vec<ModelInfo>>) {
     let mut reg = write();
     for (provider, list) in models {
-        reg.known_models.entry(provider).or_insert(list);
+        reg.known_models.entry(provider).or_insert(KnownModels {
+            models: list,
+            live: false,
+        });
     }
 }
 
@@ -122,7 +136,7 @@ pub fn record_context_window(provider: &str, model_id: &str, window: u32) {
     if let Some(info) = write()
         .known_models
         .get_mut(provider)
-        .and_then(|models| models.iter_mut().find(|m| m.id == model_id))
+        .and_then(|entry| entry.models.iter_mut().find(|m| m.id == model_id))
     {
         info.context_window = Some(window);
     }
@@ -202,26 +216,32 @@ pub fn load(dir: &StateDir) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct KnownModels {
+    models: Vec<ModelInfo>,
+    live: bool,
+}
+
 #[derive(Debug, Default)]
 struct ModelRegistry {
     /// The user's compaction pick. Persisted to disk.
     compaction: Option<String>,
     /// The user's combos, in creation order. Persisted to disk.
     combos: Vec<ComboDef>,
-    /// Ordered model info per provider, populated from `list_models()`.
-    /// Not persisted - rebuilt every session.
-    known_models: HashMap<String, Vec<ModelInfo>>,
+    known_models: HashMap<String, KnownModels>,
 }
 
 impl ModelRegistry {
     fn set_known_models(&mut self, provider: &str, models: Vec<ModelInfo>) {
-        self.known_models.insert(provider.to_string(), models);
+        self.known_models
+            .insert(provider.to_string(), KnownModels { models, live: true });
     }
 
     /// Lookup discovered metadata for a model by ID.
     fn discovered(&self, provider: &str, model_id: &str) -> Option<&ModelInfo> {
         self.known_models
             .get(provider)?
+            .models
             .iter()
             .find(|m| m.id == model_id)
     }

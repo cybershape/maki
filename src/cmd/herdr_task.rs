@@ -14,8 +14,8 @@ use maki_agent::{
     ModelSlot, RunLedger, SessionControl, SessionMailbox, TaskEnd, ToolFilter, ToolOutputLines,
     agent, mcp,
 };
-use maki_config::project::{self, TrustMode};
-use maki_config::{Effect, PermissionRule, ProjectConfig, ToolKey};
+use maki_config::ProjectConfig;
+use maki_config::project::ProjectGrant;
 use maki_lua::herdr::{self, Core};
 use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
 use maki_providers::{Model, RequestOptions, ThinkingConfig, Timeouts, provider};
@@ -74,10 +74,9 @@ struct Delegation {
     mcp: bool,
     thinking: String,
     fast: bool,
-    yolo: bool,
     can_ask: bool,
-    permission_rules: Vec<Rule>,
-    project_trusted: bool,
+    parent_permissions: PathBuf,
+    project_grant: Option<ProjectGrant>,
     no_plugins: bool,
 }
 
@@ -88,13 +87,6 @@ enum Mode {
     Build,
 }
 
-#[derive(Deserialize)]
-struct Rule {
-    tool: String,
-    scope: Option<String>,
-    effect: Effect,
-}
-
 impl Delegation {
     fn mode(&self) -> Result<AgentMode> {
         match (&self.mode, &self.plan_path) {
@@ -102,19 +94,6 @@ impl Delegation {
             (Mode::Build, None) => Ok(AgentMode::Build),
             _ => bail!("invalid delegated plan path"),
         }
-    }
-
-    fn rules(self) -> Result<Vec<PermissionRule>> {
-        self.permission_rules
-            .into_iter()
-            .map(|rule| {
-                Ok(PermissionRule {
-                    tool: ToolKey::parse(&rule.tool)?,
-                    scope: rule.scope,
-                    effect: rule.effect,
-                })
-            })
-            .collect()
     }
 }
 
@@ -159,19 +138,18 @@ async fn execute(
     if !delegated_cwd.is_absolute() || cwd.canonicalize()? != delegated_cwd.canonicalize()? {
         bail!("working directory differs from the delegated project");
     }
-    let project = if delegation.project_trusted {
-        project::resolve_noninteractive(&cwd, TrustMode::Session).project_config
-    } else {
-        ProjectConfig::discover(&cwd)
-    };
+    let project = ProjectConfig::delegated(&cwd, delegation.project_grant);
     let (host, config) =
         super::cli_stack_for_project(delegation.no_plugins, false, &project, Vec::new()).await?;
-    let permissions = Arc::new(PermissionManager::new(
-        config.permissions,
-        cwd.clone(),
-        project.clone(),
-        host.plugin_rules(),
-    ));
+    let permissions = Arc::new(
+        PermissionManager::new(
+            config.permissions,
+            cwd.clone(),
+            project.clone(),
+            host.plugin_rules(),
+        )
+        .with_parent_permissions(delegation.parent_permissions),
+    );
     let policy = Arc::new(config.provider.model_policy.clone());
     let timeouts = Timeouts::from(&config.provider);
     let mut model = Model::from_spec_with_policy(&model_spec, &policy).await?;
@@ -198,8 +176,6 @@ async fn execute(
     };
     let can_ask = delegation.can_ask;
     let has_mcp = delegation.mcp;
-    permissions.set_session_yolo(Some(delegation.yolo));
-    permissions.load_session_rules(delegation.rules()?);
     let mcp = if has_mcp {
         mcp::start_connected(&cwd, project).await.0
     } else {

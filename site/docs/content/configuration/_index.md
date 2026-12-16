@@ -329,6 +329,8 @@ A plugin that is off never loads, so its tool name is free for one of your own p
 
 Each plugin checks its own options at startup. A typo, a wrong type, or an unknown plugin name gives you a clear error right away.
 
+Set `plugins.scope.enabled = false` to remove `scope_open`, `scope_close`, `scope_next` and their prompt hints. When you resume a session, previously folded scopes stay folded and an unfinished scope no longer blocks tasks.
+
 The edit plugin's extra tools are options too: `plugins.edit = { multiedit = false, insert_lines = true }`. The old `tools` table is gone. If your config still uses it, Maki stops at startup and shows you the new form.
 
 This table is for bundled plugins only. Your own plugins go in `~/.config/maki/lua/`, see [Plugins](/docs/plugins/).
@@ -337,6 +339,7 @@ This table is for bundled plugins only. Your own plugins go in `~/.config/maki/l
 maki.setup({
     plugins = {
         bash = { timeout_secs = 180 },
+        scope = { enabled = false },
         websearch = { enabled = false },
     },
 })
@@ -432,7 +435,7 @@ maki.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
-| `backend` | string | `"builtin"` | - | Subagent execution backend: builtin or herdr-core. |
+| `backend` | string | `"builtin"` | - | Use builtin or herdr-core for subagents. On Unix, herdr-core also runs Bash commands started with background = true in separate terminals. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
 
 ### `plugins.webfetch`

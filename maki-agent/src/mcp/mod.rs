@@ -1333,8 +1333,8 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                 .unwrap_or_else(|| "(no description)".to_string());
             let mut functions = Vec::with_capacity(entry.tools.len());
             for t in &entry.tools {
+                let validator = compile_validator(&t.qualified_name, &t.input_schema);
                 let mut sanitized_schema = sanitize_tool_input_schema(t.input_schema.clone());
-                let validator = compile_validator(&t.qualified_name, &sanitized_schema);
                 let reason_injected = inject_toolcall_reason(&mut sanitized_schema);
                 tools.insert(
                     Arc::clone(&t.qualified_name),
@@ -2273,6 +2273,35 @@ mod tests {
                 matches!(err, McpError::InvalidParams { .. }),
                 "expected InvalidParams, got: {err:?}"
             );
+        }
+    }
+
+    #[test_case("https://json-schema.org/draft/2020-12/schema", "prefixItems", "items" ; "prefix_items")]
+    #[test_case("http://json-schema.org/draft-07/schema#", "items", "additionalItems" ; "legacy_items")]
+    #[tokio::test]
+    async fn call_tool_validates_tuple_positions(draft: &str, positions: &str, rest: &str) {
+        const TOOL: &str = "srv.pair";
+        let schema = json!({
+            "$schema": draft,
+            "type": "object",
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    (positions): [{"type": "string"}, {"type": "integer"}],
+                    (rest): false
+                }
+            }
+        });
+        let session = test_support::echo_session(&[(TOOL, schema)]);
+        session
+            .call_tool(TOOL, &json!({"pair": ["x", 1]}))
+            .await
+            .unwrap();
+        for pair in [json!(["x", "y"]), json!(["x", 1, 2])] {
+            assert!(matches!(
+                session.call_tool(TOOL, &json!({"pair": pair})).await,
+                Err(McpError::InvalidParams { .. })
+            ));
         }
     }
 

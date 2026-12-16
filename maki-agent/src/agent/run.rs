@@ -1418,7 +1418,7 @@ impl<'h> Agent<'h> {
         instructions: Option<&str>,
     ) -> Result<bool, AgentError> {
         let spine = SpineState::from_messages(self.history.as_slice());
-        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        let open_scope = spine.active_scope(&self.registry).map(|s| s.goal.as_str());
         let CompactionPlan::Proceed(steer) = compaction::steer_compaction(
             &self.hooks(),
             &self.config,
@@ -1446,7 +1446,7 @@ impl<'h> Agent<'h> {
             && u64::from(self.gauge.size()) + u64::from(min_output(&self.model))
                 <= u64::from(self.model.context_window);
         let spine = SpineState::from_messages(self.history.as_slice());
-        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        let open_scope = spine.active_scope(&self.registry).map(|s| s.goal.as_str());
         let plan = compaction::steer_compaction(
             &self.hooks(),
             &self.config,
@@ -1555,7 +1555,9 @@ impl<'h> Agent<'h> {
             self.gauge.reset(self.history.as_slice(), system, tools);
         }
         let context_size_after = self.gauge.size();
-        let has_open_scope = SpineState::from_messages(self.history.as_slice()).has_open_scope();
+        let has_open_scope = SpineState::from_messages(self.history.as_slice())
+            .active_scope(&self.registry)
+            .is_some();
         self.event_tx.send(AgentEvent::CompactionDone {
             context_size_before,
             context_size_after,
@@ -6857,6 +6859,76 @@ mod tests {
                 assert_eq!(wire.matches(needle).count(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_scope_on_resume_allows_tasks_and_compacts_without_a_close_nudge() {
+        let mut history = History::new(vec![
+            scope_tool_call(
+                "open",
+                crate::SCOPE_OPEN_TOOL,
+                json!({"goal":"old scope"}),
+                0,
+            )
+            .message,
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("open", "ok", false)],
+                ..Default::default()
+            },
+        ]);
+        let provider = MockProvider::new(vec![
+            scope_tool_call("child", "task", json!({}), u64::from(DEFER_GAUGE)),
+            summary_response(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let (mut agent, mut events) = make_agent(provider, &mut history);
+        let registry = ToolRegistry::new();
+        registry
+            .register(
+                Arc::new(PlainMockTool("task")),
+                ToolSource {
+                    plugin: "task".into(),
+                },
+            )
+            .unwrap();
+        agent.registry = Arc::new(registry);
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        agent.auto_compact = true;
+        assert_eq!(
+            agent.run(default_input()).await.unwrap(),
+            DoneReason::EndTurn
+        );
+        let events = drain_events(&mut events);
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::CompactionDone {
+                has_open_scope: false,
+                ..
+            }
+        )));
+        assert!(!has_event(&events, |e| matches!(
+            e,
+            AgentEvent::Steered {
+                kind: SteerKind::CompactDeferred,
+                ..
+            }
+        )));
+        let requests = requests.lock().unwrap();
+        let summary = &requests[1].messages;
+        assert!(
+            summary
+                .iter()
+                .any(|msg| msg.to_string().contains("task ok"))
+        );
+        assert!(
+            !summary
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(crate::SCOPE_CLOSE_TOOL)
+        );
     }
 
     #[tokio::test]

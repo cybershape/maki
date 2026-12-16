@@ -1256,17 +1256,14 @@ impl App {
         self.check_input_version(req.version)?;
         let sight = Sight::default();
         let caller = Some(&req.caller);
-        match self.dispatch_command_palette(KeyEvent::from(KeyCode::Enter), sight, caller) {
+        let key = KeyEvent::from(KeyCode::Enter);
+        match self.dispatch_command_palette(key, sight, caller) {
             PaletteKey::Handled(actions) => return Ok(actions),
             PaletteKey::Swallowed => return Err(NO_COMMAND_MATCHED_ERR.to_string()),
             PaletteKey::Refused(refusal) => return Err(refusal),
             PaletteKey::Passthrough => {}
         }
-        let sending = self.input_sending();
-        if matches!(sending, Sending::Nothing) {
-            return Err(NOTHING_TO_SEND_ERR.to_string());
-        }
-        self.send_input(sending, sight, caller)
+        self.send_input(key, sight, caller)
     }
 
     fn input_sending(&self) -> Sending {
@@ -1274,24 +1271,36 @@ impl App {
         self.sending(sent_text(input.buffer.value()), input.has_images())
     }
 
-    /// Sends the input the way Enter does. {sending} is what
-    /// [`Self::input_sending`] read it as. It goes out only when {caller} may
-    /// send it, see [`send_refusal`], and so may every plugin that wrote it,
-    /// see [`written_refusal`]. A login retry sends none of the text, so it
-    /// leaves the input as it was.
     fn send_input(
         &mut self,
-        sending: Sending,
+        key: KeyEvent,
         sight: Sight,
         caller: Option<&PluginReach>,
     ) -> Result<Vec<Action>, String> {
-        if !matches!(sending, Sending::Nothing) {
+        let sending = self.input_sending();
+        if matches!(sending, Sending::Nothing) && caller.is_some() {
+            return Err(NOTHING_TO_SEND_ERR.to_string());
+        }
+        let steer = key::STEER.matches(key);
+        if !matches!(sending, Sending::Nothing) || steer {
             let refusal = |plugin: &PluginReach| sending.refusal(plugin, &self.command_palette);
             if let Some(refusal) = send_refusal(sight, caller, refusal)
                 .or_else(|| written_refusal(&self.input_box.buffer, sending.written_as()?, refusal))
             {
                 return Err(refusal);
             }
+        }
+        if steer && self.input_box.is_empty() && self.active_queue_len() > 0 {
+            self.convert_active_to_steer();
+            return Ok(vec![]);
+        }
+        if steer
+            && matches!(sending, Sending::Message)
+            && self.status == Status::Streaming
+            && self.is_main_chat()
+        {
+            self.steer_input()?;
+            return Ok(vec![]);
         }
         let sub = if matches!(sending, Sending::AuthRetry) {
             Submission::default()
@@ -2424,7 +2433,7 @@ impl App {
             } else if key::QUEUE.matches(key) && self.convert_active_to_queue() {
                 return vec![];
             } else if key::STEER.matches(key) {
-                return self.handle_steer_key();
+                return self.submit_key(key, sight);
             } else if key::OPEN_EDITOR.matches(key) {
                 return self.run_builtin(BuiltinAction::PlanEditor);
             } else if key::SEARCH.matches(key) {
@@ -2447,12 +2456,7 @@ impl App {
             return self.handle_esc(working);
         }
         match self.input_box.handle_key(key, mode) {
-            InputAction::Submit => self
-                .send_input(self.input_sending(), sight, None)
-                .unwrap_or_else(|refusal| {
-                    self.flash(refusal);
-                    vec![]
-                }),
+            InputAction::Submit => self.submit_key(key, sight),
             InputAction::Changed => {
                 self.input_changed(InputWriter::Anyone);
                 vec![]
@@ -2691,34 +2695,11 @@ impl App {
         }
     }
 
-    fn handle_steer_key(&mut self) -> Vec<Action> {
-        if self.input_box.is_empty() && self.active_queue_len() > 0 {
-            self.convert_active_to_steer();
-            return vec![];
-        }
-        let sub = self.input_box.submit().unwrap_or_default();
-        if matches!(
-            self.sending(&sub.text, !sub.images.is_empty()),
-            Sending::Message
-        ) && self.status == Status::Streaming
-        {
-            if sub.text.trim().is_empty() && sub.images.is_empty() {
-                self.flash(crate::app::queue::EMPTY_PROMPT_ERR.into());
-                return vec![];
-            }
-            if self.is_main_chat() {
-                if self.steer_and_notify(sub.into()) {
-                    vec![]
-                } else {
-                    self.flash(crate::app::queue::NO_QUEUE_ERR.into());
-                    vec![]
-                }
-            } else {
-                self.queue_for_subagent(sub.into())
-            }
-        } else {
-            self.handle_submit(sub)
-        }
+    fn submit_key(&mut self, key: KeyEvent, sight: Sight) -> Vec<Action> {
+        self.send_input(key, sight, None).unwrap_or_else(|refusal| {
+            self.flash(refusal);
+            vec![]
+        })
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {

@@ -837,7 +837,9 @@ local function handler(input, ctx)
     for _, c in ipairs(children) do
       if wants_background(c.tool, c.params) then
         c.background = true
-        c.params[BACKGROUND_PARAM] = nil
+        if c.tool ~= "bash" or not ctx:core_tasks() then
+          c.params[BACKGROUND_PARAM] = nil
+        end
       end
     end
   end

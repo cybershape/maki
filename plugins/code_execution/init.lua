@@ -7,6 +7,7 @@ local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
 local tool_filter = require("maki.tool_filter")
+local mcp_bindings = require("maki.mcp_bindings").libraries
 local output_log = require("output_log")
 
 local MAX_SCRIPT_LINES = 2000
@@ -118,8 +119,6 @@ local SCHEMA_MCP_ERR_PATTERNS = {
   "returned error %-3260[012]:",
   "unknown MCP tool:",
 }
--- `alias` covers hyphens; what is left is a name no substitution can fix, like
--- a leading digit. Binding it would raise a SyntaxError the model cannot act on.
 local JS_IDENTIFIER = "^[%a_$][%w_$]*$"
 local JS_TYPES = {
   string = "string",
@@ -129,75 +128,6 @@ local JS_TYPES = {
   array = "any[]",
   object = "object",
 }
-local JS_KEYWORDS = {
-  ["await"] = true,
-  ["break"] = true,
-  ["case"] = true,
-  ["catch"] = true,
-  ["class"] = true,
-  ["const"] = true,
-  ["continue"] = true,
-  ["debugger"] = true,
-  ["default"] = true,
-  ["delete"] = true,
-  ["do"] = true,
-  ["else"] = true,
-  ["enum"] = true,
-  ["export"] = true,
-  ["extends"] = true,
-  ["false"] = true,
-  ["finally"] = true,
-  ["for"] = true,
-  ["function"] = true,
-  ["if"] = true,
-  ["import"] = true,
-  ["in"] = true,
-  ["instanceof"] = true,
-  ["new"] = true,
-  ["null"] = true,
-  ["return"] = true,
-  ["super"] = true,
-  ["switch"] = true,
-  ["this"] = true,
-  ["throw"] = true,
-  ["true"] = true,
-  ["try"] = true,
-  ["typeof"] = true,
-  ["var"] = true,
-  ["void"] = true,
-  ["while"] = true,
-  ["with"] = true,
-  ["yield"] = true,
-  ["let"] = true,
-  ["static"] = true,
-  ["implements"] = true,
-  ["interface"] = true,
-  ["package"] = true,
-  ["private"] = true,
-  ["protected"] = true,
-  ["public"] = true,
-}
-
-local function to_js_identifier(name)
-  if not name or #name == 0 then
-    return nil
-  end
-  local clean = name:gsub("[^%w_$]", "_")
-  if clean:match("^%d") then
-    clean = "_" .. clean
-  end
-  if JS_KEYWORDS[clean] then
-    clean = clean .. "_"
-  end
-  return clean:match(JS_IDENTIFIER) and clean or nil
-end
-
-local function identifier_alias(name)
-  if not name or #name == 0 or name:match("^%d") then
-    return nil
-  end
-  return to_js_identifier(name)
-end
 
 local function js_missing_global_hint(tools, err)
   local ident = err:match("ReferenceError:%s*'?([%a_][%w_]*)'?%s+is not defined")
@@ -932,17 +862,11 @@ local function output_schema_type_hint(libs, code, err)
   local schema_fns = {}
   local has_any = false
   for _, lib in ipairs(libs) do
-    local lib_name = identifier_alias(lib.name)
-    if lib_name then
-      for _, fn in ipairs(lib.functions or {}) do
-        if type(fn) == "table" and fn.output_schema then
-          local fn_name = identifier_alias(fn.name) or fn.name
-          if fn_name then
-            schema_fns[lib_name] = schema_fns[lib_name] or {}
-            schema_fns[lib_name][fn_name] = true
-            has_any = true
-          end
-        end
+    for _, fn in ipairs(lib.functions) do
+      if fn.output_schema then
+        schema_fns[lib.js_name] = schema_fns[lib.js_name] or {}
+        schema_fns[lib.js_name][fn.js_name] = true
+        has_any = true
       end
     end
   end
@@ -989,27 +913,20 @@ local function mcp_library_hint(libs, code, err)
   local mcp_wires = {}
 
   for _, lib in ipairs(libs) do
-    local lib_name = identifier_alias(lib.name)
-    if lib_name then
-      local tried_import = (allow_import_scan and code:match("import%s+" .. lib_name))
-        or code:find("require('" .. lib_name .. "'", 1, true)
-        or code:find('require("' .. lib_name .. '"', 1, true)
-      if tried_import then
-        return string.format(
-          "\n\nHint: '%s' is an external library already injected as a global object in this sandbox. DO NOT import or require it; call its functions directly via `await %s.<function>({ ... })`. Use `%s` to inspect its available functions.",
-          lib_name,
-          lib_name,
-          help_call(lib_name, "...")
-        )
-      end
-      for _, fn in ipairs(lib.functions or {}) do
-        local name_str = type(fn) == "table" and fn.name or fn
-        local fn_name = identifier_alias(name_str) or name_str
-        if fn_name then
-          mcp_wires[lib_name .. "__" .. fn_name] = { lib = lib_name, fn = fn_name }
-          mcp_wires[lib.name .. "__" .. name_str] = { lib = lib_name, fn = fn_name }
-        end
-      end
+    local lib_name = lib.js_name
+    local tried_import = (allow_import_scan and code:match("import%s+" .. lib_name))
+      or code:find("require('" .. lib_name .. "'", 1, true)
+      or code:find('require("' .. lib_name .. '"', 1, true)
+    if tried_import then
+      return string.format(
+        "\n\nHint: '%s' is an external library already injected as a global object in this sandbox. DO NOT import or require it; call its functions directly via `await %s.<function>({ ... })`. Use `%s` to inspect its available functions.",
+        lib_name,
+        lib_name,
+        help_call(lib_name, "...")
+      )
+    end
+    for _, fn in ipairs(lib.functions) do
+      mcp_wires[fn.bind] = { lib = lib_name, fn = fn.js_name }
     end
   end
 
@@ -1018,7 +935,7 @@ local function mcp_library_hint(libs, code, err)
   end
 
   local schema_err = is_schema_mcp_err(err)
-  local tool_prefix = err:match("^runtime error: Error: ([%a_][%w_%-]*):")
+  local tool_prefix = err:match("^runtime error: Error: ([%w_%-]+):")
   if tool_prefix then
     local matched = schema_err and mcp_wires[tool_prefix] or nil
     if not matched then
@@ -1035,26 +952,14 @@ local function mcp_library_hint(libs, code, err)
   end
 
   for _, lib in ipairs(libs) do
-    local lib_name = identifier_alias(lib.name)
-    if lib_name then
-      local known_fns = {}
-      for _, fn in ipairs(lib.functions or {}) do
-        local name_str = type(fn) == "table" and fn.name or fn
-        local fn_name = identifier_alias(name_str) or name_str
-        if fn_name then
-          known_fns[fn_name] = true
-          local wire = lib_name .. "__" .. fn_name
-          local raw_wire = lib.name .. "__" .. name_str
-          if schema_err and (err:find(wire, 1, true) or err:find(raw_wire, 1, true)) then
-            return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, fn_name))
-          end
-        end
-      end
-      if err:find("TypeError: not a function", 1, true) then
-        local fn_call = js_stack_line_calls(code, err, lib_name, known_fns)
-        if fn_call then
-          return string.format(MCP_CALL_ERR_HINT, lib_name, help_call(lib_name, fn_call))
-        end
+    local known_fns = {}
+    for _, fn in ipairs(lib.functions) do
+      known_fns[fn.js_name] = true
+    end
+    if err:find("TypeError: not a function", 1, true) then
+      local fn_call = js_stack_line_calls(code, err, lib.js_name, known_fns)
+      if fn_call then
+        return string.format(MCP_CALL_ERR_HINT, lib.js_name, help_call(lib.js_name, fn_call))
       end
     end
   end
@@ -1302,12 +1207,11 @@ end
 -- Keep cheap: runs on every request build. get_tools skips descriptions
 -- to avoid recursion from describe callbacks.
 local function describe(dctx)
+  local tools = maki.api.get_tools()
+  local libs = dctx.mcp and mcp_bindings(dctx.mcp_libraries or {}, tools, false) or {}
   local mcp_lib_names = {}
-  if dctx.mcp and dctx.mcp_libraries and #dctx.mcp_libraries > 0 then
-    for _, lib in ipairs(dctx.mcp_libraries) do
-      local lib_name = identifier_alias(lib.name) or lib.name
-      table.insert(mcp_lib_names, lib_name)
-    end
+  for _, lib in ipairs(libs) do
+    table.insert(mcp_lib_names, lib.js_name)
   end
   local batch_disabled = not tool_filter.matches("batch", dctx)
   local base_desc = build_description(batch_disabled, mcp_lib_names)
@@ -1315,7 +1219,7 @@ local function describe(dctx)
   local has_workflow_only, gated = false, {}
   -- Ask as if workflow were on, then hold back what it would unlock: those
   -- names are listed as not callable, so the model stops trying them.
-  for _, t in ipairs(interpreter_tools(maki.api.get_tools(), dctx.audience, true)) do
+  for _, t in ipairs(interpreter_tools(tools, dctx.audience, true)) do
     if tool_filter.matches(t.name, dctx, t.alias) then
       if t.workflow_only and not dctx.workflow then
         gated[#gated + 1] = t.name
@@ -1331,21 +1235,16 @@ local function describe(dctx)
   if #gated > 0 then
     parts[#parts + 1] = WORKFLOW_OFF_NOTE:format(table.concat(gated, ", "))
   end
-  if dctx.mcp and dctx.mcp_libraries and #dctx.mcp_libraries > 0 then
+  if #libs > 0 then
     local lines = {
       "\nExternal libraries (pre-bound global objects, callable in JavaScript via `await <library_name>.<function_name>({ ... })`; DO NOT import or require):",
     }
-    for _, lib in ipairs(dctx.mcp_libraries) do
-      local lib_name = identifier_alias(lib.name) or lib.name
+    for _, lib in ipairs(libs) do
+      local lib_name = lib.js_name
       local desc = (lib.description and #lib.description > 0) and lib.description or "(no description)"
       local fn_names = {}
-      local seen = {}
-      for _, fn in ipairs(lib.functions or {}) do
-        local fn_name = identifier_alias(fn) or fn
-        if not seen[fn_name] then
-          seen[fn_name] = true
-          fn_names[#fn_names + 1] = fn_name
-        end
+      for _, fn in ipairs(lib.functions) do
+        table.insert(fn_names, fn.js_name)
       end
       local fns = #fn_names > 0 and table.concat(fn_names, ", ") or "(none)"
       table.insert(lines, string.format("- %s: %s\n  functions: %s", lib_name, desc, fns))
@@ -1548,7 +1447,7 @@ local function handler(input, ctx)
   local tools, schemas = {}, {}
   for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
-    if bind:match(JS_IDENTIFIER) then
+    if t.source == "mcp" or bind:match(JS_IDENTIFIER) then
       schemas[bind] = sandbox_schema(t) or {}
       local hidden = t.background_params
       tools[bind] = function(tool_input)
@@ -1628,51 +1527,31 @@ local function handler(input, ctx)
   else
     table.insert(preamble_parts, "globalThis.vars = {};\n")
   end
-  local libs = maki.agent.mcp_libraries(ctx)
-  if libs and #libs > 0 then
-    local ns_lines = {}
-    for _, lib in ipairs(libs) do
-      local lib_name = identifier_alias(lib.name)
-      if lib_name then
-        table.insert(ns_lines, string.format("globalThis.%s = {};\n", lib_name))
-        for _, fn in ipairs(lib.functions or {}) do
-          local raw_fn_name = fn.name
-          local fn_name = identifier_alias(raw_fn_name) or raw_fn_name
-          if fn_name then
-            local raw_wire = lib.name .. "__" .. raw_fn_name
-            local wire_alias = identifier_alias(raw_wire)
-            local wire = (tools[raw_wire] and raw_wire)
-              or (wire_alias and tools[wire_alias] and wire_alias)
-              or (lib_name .. "__" .. fn_name)
-            if tools[wire] then
-              if fn.schema then
-                schemas[wire] = fn.schema
-              end
-              -- A declared output schema means the result is JSON: decode it in
-              -- the sandbox so scripts work with objects, not strings. The raw
-              -- tool keeps its string contract for the host.
-              if fn.output_schema then
-                local raw_alias = "_raw_" .. wire
-                table.insert(ns_lines, string.format("const %s = %s;\n", raw_alias, wire))
-                table.insert(
-                  ns_lines,
-                  string.format(
-                    "globalThis.%s = async (o) => { const s = await %s(o); try { return JSON.parse(s); } catch { return s; } };\n",
-                    wire,
-                    raw_alias
-                  )
-                )
-              end
-              table.insert(ns_lines, string.format("globalThis.%s.%s = %s;\n", lib_name, fn_name, wire))
-              if raw_fn_name ~= fn_name then
-                table.insert(ns_lines, string.format("globalThis.%s[%q] = %s;\n", lib_name, raw_fn_name, wire))
-              end
-            end
-          end
-        end
+  local modules, modules_err = maki.agent.mcp_libraries(ctx)
+  if modules_err then
+    return { llm_output = CALLABLE_TOOLS_ERR .. modules_err, is_error = true }
+  end
+  local libs = mcp_bindings(modules, callable, true)
+  for _, lib in ipairs(libs) do
+    local namespace = string.format("globalThis[%q]", lib.js_name)
+    table.insert(preamble_parts, namespace .. " = Object.create(null);\n")
+    for _, fn in ipairs(lib.functions) do
+      local wire = string.format("globalThis[%q]", fn.bind)
+      if fn.output_schema then
+        table.insert(
+          preamble_parts,
+          string.format(
+            "%s = (raw => async o => { const s = await raw(o); try { return JSON.parse(s); } catch { return s; } })(%s);\n",
+            wire,
+            wire
+          )
+        )
+      end
+      table.insert(preamble_parts, string.format("%s[%q] = %s;\n", namespace, fn.js_name, wire))
+      if fn.name ~= fn.js_name then
+        table.insert(preamble_parts, string.format("%s[%q] = %s;\n", namespace, fn.name, wire))
       end
     end
-    table.insert(preamble_parts, table.concat(ns_lines))
   end
 
   local result, err = maki.interpreter.run(input.code, {

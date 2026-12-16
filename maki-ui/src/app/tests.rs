@@ -5125,6 +5125,62 @@ fn ctrl_enter_steers_while_streaming() {
     assert_eq!(app.queue.panel_entries()[0].text, "steer instruction");
 }
 
+#[test_case(Status::Idle, PLAIN_LINE, WRITTEN_MESSAGE, message_refused() ; "idle_message")]
+#[test_case(Status::Streaming, PLAIN_LINE, WRITTEN_MESSAGE, message_refused() ; "steer")]
+#[test_case(Status::Streaming, SHELL_LINE, WRITTEN_SHELL_LINE, run_refused() ; "shell")]
+fn ctrl_enter_checks_the_writer_before_taking_input(
+    status: Status,
+    text: &str,
+    what: &str,
+    reason: String,
+) {
+    let mut app = test_app();
+    app.status = status;
+    write_as(&mut app, text, named(only(Permission::Input)));
+    with_image(&mut app);
+    let version = app.input_box.buffer.version();
+
+    let actions = app.update(Msg::Key(kb::STEER.to_key_event()));
+
+    assert!(actions.is_empty());
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), text);
+    assert_eq!(app.input_box.buffer.version(), version);
+    assert!(app.input_box.has_images());
+    assert!(app.input_box.history().is_empty());
+    let refusal = written(WRITER, what, &reason);
+    assert_eq!(app.status_bar.flash_text(), Some(refusal.as_str()));
+}
+
+#[test]
+fn ctrl_enter_steers_an_authorized_message_with_its_image() {
+    let mut app = app_with_queued_message();
+    write_as(&mut app, PLAIN_LINE, named(sender()));
+    with_image(&mut app);
+
+    app.update(Msg::Key(kb::STEER.to_key_event()));
+
+    assert!(app.input_box.is_empty());
+    assert!(!app.queue.panel_entries()[0].is_steer);
+    assert!(matches!(
+        app.queue.remove(1),
+        Some(shared_queue::QueueItem::Steer(queued))
+            if queued.input.message == PLAIN_LINE && queued.input.images.len() == 1
+    ));
+}
+
+#[test]
+fn ctrl_enter_keeps_the_draft_without_a_queue() {
+    let mut app = streaming_app_without_queue();
+    app.input_box.set_input(PLAIN_LINE);
+
+    app.update(Msg::Key(kb::STEER.to_key_event()));
+
+    assert_eq!(app.input_box.buffer.value(), PLAIN_LINE);
+    assert!(app.input_box.history().is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(queue::NO_QUEUE_ERR));
+}
+
 #[test]
 fn ctrl_enter_while_idle_starts_run() {
     let mut app = test_app();
@@ -8963,10 +9019,12 @@ end)
 /// The Enter typed while the `x` handler ran waited for it. Once the handler
 /// changed the input, the user never saw what the Enter would send, so it
 /// sends nothing, whatever the plugin may do.
-#[test_case(&rewriting_plugin("hello"), &["input", "agent", "session_read", "session_write"], "hello", Some(INPUT_CHANGED_UNSENT) ; "a_message")]
-#[test_case(MOVING_X_PLUGIN, &["input", "agent", "session_read"], "hi", Some(INPUT_CHANGED_UNSENT) ; "a_moved_cursor")]
-#[test_case(IDLE_X_PLUGIN, &["session_read"], "", None ; "an_untouched_input_needs_nothing_more")]
+#[test_case(key(KeyCode::Enter), &rewriting_plugin("hello"), &["input", "agent", "session_read", "session_write"], "hello", Some(INPUT_CHANGED_UNSENT) ; "a_message")]
+#[test_case(kb::STEER.to_key_event(), &rewriting_plugin("hello"), &["input", "agent", "session_read", "session_write"], "hello", Some(INPUT_CHANGED_UNSENT) ; "ctrl_enter")]
+#[test_case(key(KeyCode::Enter), MOVING_X_PLUGIN, &["input", "agent", "session_read"], "hi", Some(INPUT_CHANGED_UNSENT) ; "a_moved_cursor")]
+#[test_case(key(KeyCode::Enter), IDLE_X_PLUGIN, &["session_read"], "", None ; "an_untouched_input_needs_nothing_more")]
 fn an_enter_held_while_a_handler_changed_the_input_sends_nothing(
+    submit: KeyEvent,
     source: &str,
     grants: &[&str],
     left: &str,
@@ -8976,7 +9034,7 @@ fn an_enter_held_while_a_handler_changed_the_input_sends_nothing(
     let (mut app, mut ui) = hosted_app(&mut host);
 
     type_keys(&mut app, "hix");
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.update(Msg::Key(submit));
     serve_handler(&mut app, &mut ui);
 
     assert_eq!(app.input_box.buffer.value(), left);
@@ -9304,13 +9362,14 @@ fn a_command_a_plugin_wrote_runs_once_the_user_retypes_it() {
 
 /// A login retry sends none of the text, so the input stays as it was and
 /// history does not keep it for a recall to bring back as the user's.
-#[test]
-fn a_login_retry_leaves_the_input_alone() {
+#[test_case(key(KeyCode::Enter) ; "enter")]
+#[test_case(kb::STEER.to_key_event() ; "ctrl_enter")]
+fn a_login_retry_leaves_the_input_alone(submit: KeyEvent) {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     app.chats[MAIN_CHAT].auth_parked = true;
     write_as(&mut app, SHELL_LINE, named(only(Permission::Input)));
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
+    app.update(Msg::Key(submit));
     assert!(!app.chats[MAIN_CHAT].auth_parked);
     assert_eq!(app.input_box.buffer.value(), SHELL_LINE);
     assert!(app.input_box.history().is_empty());
@@ -11864,11 +11923,13 @@ fn app_with_subagent_inbox() -> (App, Arc<SessionControl>) {
 /// A message typed in a running subagent's chat is for that subagent: it
 /// waits in its inbox, shows in that chat's queue panel, and leaves the
 /// session queue and the main chat alone.
-#[test]
-fn submit_in_subagent_chat_queues_for_that_subagent() {
+#[test_case(key(KeyCode::Enter) ; "enter")]
+#[test_case(kb::STEER.to_key_event() ; "ctrl_enter")]
+fn submit_in_subagent_chat_queues_for_that_subagent(submit: KeyEvent) {
     let (mut app, inbox) = app_with_subagent_inbox();
     let main_messages = app.chats[0].message_count();
-    let actions = type_and_submit(&mut app, "q");
+    type_keys(&mut app, "q");
+    let actions = app.update(Msg::Key(submit));
     assert!(actions.is_empty());
     assert_eq!(inbox.texts(), ["q"]);
     assert!(app.queue.is_empty());

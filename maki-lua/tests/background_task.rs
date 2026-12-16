@@ -1310,6 +1310,83 @@ fn after_accepts_already_completed_dependency() {
     );
 }
 
+const GATE_NAME: &str = "Gate";
+const GATE_CALL_ID: &str = "toolu_gate";
+const GATE_RESULT: &str = "gate opened";
+const REPLACEMENT_CALL_ID: &str = "toolu_replacement";
+const REPLACEMENT_RESULT: &str = "replacement answer";
+
+#[test_case(false, false ; "completed_output_survives_reuse")]
+#[test_case(true, false ; "stopped_dependency_stays_failed")]
+#[test_case(false, true ; "reuse_is_not_a_cycle")]
+fn after_keeps_the_original_task_when_its_name_is_reused(stopped: bool, chained: bool) {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let reg = Arc::clone(&host.reg);
+    let chat = Chat::live();
+    let (_run, run_token) = CancelToken::new();
+    let launch = |id: &str, input: Value, parked: &Parked| {
+        let (mut ctx, events) = call_ctx(&reg, chat.id, &run_token, id);
+        ctx.provider = Arc::clone(&parked.provider);
+        let receipt = exec(&reg, TASK_TOOL, input, &ctx);
+        assert!(receipt.backgrounded, "{}", receipt.output.as_text());
+        events
+    };
+
+    let gate = Parked::new(GATE_RESULT);
+    let hawk = Parked::new(RESULT);
+    let nyx = Parked::new(DOWNSTREAM_RESULT);
+    let replacement = Parked::new(REPLACEMENT_RESULT);
+    let _gate_events = launch(GATE_CALL_ID, task_input_named(GATE_NAME), &gate);
+    gate.wait_started();
+    let _hawk_events = launch(CALL_ID, task_input(), &hawk);
+    hawk.wait_started();
+    let mut input = task_input_named(SECOND_CODENAME);
+    input["after"] = json!([GATE_NAME, CODENAME, CODENAME]);
+    let _nyx_events = launch(SECOND_CALL_ID, input, &nyx);
+
+    if stopped {
+        let mut agent = chat.seed.tool_context(CancelToken::none());
+        agent.mailbox = Some(chat.mailbox.clone());
+        let stop = exec(&reg, STOP_TOOL, json!({ "id": CODENAME }), &agent);
+        assert!(!stop.is_error, "{}", stop.output.as_text());
+    } else {
+        hawk.release.send(()).unwrap();
+    }
+    assert_eq!(host.task_done().is_error, stopped);
+
+    let mut input = task_input();
+    if chained {
+        input["after"] = json!([SECOND_CODENAME]);
+    }
+    let _replacement_events = launch(REPLACEMENT_CALL_ID, input, &replacement);
+    replacement.release.send(()).unwrap();
+    if !chained {
+        assert!(!host.task_dones(&[REPLACEMENT_CALL_ID])[0].is_error);
+    }
+    nyx.release.send(()).unwrap();
+    gate.release.send(()).unwrap();
+    let ids = if chained {
+        &[SECOND_CALL_ID, REPLACEMENT_CALL_ID][..]
+    } else {
+        &[SECOND_CALL_ID][..]
+    };
+    let done = host.task_dones(ids);
+    if stopped {
+        assert!(done[0].is_error);
+        assert!(done[0].output.as_text().contains(DEP_FAILED_ERR));
+        assert!(nyx.started.try_recv().is_err());
+    } else {
+        assert!(done.iter().all(|task| !task.is_error));
+        let prompt = nyx.user_turns.recv_timeout(WAIT).unwrap().join("\n");
+        assert_eq!(
+            prompt,
+            format!(
+                "{DEP_CONTEXT_MARKER}\n\n[{GATE_NAME}]\n{GATE_RESULT}\n\n[{CODENAME}]\n{RESULT}\n\n{PROMPT}"
+            )
+        );
+    }
+}
+
 #[test]
 fn after_fails_fast_when_upstream_is_stopped() {
     let mut host = Host::task(Arc::new(ToolRegistry::new()));

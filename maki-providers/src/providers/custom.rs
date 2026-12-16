@@ -26,6 +26,11 @@ pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
     }
 }
 
+pub(crate) fn responses_configured() -> bool {
+    let slug = RESPONSES_SPEC.slug;
+    ProvidersConfig::load().get(slug).is_some() || resolve_base_url(slug, None).is_some()
+}
+
 pub(crate) fn is_declared(slug: &str) -> bool {
     slug == RESPONSES_SPEC.slug || ProvidersConfig::load_or_default().get(slug).is_some()
 }
@@ -291,16 +296,19 @@ pub fn default_model(slug: &str) -> Option<Model> {
     Some(model_from_def(def, &RESPONSES_SPEC, slug, id))
 }
 
+pub(crate) fn configured_specs(slug: &str, def: &ProviderDef) -> Vec<String> {
+    def.models
+        .iter()
+        .map(|m| format!("{slug}/{}", m.id))
+        .collect()
+}
+
 pub async fn discover_models(timeouts: Timeouts, mut emit: impl FnMut(ModelBatch)) {
     let config = blocking(ProvidersConfig::load).await;
     let mut entries = custom_entries(&config);
     entries.sort_by_key(|(_, def)| def.discover_models);
     for (slug, def) in entries {
-        let mut models: Vec<String> = def
-            .models
-            .iter()
-            .map(|m| format!("{slug}/{}", m.id))
-            .collect();
+        let mut models = configured_specs(slug, def);
         let has_key = KeyPool::resolve(slug, &resolve_api_key_env(slug, Some(def))).is_ok();
         let is_local = def
             .base_url
@@ -337,17 +345,55 @@ pub async fn discover_models(timeouts: Timeouts, mut emit: impl FnMut(ModelBatch
 
 async fn probe(slug: &str, timeouts: Timeouts) -> Result<Vec<String>, AgentError> {
     let models = create(slug, timeouts)?.list_models().await?;
-    model_registry::set_known_models(slug, models.clone());
-    Ok(models
-        .into_iter()
-        .map(|m| format!("{slug}/{}", m.id))
-        .collect())
+    let specs = models.iter().map(|m| format!("{slug}/{}", m.id)).collect();
+    model_registry::set_known_models(slug, models);
+    Ok(specs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::isolated_home;
+    use maki_config::providers::set_override;
     use test_case::test_case;
+
+    #[tokio::test]
+    async fn responses_discovery_failure_preserves_cached_metadata_and_declared_fallback() {
+        const SLUG: &str = "probe-failure";
+        const DECLARED: &str = "configured";
+        const CACHED: &str = "discovered";
+        const WINDOW: u32 = 65_536;
+        let _home = isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.providers.insert(
+            SLUG.into(),
+            ProviderDef {
+                base_url: Some("http://localhost:invalid-port".into()),
+                discover_models: true,
+                ..responses_def(DECLARED)
+            },
+        );
+        let _guard = set_override(config);
+        model_registry::set_known_models(
+            SLUG,
+            vec![ModelInfo {
+                context_window: Some(WINDOW),
+                ..ModelInfo::id_only(CACHED.into())
+            }],
+        );
+        let mut batches = Vec::new();
+        discover_models(Timeouts::default(), |batch| batches.push(batch)).await;
+        let batch = batches.pop().unwrap();
+        assert!(matches!(batch.status, ProviderStatus::Failed(_)));
+        assert_eq!(batch.models, [format!("{SLUG}/{DECLARED}")]);
+        assert_eq!(
+            model_registry::discovered(SLUG, CACHED)
+                .unwrap()
+                .context_window,
+            Some(WINDOW)
+        );
+        assert!(model_registry::discovered(SLUG, DECLARED).is_none());
+    }
 
     fn responses_def(model_id: &str) -> ProviderDef {
         serde_json::from_str(&format!(r#"{{"models":[{{"id":"{model_id}"}}]}}"#)).unwrap()

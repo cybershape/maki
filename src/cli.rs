@@ -90,6 +90,10 @@ pub struct Cli {
     #[arg(long, hide = true, exclusive = true, value_name = "BASE")]
     pub herdr_task: Option<String>,
 
+    #[cfg(unix)]
+    #[arg(long, hide = true, exclusive = true, value_name = "SOCKET")]
+    pub herdr_bash: Option<PathBuf>,
+
     /// Non-interactive mode. Runs the prompt and exits. Compatible with Claude Code's --print flag
     #[arg(short, long)]
     pub print: bool,

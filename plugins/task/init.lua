@@ -26,6 +26,7 @@ local MAX_CODENAME_LEN = 40
 local BAD_CODENAME = "name must be a non-empty single line of at most 40 bytes"
 local TAKEN_CODENAME = "codename '%s' is already taken by a running task (taken: %s). Pick another."
 local DEFAULT_SCOPE = "__default__"
+local DEP_REGISTRATION_YIELDS = 2
 local AFTER_ARRAY_ERR = "after must be an array of task codenames"
 local AFTER_EMPTY_ERR = "after entries must be non-empty task codenames"
 local AFTER_SELF_ERR = "task '%s' cannot depend on itself"
@@ -80,37 +81,43 @@ local function parse_after(raw, self_name)
   return deps, nil
 end
 
-local function has_cycle(scope, start_name)
-  local active = active_tasks[scope]
-  if not active then
-    return false
-  end
-  local visiting, visited = {}, {}
-  local function dfs(name)
-    if visiting[name] then
-      return true
-    end
-    if visited[name] then
-      return false
-    end
-    visiting[name] = true
-    local node = active[name]
-    if node then
-      for _, dep in ipairs(node.deps) do
-        if dfs(dep) then
-          return true
-        end
+local function bind_deps(scope, deps)
+  local active, completed = active_tasks[scope], completed_tasks[scope]
+  local missing
+  for i, dep in ipairs(deps) do
+    if type(dep) == "string" then
+      local node = (active and active[dep]) or (completed and completed[dep])
+      if node then
+        deps[i] = node
+      else
+        missing = missing or dep
       end
     end
-    visiting[name] = nil
-    visited[name] = true
-    return false
   end
-  return dfs(start_name)
+  return missing
 end
 
-local function lookup_dep(scope, dep)
-  return (active_tasks[scope] and active_tasks[scope][dep]) or (completed_tasks[scope] and completed_tasks[scope][dep])
+local function has_cycle(scope, start)
+  local visiting, visited = {}, {}
+  local function dfs(node)
+    if visiting[node] then
+      return true
+    end
+    if visited[node] or node.done then
+      return false
+    end
+    visiting[node] = true
+    bind_deps(scope, node.deps)
+    for _, dep in ipairs(node.deps) do
+      if type(dep) == "table" and dfs(dep) then
+        return true
+      end
+    end
+    visiting[node] = nil
+    visited[node] = true
+    return false
+  end
+  return dfs(start)
 end
 
 local function settle_node(scope, node, output, is_error, err_msg)
@@ -118,6 +125,7 @@ local function settle_node(scope, node, output, is_error, err_msg)
     return
   end
   node.done = true
+  node.deps = nil
   node.failed = is_error or err_msg ~= nil
   node.err = err_msg or (is_error and output) or nil
   node.output = output
@@ -281,34 +289,26 @@ local function handler(input, ctx)
     return { llm_output = msg, is_error = true }
   end
 
+  local missing = bind_deps(scope, deps)
   local prepared, prepare_err = Runner.prepare(input, ctx)
   if prepare_err then
     return fail_early(prepare_err)
   end
 
-  if #deps > 0 then
-    -- Yield briefly so sibling tasks launched in the same turn or batch register first.
-    for _ = 1, 2 do
-      local all_known = true
-      for _, dep in ipairs(deps) do
-        if not lookup_dep(scope, dep) then
-          all_known = false
-          break
-        end
-      end
-      if all_known then
+  if missing then
+    for _ = 1, DEP_REGISTRATION_YIELDS do
+      maki.async.sleep(0)
+      missing = bind_deps(scope, deps)
+      if not missing then
         break
       end
-      maki.async.sleep(0)
     end
-    for _, dep in ipairs(deps) do
-      if not lookup_dep(scope, dep) then
-        return fail_early(string.format(AFTER_UNKNOWN_ERR, dep))
-      end
+    if missing then
+      return fail_early(string.format(AFTER_UNKNOWN_ERR, missing))
     end
-    if has_cycle(scope, name) then
-      return fail_early(string.format(AFTER_CYCLE_ERR, name))
-    end
+  end
+  if #deps > 0 and has_cycle(scope, node) then
+    return fail_early(string.format(AFTER_CYCLE_ERR, name))
   end
 
   -- Opened before the slot wait, so a moved task waiting for a slot can
@@ -339,9 +339,8 @@ local function handler(input, ctx)
     if #deps > 0 then
       local pending_names = {}
       for _, dep in ipairs(deps) do
-        local dep_node = lookup_dep(scope, dep)
-        if dep_node and not dep_node.done then
-          pending_names[#pending_names + 1] = dep
+        if not dep.done then
+          pending_names[#pending_names + 1] = dep.name
         end
       end
       if #pending_names > 0 then
@@ -349,30 +348,22 @@ local function handler(input, ctx)
         waiting:line({ { string.format(WAITING_FOR_DEPS, table.concat(pending_names, ", ")), "dim" } })
         ctx:live_buf(waiting)
       end
-      local dep_outputs = {}
       for _, dep in ipairs(deps) do
-        local dep_node = lookup_dep(scope, dep)
-        while dep_node and not dep_node.done do
-          if not dep_node.sem then
-            dep_node.sem = maki.async.semaphore(1)
-            dep_node.permit = dep_node.sem:acquire()
+        if not dep.done then
+          if not dep.sem then
+            dep.sem = maki.async.semaphore(1)
+            dep.permit = dep.sem:try_acquire()
           end
-          local p = dep_node.sem:acquire()
-          p:release()
-          dep_node = lookup_dep(scope, dep)
+          dep.sem:acquire():release()
         end
-        if not dep_node then
-          return { llm_output = string.format(AFTER_UNKNOWN_ERR, dep), is_error = true }
-        end
-        if dep_node.failed then
-          local reason = dep_node.err or dep_node.output
-          local msg = reason and reason ~= "" and string.format(AFTER_FAILED_ERR, dep, reason)
-            or string.format(AFTER_CANCELLED_ERR, dep)
+        if dep.failed then
+          local reason = dep.err or dep.output
+          local msg = reason and reason ~= "" and string.format(AFTER_FAILED_ERR, dep.name, reason)
+            or string.format(AFTER_CANCELLED_ERR, dep.name)
           return { llm_output = msg, is_error = true }
         end
-        dep_outputs[#dep_outputs + 1] = { name = dep, output = dep_node.output }
       end
-      prepared.message = with_dep_context(prepared.message, dep_outputs)
+      prepared.message = with_dep_context(prepared.message, deps)
       if waiting then
         waiting:set_lines({})
       end

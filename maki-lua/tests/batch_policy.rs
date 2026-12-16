@@ -16,7 +16,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
-use maki_agent::tools::{FileKey, ToolContext, ToolExecResult, ToolRegistry};
+use maki_agent::tools::{FileKey, ToolContext, ToolExecResult, ToolRegistry, WRITE_TOOL_NAME};
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
     SessionMailbox, SharedBuf, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput, result_notice,
@@ -67,6 +67,7 @@ const PAINT_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
 const EDIT_TOOL: &str = "edit";
 const EDIT_TARGET: &str = "f.rs";
+const STALE_READ_MSG: &str = "file changed since last read";
 const STATUS_SUCCESS: &str = "success";
 const STATUS_ERROR: &str = "error";
 const MARKER_A: &str = "AAA";
@@ -1449,17 +1450,49 @@ fn stale_edit_requires_unique_exact_match(
         result.output.as_text()
     );
     if expected.is_none() {
-        assert!(
-            result
-                .output
-                .as_text()
-                .contains("file changed since last read")
-        );
+        assert!(result.output.as_text().contains(STALE_READ_MSG));
     }
     assert_eq!(
         fs::read_to_string(path).unwrap(),
         expected.unwrap_or(current)
     );
+}
+
+#[test_case(false, true ; "replace")]
+#[test_case(true, true ; "append")]
+#[test_case(false, false ; "check_disabled")]
+fn write_after_external_change(append: bool, check: bool) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join(EDIT_TARGET);
+    let (reg, _host) = real_builtins();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.config.stale_read_check = check;
+    let input = json!({"path":path,"content":MARKER_A,"append":append});
+    fs::write(&path, MARKER_A).unwrap();
+    File::open(&path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+    let key = FileKey::new(&path);
+    ctx.file_access.record_read(&key).unwrap();
+    fs::write(&path, MARKER_B).unwrap();
+
+    let result = exec(&reg, WRITE_TOOL_NAME, input.clone(), &ctx);
+    if append {
+        assert!(!result.is_error, "{}", result.output.as_text());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("{MARKER_B}{MARKER_A}")
+        );
+    } else if !check {
+        assert!(!result.is_error, "{}", result.output.as_text());
+        assert_eq!(fs::read_to_string(path).unwrap(), MARKER_A);
+    } else {
+        assert!(result.is_error && result.output.as_text().contains(STALE_READ_MSG));
+        assert_eq!(fs::read_to_string(&path).unwrap(), MARKER_B);
+        assert!(ctx.file_access.check_before_edit(&key).is_err());
+        ctx.file_access.record_read(&key).unwrap();
+        let retry = exec(&reg, WRITE_TOOL_NAME, input, &ctx);
+        assert!(!retry.is_error, "{}", retry.output.as_text());
+        assert_eq!(fs::read_to_string(path).unwrap(), MARKER_A);
+    }
 }
 
 fn real_builtins() -> (Arc<ToolRegistry>, PluginHost) {

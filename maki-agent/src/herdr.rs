@@ -1,5 +1,7 @@
 //! Local Herdr Core generation 1 JSON-RPC, in newline-delimited mode.
 
+#[cfg(unix)]
+pub mod bash;
 mod launch_env;
 mod result;
 
@@ -275,6 +277,14 @@ impl Core {
     }
 
     pub async fn launch(&self, config: LaunchConfig) -> Result<String, LaunchError> {
+        self.launch_terminal(config, true).await
+    }
+
+    async fn launch_terminal(
+        &self,
+        config: LaunchConfig,
+        agent: bool,
+    ) -> Result<String, LaunchError> {
         #[derive(Deserialize)]
         struct Started {
             address: String,
@@ -296,8 +306,15 @@ impl Core {
             .ok_or_else(|| "launch cwd is not UTF-8".to_owned())?;
         let mut argv = vec![exe];
         argv.extend(config.args);
-        let worker_env = launch_env::prepare(&argv, config.env)
-            .map_err(|e| format!("Core worker environment: {e}"))?;
+        let worker_env = if agent {
+            launch_env::prepare(&argv, config.env)
+                .map_err(|e| format!("Core worker environment: {e}"))?
+        } else {
+            launch_env::Handoff {
+                env: config.env,
+                delivery: None,
+            }
+        };
         let params = json!({
             "argv": argv,
             "cwd": cwd,
@@ -305,7 +322,7 @@ impl Core {
             "labels": config.labels,
             "name": config.name,
             "caller": env::var("HC_TERMINAL_ID").ok(),
-            "outlive_parent": true,
+            "outlive_parent": agent,
             "no_notify": true,
             "wait": false,
         });

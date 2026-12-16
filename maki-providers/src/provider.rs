@@ -11,16 +11,17 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use maki_config::ModelPolicy;
+use maki_config::providers::ProvidersConfig;
 use maki_storage::blocking;
 use maki_storage::frame::ReasoningFrame;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::Effort;
 
 use crate::model::{Model, ModelInfo};
-use crate::model_registry::{discovery_complete, set_known_models};
+use crate::model_registry::{discovery_complete, has_live_models, set_known_models};
 
 use crate::providers::{KeyRotation, Timeouts, custom, plugin};
-use crate::spec::{Owner, ProviderRegistry, ProviderSpec};
+use crate::spec::{Owner, ProviderRegistry, ProviderSpec, RESPONSES_SPEC};
 use crate::{AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse};
 
 /// A headless run waits for its listing, so a hung endpoint must not hold up
@@ -249,6 +250,7 @@ pub(crate) fn build_registry() -> Vec<(&'static ProviderSpec, Box<dyn Provider>)
     let timeouts = Timeouts::default();
     ProviderRegistry::all()
         .into_iter()
+        .filter(|spec| spec.slug != RESPONSES_SPEC.slug || custom::responses_configured())
         .filter_map(|spec| {
             provider_for_slug(spec.slug, timeouts)
                 .inspect_err(|_| warn!(provider = spec.slug, "failed to create provider, skipping"))
@@ -309,7 +311,16 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
             .flat_map(|entry| &entry.prefixes)
             .map(move |prefix| format!("{slug}/{prefix}"))
     };
+    let responses_fallback = || {
+        ProvidersConfig::load()
+            .get(slug)
+            .map(|def| custom::configured_specs(slug, def))
+            .unwrap_or_default()
+    };
     let (models, status) = match listed {
+        Ok(models) if slug == RESPONSES_SPEC.slug && models.is_empty() => {
+            (responses_fallback(), ProviderStatus::Live)
+        }
         Ok(models) => {
             let mut specs: Vec<String> =
                 models.iter().map(|m| format!("{slug}/{}", m.id)).collect();
@@ -336,7 +347,12 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
         Err(e) => {
             warn!(provider = slug, error = %e, "failed to list models, using static fallback");
             let warning = format!("{}: {e} (using static fallback)", spec.display_name);
-            (curated().collect(), ProviderStatus::Failed(warning))
+            let fallback = if slug == RESPONSES_SPEC.slug {
+                responses_fallback()
+            } else {
+                curated().collect()
+            };
+            (fallback, ProviderStatus::Failed(warning))
         }
     };
     ModelBatch {
@@ -351,10 +367,13 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
 /// again. It waits at most [`DISCOVERY_WAIT`] and only fills the registry, it is
 /// [`refresh_model`] that reads it back into a model.
 pub async fn discover_provider(model: &Model, provider: &dyn Provider) -> Result<(), AgentError> {
-    let Some(spec) = ProviderRegistry::get(&model.provider)
-        .filter(|spec| !discovery_complete(spec.slug))
-        .filter(|spec| spec.accepts_arbitrary_models || provider.needs_model_discovery())
-    else {
+    let Some(spec) = ProviderRegistry::get(&model.provider).filter(|spec| {
+        if provider.needs_model_discovery() {
+            !has_live_models(spec.slug)
+        } else {
+            spec.accepts_arbitrary_models && !discovery_complete(spec.slug)
+        }
+    }) else {
         return Ok(());
     };
     remember_models(spec.slug, provider, DISCOVERY_WAIT).await
@@ -396,6 +415,8 @@ async fn remember_models(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::isolated_home;
+    use maki_config::providers::set_override;
     use std::future::{pending, ready};
 
     use test_case::test_case;
@@ -479,6 +500,32 @@ mod tests {
 
     fn must_not_list() -> BoxFuture<'static, Listed> {
         unreachable!("{ROWS_COVER_IT}")
+    }
+
+    #[tokio::test]
+    async fn responses_discovery_skips_unconfigured_and_falls_back_on_missing_url() {
+        let _home = isolated_home();
+        let slug = RESPONSES_SPEC.slug;
+        let mut config = ProvidersConfig::default();
+        {
+            let _guard = set_override(config.clone());
+            assert!(!custom::responses_configured());
+        }
+        config.providers.insert(
+            slug.into(),
+            serde_json::from_str(r#"{"models":[{"id":"configured"}]}"#).unwrap(),
+        );
+        let _guard = set_override(config);
+        assert!(custom::responses_configured());
+        let provider = custom::create(slug, Timeouts::default()).unwrap();
+        let listed = provider.list_models().await;
+        assert!(matches!(listed, Err(AgentError::Config { .. })));
+        let batch = listing_batch(&RESPONSES_SPEC, &listed);
+        assert!(matches!(batch.status, ProviderStatus::Failed(_)));
+        assert_eq!(batch.models, ["responses/configured"]);
+        let empty = listing_batch(&RESPONSES_SPEC, &Ok(Vec::new()));
+        assert_eq!(empty.status, ProviderStatus::Live);
+        assert_eq!(empty.models, batch.models);
     }
 
     #[tokio::test]

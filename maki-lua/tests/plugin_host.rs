@@ -5891,6 +5891,39 @@ fn request_tool_names(reg: &ToolRegistry, agent: &maki_config::AgentConfig) -> V
         .collect()
 }
 
+#[test_case::test_case(true ; "enabled")]
+#[test_case::test_case(false ; "disabled")]
+fn scope_switch_controls_tools_and_prompt_hints(enabled: bool) {
+    let reg = fresh_registry();
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let config = host
+        .send_run_init_lua(
+            format!("maki.setup({{ plugins = {{ scope = {{ enabled = {enabled} }} }} }})"),
+            "test_init.lua".into(),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .into_config(&[])
+        .unwrap();
+    host.load_builtins(&config.plugins).unwrap();
+    let names = request_tool_names(&reg, &config.agent);
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    for tool in ["scope_open", "scope_close", "scope_next"] {
+        assert_eq!(reg.has(tool), enabled);
+        assert_eq!(names.iter().any(|name| name == tool), enabled);
+        for id in [PromptId::System, PromptId::Research, PromptId::General] {
+            assert_eq!(
+                slots
+                    .render(id, &Vars::new(), SNAPSHOT_INSTRUCTIONS)
+                    .contains(tool),
+                enabled
+            );
+        }
+    }
+    assert!(reg.has(TASK_TOOL));
+}
+
 /// Disabling task hides its delegation tools from the model, but the plugin
 /// still loads: its picker and task_stop serve the background tasks of every
 /// plugin, so a background bash keeps its /tasks, Ctrl+X and stop.

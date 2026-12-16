@@ -516,6 +516,9 @@ All fields are optional. Typos in field names cause an error right away.
          Each plugin checks its own options at startup. A typo, a wrong \
          type, or an unknown plugin name gives you a clear error right \
          away.\n\n\
+         Set `plugins.scope.enabled = false` to remove `scope_open`, `scope_close`, \
+         `scope_next` and their prompt hints. When you resume a session, previously \
+         folded scopes stay folded and an unfinished scope no longer blocks tasks.\n\n\
          The edit plugin's extra tools are options too: \
          `plugins.edit = {{ multiedit = false, insert_lines = true }}`. \
          The old `tools` table is gone. If your config still uses it, \
@@ -531,6 +534,7 @@ All fields are optional. Typos in field names cause an error right away.
 maki.setup({{
     plugins = {{
         bash = {{ timeout_secs = 180 }},
+        scope = {{ enabled = false }},
         websearch = {{ enabled = false }},
     }},
 }})

@@ -2,11 +2,6 @@
 //! discovery instantly instead of waiting on every provider's /models
 //! endpoint. Live discovery always runs right after, and each provider's live
 //! answer replaces what the cache said about it.
-//!
-//! The cache only ever feeds the picker list. It never touches the model
-//! registry, so pricing, context windows and
-//! [`crate::model_registry::discovery_complete`] only ever see this run's
-//! probe.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -256,18 +251,40 @@ fn replay_sync(path: &Path, policy: &ModelPolicy, fingerprint: &str, now_ms: u64
 /// An empty result is worth recording when discovery itself worked: nothing is
 /// configured or authenticated any more, and saying so is what stops
 /// yesterday's list replaying at every start after a logout or a revoked key.
-/// An empty result from a degraded run is a failed probe, so an existing good
-/// cache survives it for the next start.
 async fn store_discovery(path: PathBuf, listing: &Listing, fingerprint: String, now_ms: u64) {
-    if listing.live.is_empty() && listing.degraded {
-        return;
-    }
-    let cache = ModelsCache {
+    let mut cache = ModelsCache {
         fingerprint,
         written_at: now_ms,
         specs: listing.live.clone(),
         models: model_registry::all_known_models(),
     };
+    if listing.degraded {
+        if !listing
+            .providers
+            .values()
+            .any(|status| matches!(status, ProviderStatus::Live | ProviderStatus::MissingKey))
+        {
+            return;
+        }
+        let failed =
+            |slug: &str| matches!(listing.providers.get(slug), Some(ProviderStatus::Failed(_)));
+        cache.specs.retain(|spec| !failed(provider_of(spec)));
+        cache
+            .models
+            .retain(|slug, _| matches!(listing.providers.get(slug), Some(ProviderStatus::Live)));
+        if let Some(mut old) = load_from(&path).await
+            && old.fingerprint == cache.fingerprint
+            && now_ms.saturating_sub(old.written_at) <= MAX_AGE_MS
+        {
+            old.specs.retain(|spec| failed(provider_of(spec)));
+            old.models.retain(|slug, _| failed(slug));
+            if !old.specs.is_empty() || !old.models.is_empty() {
+                cache.written_at = old.written_at;
+                cache.specs.extend(old.specs);
+                cache.models.extend(old.models);
+            }
+        }
+    }
     blocking(move || store_at(&path, &cache)).await;
 }
 
@@ -452,6 +469,49 @@ mod tests {
         let shown = listing.snapshot();
         assert_eq!(shown.specs, ["b/cached"]);
         assert_eq!(shown.providers["a"], ProviderStatus::MissingKey);
+    }
+
+    #[tokio::test]
+    async fn responses_discovery_fallback_does_not_replace_the_last_good_snapshot() {
+        const FAILED: &str = "probe failed";
+        let (_dir, path) = cache_file(&["a/discovered"]);
+        let mut listing = Listing::default();
+        listing.add_live(&batch(
+            "a",
+            &["a/configured"],
+            ProviderStatus::Failed(FAILED.into()),
+        ));
+        store_discovery(path.clone(), &listing, FINGERPRINT.into(), NOW + 1).await;
+        let cache = load_from(&path).await.unwrap();
+        assert_eq!(cache.specs, ["a/discovered"]);
+        assert_eq!(cache.written_at, NOW);
+        assert_eq!(listing.finish().specs, ["a/configured"]);
+    }
+
+    #[test_case(FINGERPRINT, NOW + 1, &["b/new", "a/discovered"], NOW ; "retains_failed_only")]
+    #[test_case("other", NOW + 1, &["b/new"], NOW + 1 ; "ignores_other_account")]
+    #[test_case(FINGERPRINT, NOW + MAX_AGE_MS + 1, &["b/new"], NOW + MAX_AGE_MS + 1 ; "ignores_expired")]
+    #[tokio::test]
+    async fn partial_discovery_updates_successful_providers(
+        fingerprint: &str,
+        now: u64,
+        expected: &[&str],
+        written_at: u64,
+    ) {
+        const FAILED: &str = "probe failed";
+        let (_dir, path) = cache_file(&["a/discovered", "b/old", "c/old"]);
+        let mut listing = Listing::default();
+        listing.add_live(&batch(
+            "a",
+            &["a/static"],
+            ProviderStatus::Failed(FAILED.into()),
+        ));
+        listing.add_live(&batch("b", &["b/new"], ProviderStatus::Live));
+        listing.add_live(&batch("c", &[], ProviderStatus::MissingKey));
+        store_discovery(path.clone(), &listing, fingerprint.into(), now).await;
+        let cache = load_from(&path).await.unwrap();
+        assert_eq!(cache.specs, expected);
+        assert_eq!(cache.written_at, written_at);
     }
 
     #[test_case(&[],            true,  &["good/model"] ; "degraded_empty_keeps_cache")]

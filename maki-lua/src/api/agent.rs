@@ -48,7 +48,7 @@ use tracing::info;
 use super::herdr::Worker;
 use crate::HERDR_CHILD_PLUGIN;
 use crate::api::session::{not_live, required_session};
-use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
+use crate::api::tool::{audiences_to_lua, format_name, mcp_js_names, parse_audience};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
@@ -902,11 +902,10 @@ async fn delegation(
         "thinking": request.thinking.to_string(), "fast": request.fast, "tools": names,
         "mode": if agent.mode.plan_path().is_some() { "plan" } else { "build" },
         "plan_path": agent.mode.plan_path(), "mcp": mcp, "can_ask": agent.user_response_rx.is_some() && agent.task_id.is_none(),
-        "permission_rules": agent.permissions.session_rules_snapshot(),
-        "project_trusted": agent.permissions.project_is_trusted(),
+        "parent_permissions": try_pair!(agent.permissions.share_permissions()),
+        "project_grant": agent.permissions.project_config().delegation(),
         "no_plugins": crate::herdr::no_plugins(),
         "max_turns": agent.config.max_turns,
-        "yolo": agent.permissions.is_yolo(),
     });
     Ok((Some(json_to_lua(&lua, &settings)?), None))
 }
@@ -976,6 +975,7 @@ async fn mcp_libraries(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pa
         for (i, m) in mcp.modules().iter().enumerate() {
             let module_tbl = lua.create_table()?;
             module_tbl.set("name", m.name.as_str())?;
+            module_tbl.set("js_names", json_to_lua(&lua, &mcp_js_names(m))?)?;
             module_tbl.set("description", m.description.as_str())?;
             let funcs_tbl = lua.create_table()?;
             for (j, f) in m.functions.iter().enumerate() {

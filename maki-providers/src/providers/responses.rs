@@ -6,7 +6,8 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use reqwest::Client;
 use reqwest::header::HeaderMap;
-use serde_json::{Map, Value, json};
+use serde::de::Error as _;
+use serde_json::{Error as JsonError, Map, Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, warn};
@@ -16,6 +17,7 @@ use crate::error::{
     TOOL_RESPONSE_LIMIT,
 };
 use crate::model::{Model, ModelInfo};
+use crate::model_registry;
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::repetition::RepetitionWatch;
 use crate::providers::{ResolvedAuth, SseBody, Timeouts, ok_sse, sse_error_status};
@@ -569,8 +571,25 @@ fn parse_pricing(pricing_val: &Value) -> Option<crate::model::ModelPricing> {
     })
 }
 
+fn parse_model_list(text: &str) -> Result<Vec<ModelInfo>, JsonError> {
+    let value: Value = serde_json::from_str(text)?;
+    let rows = value["data"]
+        .as_array()
+        .or_else(|| value["models"].as_array())
+        .ok_or_else(|| JsonError::custom("expected a data or models array from /models"))?;
+    let mut models: Vec<_> = rows.iter().filter_map(parse_model_info).collect();
+    if models.is_empty() && !rows.is_empty() {
+        return Err(JsonError::custom("no valid model IDs in /models"));
+    }
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(models)
+}
+
 fn parse_model_info(m: &Value) -> Option<ModelInfo> {
-    let id = m["id"].as_str().or_else(|| m["slug"].as_str())?;
+    let id = m["id"]
+        .as_str()
+        .or_else(|| m["slug"].as_str())
+        .filter(|id| !id.trim().is_empty())?;
     let context_window = m["context_window"]
         .as_u64()
         .or_else(|| m["context_length"].as_u64())
@@ -691,12 +710,16 @@ impl ResponsesProvider {
         self
     }
 
-    fn apply_request_reasoning(&self, body: &mut Value, model: &Model, thinking: ThinkingConfig) {
+    fn apply_request_reasoning(
+        body: &mut Value,
+        model: &Model,
+        thinking: ThinkingConfig,
+        discovered: Option<&ModelInfo>,
+    ) {
         if let Some((fields, fallback)) = model.effective_thinking_fields() {
             thinking.apply_fields(body, model, fields, fallback);
         } else {
-            let discovered = crate::model_registry::discovered(&self.slug, &model.id);
-            let dialect = responses_dialect(&model.id, discovered.as_ref());
+            let dialect = responses_dialect(&model.id, discovered);
             apply_responses_reasoning(body, thinking, model, &dialect);
         }
     }
@@ -725,60 +748,16 @@ impl ResponsesProvider {
     }
 
     async fn do_list_models(&self, auth: &ResolvedAuth) -> Result<Vec<ModelInfo>, AgentError> {
-        if let Some(base) = self.resolve_url(auth) {
-            let url = format!("{base}/models");
-            if let Ok(req) = auth.finish(
-                self.client
-                    .get(&url)
-                    .header("user-agent", super::user_agent()),
-            ) && let Ok(text) = super::ok_text(&self.client, req).await
-                && let Ok(val) = serde_json::from_str::<Value>(&text)
-            {
-                let raw_items = val["data"].as_array().or_else(|| val["models"].as_array());
-                if let Some(data) = raw_items {
-                    let mut models: Vec<ModelInfo> =
-                        data.iter().filter_map(parse_model_info).collect();
-                    models.sort_by(|a, b| a.id.cmp(&b.id));
-                    if !models.is_empty() {
-                        crate::model_registry::set_known_models(&self.slug, models.clone());
-                        return Ok(models);
-                    }
-                }
-            }
-        }
-        let config = ProvidersConfig::load();
-        if let Some(def) = config.get(&self.slug) {
-            let models: Vec<ModelInfo> = def
-                .models
-                .iter()
-                .map(|m| {
-                    let effort = m.thinking_fields.as_ref().map(|f| {
-                        let supported: Vec<_> = f.levels.keys().copied().collect();
-                        crate::model::ModelEffort {
-                            supported,
-                            send_off: Some(f.off.is_some()),
-                        }
-                    });
-                    ModelInfo {
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        context_window: m.context_window,
-                        max_output_tokens: m.max_output_tokens,
-                        pricing: None,
-                        supports_thinking: m
-                            .supports_thinking
-                            .or_else(|| effort.as_ref().map(|e| !e.supported.is_empty())),
-                        supports_vision: m.supports_vision,
-                        provider_info: None,
-                        extra: None,
-                        effort,
-                        supports_fast: m.has_fast_pricing().then_some(true),
-                    }
-                })
-                .collect();
-            return Ok(models);
-        }
-        Ok(Vec::new())
+        let base = self.resolve_url(auth).ok_or_else(|| AgentError::Config {
+            message: format!("{} requires a base_url to list models", self.slug),
+        })?;
+        let request = auth.finish(
+            self.client
+                .get(format!("{base}/models"))
+                .header("user-agent", super::user_agent()),
+        )?;
+        let text = super::ok_text(&self.client, request).await?;
+        Ok(parse_model_list(&text)?)
     }
 }
 
@@ -803,7 +782,13 @@ impl Provider for ResponsesProvider {
             return None;
         }
         let mut body = json!({});
-        self.apply_request_reasoning(&mut body, model, opts.clamped(model).thinking);
+        let discovered = model_registry::discovered(&self.slug, &model.id);
+        Self::apply_request_reasoning(
+            &mut body,
+            model,
+            opts.clamped(model).thinking,
+            discovered.as_ref(),
+        );
         let (effort, _) = native_reasoning(body.as_object()?)?;
         if let Some((fields, _)) = model.effective_thinking_fields() {
             declared_frame_reasoning(fields, effort)?;
@@ -861,8 +846,9 @@ impl Provider for ResponsesProvider {
                     .filter(|_| self.body_hook.is_none())
                     .map(|(frame, _)| frame.id),
             );
+            let discovered = model_registry::discovered(&self.slug, &model.id);
             if self.body_hook.is_some() || frame_reasoning.is_none() {
-                self.apply_request_reasoning(&mut body, model, opts.thinking);
+                Self::apply_request_reasoning(&mut body, model, opts.thinking, discovered.as_ref());
             }
             apply_responses_fast(&mut body, opts.fast);
             if let Some(session) = session_id {
@@ -876,7 +862,7 @@ impl Provider for ResponsesProvider {
                     model,
                     opts: &opts,
                     session: session_id,
-                    discovered: None,
+                    discovered,
                 };
                 body = hook.call(body, &ctx).await?;
                 if let (Some((frame, baseline)), Some((input, reasoning))) =
@@ -2041,12 +2027,18 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         for _ in 0..14 {
             frames.push((
                 1,
-                sse_event("response.output_text.delta", &json!({"delta": REPEATED_CODE})),
+                sse_event(
+                    "response.output_text.delta",
+                    &json!({"delta": REPEATED_CODE}),
+                ),
             ));
         }
         frames.push((
             62,
-            sse_event("response.output_text.delta", &json!({"delta": REPEATED_CODE})),
+            sse_event(
+                "response.output_text.delta",
+                &json!({"delta": REPEATED_CODE}),
+            ),
         ));
         frames.push((63, sse_event(COMPLETED, &json!({}))));
 
@@ -3132,6 +3124,25 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             request.json()["service_tier"].as_str(),
             expected,
             "{MISSING_TIER}"
+        );
+    }
+
+    #[test_case("invalid" ; "invalid_json")]
+    #[test_case(r#"{"error":"denied"}"# ; "missing_list")]
+    #[test_case(r#"{"data":{}}"# ; "wrong_shape")]
+    #[test_case(r#"{"models":[{}, {"id":" "}]}"# ; "no_usable_rows")]
+    fn responses_discovery_rejects_invalid_lists(text: &str) {
+        assert!(parse_model_list(text).is_err());
+    }
+
+    #[test_case(r#"{"data":[]}"#, &[] ; "empty_catalogue")]
+    #[test_case(r#"{"models":[{"slug":"b"},{},{"id":"a"}]}"#, &["a", "b"] ; "sorted_models")]
+    #[test_case(r#"{"data":[{"id":"a"}]}"#, &["a"] ; "data")]
+    fn responses_discovery_accepts_valid_lists(text: &str, ids: &[&str]) {
+        let models = parse_model_list(text).unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ids
         );
     }
 

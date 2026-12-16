@@ -1386,8 +1386,13 @@ pub enum ToolKeyParseError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+fn deserialize_tool_key<'de, D: Deserializer<'de>>(de: D) -> Result<ToolKey, D::Error> {
+    ToolKey::parse(&String::deserialize(de)?).map_err(D::Error::custom)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRule {
+    #[serde(deserialize_with = "deserialize_tool_key")]
     pub tool: ToolKey,
     pub scope: Option<String>,
     pub effect: Effect,
@@ -2909,7 +2914,7 @@ fn read_permission_layers(
     // scopes when nobody vouched for the folder.
     match read_permissions_strict(&project_config.project_file(GatedFile::Permissions)) {
         Ok(mut project) => {
-            if !project_config.is_trusted() {
+            if !project_config.trusts_file(GatedFile::Permissions) {
                 project.restrict_to_deny_scopes();
             }
             layers.project = project;
@@ -3059,9 +3064,10 @@ fn append_project_permission(
 ) -> Result<(), String> {
     // Declining to trust a repository must not leave Maki editing files in it,
     // and an allow rule saved here would be stripped again on the next start.
-    let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
+    if !project_config.is_trusted() {
         return Err(UNTRUSTED_PROJECT_WRITE.to_string());
-    };
+    }
+    let path = project_config.project_file(GatedFile::Permissions);
     let existing = fs::read_to_string(&path).ok();
     let mut doc: toml_edit::DocumentMut = existing
         .as_deref()
@@ -4229,6 +4235,18 @@ mod tests {
         assert_eq!(allow_rules[1].tool, ToolKey::native("read"));
     }
 
+    #[test]
+    fn delegated_project_late_permissions_only_restrict() {
+        const RULES: &str = "[bash]\nallow = [\"cargo *\"]\ndeny = [\"rm *\"]\n";
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        let child = ProjectConfig::delegated(dir.path(), project.delegation());
+        write_project_permissions(dir.path(), RULES);
+        let permissions = load_permissions_inner(None, &child);
+        assert_eq!(permissions.rules.len(), 1);
+        assert_eq!(permissions.rules[0].effect, Effect::Deny);
+    }
+
     /// An untrusted repository may only narrow the agent: deny scopes survive,
     /// allow scopes and every default the file sets are dropped.
     #[test_case(false, 2, DefaultEffect::Prompt, None ; "untrusted_keeps_only_deny")]
@@ -4367,13 +4385,17 @@ mod tests {
 
     /// A trusted folder collects the rule. An untrusted one is refused at the
     /// write, so no `.maki` directory appears in a repository the user declined.
-    #[test_case(true ; "trusted_project_collects_the_rule")]
-    #[test_case(false ; "untrusted_project_is_left_alone")]
-    fn project_permission_write_follows_folder_trust(trusted: bool) {
+    #[test_case(true, false ; "trusted_project_collects_the_rule")]
+    #[test_case(true, true ; "delegated_project_can_save_an_explicit_answer")]
+    #[test_case(false, false ; "untrusted_project_is_left_alone")]
+    fn project_permission_write_follows_folder_trust(trusted: bool, delegated: bool) {
         const SCOPE: &str = "cargo *";
 
         let dir = TempDir::new().unwrap();
-        let project = ProjectConfig::discover(dir.path()).with_trust(trusted);
+        let mut project = ProjectConfig::discover(dir.path()).with_trust(trusted);
+        if delegated {
+            project = ProjectConfig::delegated(dir.path(), project.delegation());
+        }
 
         let result = append_permission_rule_with_global(
             &ToolKey::native("bash"),

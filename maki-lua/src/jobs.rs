@@ -9,11 +9,15 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+#[cfg(unix)]
+use maki_agent::{CancelToken, CancelTrigger, herdr};
 use maki_config::ShellPreference;
 use maki_providers::{shell_command, strip_provider_keys};
 use maki_storage::id::MakiId;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 use shell_words::join as shell_join;
+#[cfg(unix)]
+use tokio::io::duplex;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -181,6 +185,8 @@ impl Redirect {
 }
 
 pub(crate) struct JobSpec {
+    #[cfg(unix)]
+    pub herdr: bool,
     pub owner: JobOwner,
     pub cmd: JobCommand,
     pub name: Option<String>,
@@ -206,6 +212,8 @@ impl JobSpec {
     pub(crate) fn new(owner: JobOwner, cmd: impl Into<JobCommand>) -> Self {
         Self {
             owner,
+            #[cfg(unix)]
+            herdr: false,
             cmd: cmd.into(),
             name: None,
             cwd: None,
@@ -223,6 +231,8 @@ impl JobSpec {
 }
 
 struct JobMeta {
+    #[cfg(unix)]
+    herdr_cancel: Option<CancelTrigger>,
     owner: JobOwner,
     command: String,
     /// A reloaded plugin looks its job up by this instead of matching on the
@@ -401,11 +411,89 @@ impl JobStore {
         self.changed.subscribe()
     }
 
+    fn start_local(
+        id: u32,
+        command: Command,
+        mut sender: JobEventSender,
+        max_line_bytes: u64,
+        reaped: Arc<AtomicBool>,
+    ) -> Result<u32, String> {
+        let mut child = AsyncCommand::from(command)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let pid = child.id().ok_or(NO_PID_ERR)?;
+        let readers = [
+            child
+                .stdout
+                .take()
+                .map(|out| sender.spawn_reader(out, max_line_bytes, JobEvent::Stdout)),
+            child
+                .stderr
+                .take()
+                .map(|err| sender.spawn_reader(err, max_line_bytes, JobEvent::Stderr)),
+        ];
+        tokio::spawn(async move {
+            // Reaping frees the pid, and that pid is the process group
+            // `kill_job` signals. The readers only return once every
+            // descendant dropped the pipes, so awaiting them first keeps a
+            // kill target around for as long as the job is really alive.
+            for reader in readers.into_iter().flatten() {
+                if let Ok(Err(error)) = reader.await {
+                    tracing::warn!(job_id = id, pid, %error, "job output reader failed");
+                }
+            }
+            let code = child.wait().await.map_or(-1, |s| s.code().unwrap_or(-1));
+            reaped.store(true, Ordering::Relaxed);
+            sender.send(JobEvent::Exit(code)).await;
+        });
+
+        Ok(pid)
+    }
+
+    #[cfg(unix)]
+    fn start_herdr(
+        command: Command,
+        script: String,
+        mut sender: JobEventSender,
+        max_line_bytes: u64,
+        reaped: Arc<AtomicBool>,
+    ) -> CancelTrigger {
+        let (trigger, cancel) = CancelToken::new();
+        let (out, stdout) = duplex(READER_BUF_SIZE);
+        let (err, stderr) = duplex(READER_BUF_SIZE);
+        let readers = [
+            sender.spawn_reader(stdout, max_line_bytes, JobEvent::Stdout),
+            sender.spawn_reader(stderr, max_line_bytes, JobEvent::Stderr),
+        ];
+        tokio::spawn(async move {
+            let result = herdr::bash::run(command, script, out, err, cancel).await;
+            for reader in readers {
+                if let Ok(Err(error)) = reader.await {
+                    tracing::warn!(%error, "Herdr Bash output reader failed");
+                }
+            }
+            let code = match result {
+                Ok(code) => code,
+                Err(error) => {
+                    sender
+                        .send(JobEvent::Stderr(format!("herdr-core: {error}").into()))
+                        .await;
+                    JOB_KILLED_EXIT_CODE
+                }
+            };
+            reaped.store(true, Ordering::Relaxed);
+            sender.send(JobEvent::Exit(code)).await;
+        });
+        trigger
+    }
+
     pub fn start(&mut self, spec: JobSpec) -> Result<u32, String> {
         if spec.shared && !matches!(spec.owner, JobOwner::Session { .. }) {
             return Err(SHARED_SCOPE_ERR.to_string());
         }
         let JobSpec {
+            #[cfg(unix)]
+            herdr,
             owner,
             cmd,
             name,
@@ -450,44 +538,37 @@ impl JobStore {
             }
         }
 
-        let mut child = AsyncCommand::from(command)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let pid = child.id().ok_or(NO_PID_ERR)?;
         let id = self.next_id;
-        self.next_id += 1;
-
-        let (mut sender, events, queue) = job_queue(self.changed.clone());
-        let readers = [
-            child
-                .stdout
-                .take()
-                .map(|out| sender.spawn_reader(out, max_line_bytes, JobEvent::Stdout)),
-            child
-                .stderr
-                .take()
-                .map(|err| sender.spawn_reader(err, max_line_bytes, JobEvent::Stderr)),
-        ];
+        let (sender, events, queue) = job_queue(self.changed.clone());
         let reaped = Arc::new(AtomicBool::new(false));
-        let wait_reaped = Arc::clone(&reaped);
-        tokio::spawn(async move {
-            // Reaping frees the pid, and that pid is the process group
-            // `kill_job` signals. The readers only return once every
-            // descendant dropped the pipes, so awaiting them first keeps a
-            // kill target around for as long as the job is really alive.
-            for reader in readers.into_iter().flatten() {
-                if let Ok(Err(error)) = reader.await {
-                    tracing::warn!(job_id = id, pid, %error, "job output reader failed");
-                }
-            }
-            let code = child.wait().await.map_or(-1, |s| s.code().unwrap_or(-1));
-            wait_reaped.store(true, Ordering::Relaxed);
-            sender.send(JobEvent::Exit(code)).await;
-        });
+        #[cfg(unix)]
+        let (pid, herdr_cancel) = if herdr {
+            let JobCommand::Shell(script) = &cmd else {
+                return Err("Herdr Bash requires a shell command".into());
+            };
+            let cancel = Self::start_herdr(
+                command,
+                script.clone(),
+                sender,
+                max_line_bytes,
+                reaped.clone(),
+            );
+            (0, Some(cancel))
+        } else {
+            (
+                Self::start_local(id, command, sender, max_line_bytes, reaped.clone())?,
+                None,
+            )
+        };
+        #[cfg(not(unix))]
+        let pid = Self::start_local(id, command, sender, max_line_bytes, reaped.clone())?;
+        self.next_id += 1;
 
         self.jobs.insert(
             id,
             JobMeta {
+                #[cfg(unix)]
+                herdr_cancel,
                 owner,
                 command: cmd.display(),
                 name,
@@ -1173,6 +1254,10 @@ fn kill_job(job: &JobMeta) {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal, kill_process_group};
+        if let Some(cancel) = &job.herdr_cancel {
+            cancel.handle().fire();
+            return;
+        }
         if let Ok(raw) = i32::try_from(job.pid)
             && let Some(pid) = Pid::from_raw(raw)
         {
@@ -1314,6 +1399,8 @@ mod tests {
     ) -> JobMeta {
         let (_, events, queue) = job_queue(watch::Sender::new(()));
         JobMeta {
+            #[cfg(unix)]
+            herdr_cancel: None,
             owner,
             command: String::new(),
             name: None,

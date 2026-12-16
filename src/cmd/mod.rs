@@ -215,6 +215,11 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
     maki_lua::herdr::set_no_plugins(cli.no_plugins);
     cli.check_run_path_flags()?;
+    #[cfg(unix)]
+    if let Some(socket) = cli.herdr_bash.take() {
+        let code = maki_agent::herdr::bash::worker(&socket).await?;
+        std::process::exit(code);
+    }
     if let Some(base) = cli.herdr_task.take() {
         return herdr_task::run(&base).await;
     }

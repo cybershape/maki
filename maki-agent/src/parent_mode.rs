@@ -27,14 +27,18 @@ pub(crate) struct ParentMode {
     dir: TempDir,
 }
 
+pub(crate) fn private_dir() -> io::Result<TempDir> {
+    #[cfg(unix)]
+    return Builder::new()
+        .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
+        .tempdir();
+    #[cfg(not(unix))]
+    TempDir::new()
+}
+
 impl ParentMode {
     pub(crate) fn new(planning: bool) -> io::Result<Self> {
-        #[cfg(unix)]
-        let dir = Builder::new()
-            .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
-            .tempdir()?;
-        #[cfg(not(unix))]
-        let dir = TempDir::new()?;
+        let dir = private_dir()?;
         let path = dir.path().join(if planning { PLAN } else { BUILD });
         let owner = File::create_new(path)?;
         owner.try_lock()?;

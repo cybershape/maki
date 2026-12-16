@@ -80,6 +80,12 @@ maki.api.register_tool({
     end
 
     local path = maki.fs.abspath(raw)
+    if not input.append then
+      local _, stale_error = ctx:check_before_edit(path)
+      if stale_error then
+        return { llm_output = stale_error, is_error = true }
+      end
+    end
 
     local parent = maki.fs.dirname(path)
     if parent then

@@ -43,6 +43,56 @@ const PYTHON_KEYWORDS: &[&str] = &[
     "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
     "with", "yield",
 ];
+const JS_KEYWORDS: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
@@ -852,52 +902,48 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
             }
         }
     }
-    assign_aliases(&mut out);
+    assign_aliases(&mut out, &claimed);
     out
 }
 
 /// Fills in `alias` for names an identifier cannot hold. A collision (a server
 /// publishing both `get-docs` and `get_docs`) leaves both aliases unset rather
 /// than pointing one name at the other's tool.
-fn assign_aliases(tools: &mut [Callable]) {
-    let aliases: Vec<Option<String>> = tools.iter().map(|t| identifier_alias(&t.name)).collect();
-    let mut claims: HashMap<String, usize> = HashMap::new();
-    for claimant in tools
-        .iter()
-        .map(|t| t.name.clone())
-        .chain(aliases.iter().flatten().cloned())
-    {
-        *claims.entry(claimant).or_default() += 1;
+fn assign_aliases(tools: &mut [Callable], claimed: &HashSet<String>) {
+    let mut aliases = HashMap::new();
+    for tool in tools.iter_mut() {
+        if let Some(alias) = identifier_alias(&tool.name)
+            && !claimed.contains(&alias)
+        {
+            *aliases.entry(alias.clone()).or_insert(0) += 1;
+            tool.alias = Some(alias);
+        }
     }
-    // An alias always claims itself once, and never its own name, or
-    // `identifier_alias` would have declined it. A second claim is therefore
-    // another tool's name or alias, and then neither of them may have it.
-    for (tool, alias) in tools.iter_mut().zip(aliases) {
-        if alias.as_deref().is_some_and(|a| claims[a] == 1) {
-            tool.alias = alias;
+    for tool in tools {
+        if tool.alias.as_ref().is_some_and(|a| aliases[a] > 1) {
+            tool.alias = None;
         }
     }
 }
 
 pub fn identifier_alias(name: &str) -> Option<String> {
+    if PYTHON_KEYWORDS.contains(&name) {
+        return Some(format!("{name}_"));
+    }
+    js_identifier_alias(name)
+}
+
+pub fn js_identifier_alias(name: &str) -> Option<String> {
+    let leading_digit = name.starts_with(|c: char| c.is_ascii_digit());
     let is_body = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    // A leading digit is not something substitution can fix without inventing a
-    // character the model never saw.
-    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
+    if !leading_digit && name.chars().all(is_body) {
+        return JS_KEYWORDS.contains(&name).then(|| format!("{name}_"));
     }
-    let has_non_body = name.chars().any(|c| !is_body(c));
-    let is_kw = PYTHON_KEYWORDS.contains(&name);
-    if !has_non_body && !is_kw {
-        return None;
-    }
-    let mut clean: String = name
-        .chars()
-        .map(|c| if is_body(c) { c } else { '_' })
-        .collect();
-    if PYTHON_KEYWORDS.contains(&clean.as_str()) {
+    let mut clean = String::with_capacity(name.len() + usize::from(leading_digit));
+    if leading_digit {
         clean.push('_');
     }
+    clean.extend(name.chars().map(|c| if is_body(c) { c } else { '_' }));
     Some(clean)
 }
 
@@ -1455,16 +1501,22 @@ pub(super) async fn process_tool_calls(
         })
         .collect();
 
-    let spine_before = SpineState::from_messages(history.as_slice());
+    let scopes_enabled = ctx.registry.has(SCOPE_CLOSE_TOOL);
+    let spine_before = if scopes_enabled {
+        SpineState::from_messages(history.as_slice())
+    } else {
+        SpineState::default()
+    };
     let scope_receipts_before = spine_before.scope_receipts(history.as_slice());
     if let Some(mailbox) = &ctx.mailbox {
         mailbox.set_scope_receipts(scope_receipts_before.clone());
     }
     let total_calls = tool_uses.len();
-    let in_work_scope = spine_before.has_open_scope()
-        || tool_uses.iter().any(|(_, name, _, err)| {
-            err.is_none() && ScopeToolKind::from_name(name) == Some(ScopeToolKind::Open)
-        });
+    let in_work_scope = scopes_enabled
+        && (spine_before.has_open_scope()
+            || tool_uses.iter().any(|(_, name, _, err)| {
+                err.is_none() && ScopeToolKind::from_name(name) == Some(ScopeToolKind::Open)
+            }));
     let mut seen_open = false;
 
     history.push(response.message);
@@ -1487,8 +1539,9 @@ pub(super) async fn process_tool_calls(
                 ToolOutput::Plain(text.into()),
                 true,
             ));
-        } else if let Some(scope_err) =
-            scope_guard_error(&name, &spine_before, total_calls, &mut seen_open)
+        } else if scopes_enabled
+            && let Some(scope_err) =
+                scope_guard_error(&name, &spine_before, total_calls, &mut seen_open)
         {
             warn!(tool = %name, reason = scope_err, "scope invariant rejected tool call");
             immediate_errors.push(ToolDoneEvent::new(
@@ -3114,6 +3167,7 @@ mod tests {
         let (tx, _rx) = unbounded_channel();
         let events = EventSender::new(tx, 0);
         let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&events), None);
+        ctx.registry = registry_with(&[SCOPE_OPEN_TOOL, SCOPE_CLOSE_TOOL]);
         ctx.local_tools = Arc::new(HashMap::from([(
             PROBE_TOOL.to_owned(),
             local_tool(ToolAudience::all(), |input, ctx| {
@@ -3569,6 +3623,18 @@ mod tests {
     fn colliding_aliases_are_dropped() {
         let ctx = mcp_ctx(&stub_mcp(&["srv.get-docs", "srv.get_docs"]));
         assert!(callable(&ctx).iter().all(|c| c.alias.is_none()));
+    }
+
+    #[test]
+    fn filtered_registry_name_stays_reserved_for_mcp_aliases() {
+        const RESERVED: &str = "srv__get_docs";
+        let mut ctx = mcp_ctx(&stub_mcp(&["srv.get-docs"]));
+        ctx.registry = registry_with(&[RESERVED]);
+        ctx.tool_filter = Arc::new(ToolFilter::AllExcept(vec![RESERVED.to_owned()]));
+        let tools = callable(&ctx);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "srv__get-docs");
+        assert!(tools[0].alias.is_none());
     }
 
     /// The model only fixes names it recognizes, so it hears back what it sent.
@@ -4217,7 +4283,9 @@ mod identifier_alias_tests {
     #[test_case("from_", None ; "already_suffixed_keyword")]
     #[test_case("srv__from", None ; "prefixed_keyword_is_not_keyword")]
     #[test_case("valid_ident", None ; "regular_valid_identifier")]
-    #[test_case("123abc", None ; "leading_digit_declined")]
+    #[test_case("123abc", Some("_123abc") ; "leading_digit_prefixed")]
+    #[test_case("1get-docs", Some("_1get_docs") ; "digit_and_hyphen")]
+    #[test_case("switch", Some("switch_") ; "javascript_keyword")]
     #[test_case("", None ; "empty_declined")]
     fn identifier_alias_cases(name: &str, expected: Option<&str>) {
         assert_eq!(identifier_alias(name).as_deref(), expected);

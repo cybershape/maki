@@ -933,7 +933,8 @@ pub fn history_to_display(
         .iter()
         .map(|s| (s.close_call_id.as_str(), s))
         .collect();
-    let active_open_id = spine.active.as_ref().map(|a| a.open_call_id.as_str());
+    let active = spine.active_scope(ToolRegistry::global());
+    let active_open_id = active.map(|a| a.open_call_id.as_str());
     let mut display = Vec::new();
 
     let seal_last_group = |display: &mut Vec<DisplayMessage>| {
@@ -1083,9 +1084,7 @@ pub fn history_to_display(
                                     .unwrap_or_default()
                                     .to_owned();
                                 let closed = closed_by_open_id.contains_key(id.as_str());
-                                let started_at = spine
-                                    .active
-                                    .as_ref()
+                                let started_at = active
                                     .filter(|a| a.open_call_id == *id)
                                     .map(|a| restored_instant_from_ms(a.started_at_ms));
                                 display.push(DisplayMessage::new(

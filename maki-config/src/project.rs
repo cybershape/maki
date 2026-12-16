@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use maki_storage::StateDir;
 use maki_storage::paths::{canonicalize_clean, home};
 use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use tracing::{info, warn};
 
@@ -88,6 +89,8 @@ pub struct ProjectConfig {
     /// see [`ProjectConfig::rooted`].
     at_home: bool,
     trusted: bool,
+    present: Vec<GatedFile>,
+    delegated: bool,
     /// The store the trust answer came from, so a gated file Maki writes later
     /// can be added to that same answer. A config nobody resolved against a
     /// store has no answer to widen, so it records nothing, which also keeps
@@ -112,6 +115,8 @@ impl ProjectConfig {
             config_root: git_checkout_boundary(&cwd, home).unwrap_or(cwd),
             at_home,
             trusted: false,
+            present: Vec::new(),
+            delegated: false,
             trust_store: None,
         }
     }
@@ -124,15 +129,42 @@ impl ProjectConfig {
         self.trusted
     }
 
+    pub fn delegation(&self) -> Option<ProjectGrant> {
+        self.trusted.then(|| ProjectGrant {
+            root: self.config_root.clone(),
+            files: self
+                .present
+                .iter()
+                .map(|file| file.file_name().to_owned())
+                .collect(),
+        })
+    }
+
+    pub fn delegated(cwd: &Path, grant: Option<ProjectGrant>) -> Self {
+        let mut project = Self::discover(cwd);
+        if let Some(grant) = grant
+            && !project.at_home
+            && grant.root == project.config_root
+        {
+            project.present = from_store_names(&grant.files);
+            project.delegated = true;
+            project.trusted = gated_files(project.config_root())
+                .iter()
+                .all(|file| project.present.contains(file));
+        }
+        project
+    }
+
     /// The only route to a gated project file. `None` unless the folder is
     /// trusted, so a consumer cannot read one by forgetting a check.
     pub fn gated_path(&self, file: GatedFile) -> Option<PathBuf> {
-        self.trusted.then(|| self.project_file(file))
+        self.trusts_file(file).then(|| self.project_file(file))
     }
 
-    /// Ungated, and private for that reason: `.maki/permissions.toml` is read
-    /// at any trust level so a repository can narrow the agent inside it, and
-    /// [`crate::load_permissions`] is the only place that exception belongs.
+    pub(crate) fn trusts_file(&self, file: GatedFile) -> bool {
+        self.trusted && (!self.delegated || self.present.contains(&file))
+    }
+
     pub(crate) fn project_file(&self, file: GatedFile) -> PathBuf {
         self.config_root.join(PROJECT_DIR).join(file.file_name())
     }
@@ -146,6 +178,12 @@ impl ProjectConfig {
         self.trust_store = Some(storage.clone());
         self
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectGrant {
+    root: PathBuf,
+    files: Vec<String>,
 }
 
 /// The question a folder poses, and the only thing an answer is recorded
@@ -359,11 +397,12 @@ pub fn resolve_noninteractive(cwd: &Path, mode: TrustMode) -> ProjectDecision {
 ///
 /// The config carries no store, so a gated file Maki writes during the run
 /// records nothing either, and the next start without the flag asks about it.
-fn session_grant(project_config: ProjectConfig) -> ProjectDecision {
+fn session_grant(mut project_config: ProjectConfig) -> ProjectDecision {
     // The home directory is nobody's project, and no flag turns it into one.
     let state = if project_config.at_home {
         TrustState::Inert
     } else {
+        project_config.present = gated_files(project_config.config_root());
         TrustState::Trusted
     };
     ProjectDecision::new(project_config, state, None)
@@ -372,7 +411,7 @@ fn session_grant(project_config: ProjectConfig) -> ProjectDecision {
 fn resolve_recorded(storage: &StateDir, project_config: ProjectConfig) -> ProjectDecision {
     // Every config that leaves here carries the store its answer came from,
     // trusted or not, so a later write can find the same answer again.
-    let project_config = project_config.with_trust_store(storage);
+    let mut project_config = project_config.with_trust_store(storage);
     // The home directory is nobody's project, so a start there has nothing a
     // repository shipped. Asking would be a question about the user's own
     // files.
@@ -384,7 +423,8 @@ fn resolve_recorded(storage: &StateDir, project_config: ProjectConfig) -> Projec
         Err(error) => return ProjectDecision::inert(project_config, format!("{error}; {SKIPPED}")),
     };
     let trusted_folders = TrustedFolders::new(storage);
-    let present = gated_files(project_config.config_root());
+    project_config.present = gated_files(project_config.config_root());
+    let present = project_config.present.clone();
     let decision = match trusted_folders.decide(&folder, &store_names(&present), &project_root) {
         Ok(decision) => decision,
         Err(error) => return ProjectDecision::inert(project_config, format!("{error}; {SKIPPED}")),
@@ -756,6 +796,33 @@ mod tests {
         fs::write(project.path().join(INIT_FILE), INIT_SOURCE).unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         (state, project, storage)
+    }
+
+    #[test_case(TrustMode::Session ; "explicit_session_grant")]
+    #[test_case(TrustMode::Consult ; "recorded_grant")]
+    fn delegated_project_only_loads_the_original_checkout_and_files(mode: TrustMode) {
+        let (_state, project, storage) = setup();
+        let cwd = project.path();
+        let decision = resolve(&storage, cwd, mode);
+        let parent = apply_answer(&storage, decision, TrustAnswer::Trust).project_config;
+        let wire = serde_json::to_vec(&parent.delegation()).unwrap();
+        let child = ProjectConfig::delegated(cwd, serde_json::from_slice(&wire).unwrap());
+        assert_eq!(
+            child.gated_path(GatedFile::InitLua),
+            parent.gated_path(GatedFile::InitLua)
+        );
+        assert!(child.is_trusted());
+        assert!(!ProjectConfig::delegated(cwd, None).is_trusted());
+
+        fs::write(cwd.join(MCP_FILE), MCP_SOURCE).unwrap();
+        assert!(child.gated_path(GatedFile::Mcp).is_none());
+        let late = ProjectConfig::delegated(cwd, parent.delegation());
+        assert!(!late.is_trusted());
+        assert!(late.gated_path(GatedFile::Mcp).is_none());
+
+        let nested = cwd.join(NESTED_REPO);
+        fs::create_dir_all(nested.join(GIT_DIR)).unwrap();
+        assert!(!ProjectConfig::delegated(&nested, parent.delegation()).is_trusted());
     }
 
     fn record_prior(prior: Prior, storage: &StateDir, state: &Path, folder: &CanonicalFolder) {

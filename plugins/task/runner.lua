@@ -31,7 +31,10 @@ local INVALID_INPUT_PREFIX =
 local Runner = {}
 
 local opts = maki.api.register_options({
-  backend = { default = "builtin", desc = "Subagent execution backend: builtin or herdr-core." },
+  backend = {
+    default = "builtin",
+    desc = "Use builtin or herdr-core for subagents. On Unix, herdr-core also runs Bash commands started with background = true in separate terminals.",
+  },
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
   allow_model = {
     default = false,

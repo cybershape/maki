@@ -310,10 +310,9 @@ impl App {
         false
     }
 
-    pub(super) fn steer_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let Some(ref shared) = self.queue.shared else {
-            return false;
-        };
+    pub(super) fn steer_input(&mut self) -> Result<(), String> {
+        let shared = self.queue.shared.as_ref().ok_or(NO_QUEUE_ERR)?;
+        let msg = QueuedMessage::from(self.input_box.submit().ok_or(EMPTY_PROMPT_ERR)?);
         let input = self.build_agent_input(&msg);
         shared.push(QueueItem::Steer(QueuedInput {
             text: msg.text,
@@ -321,7 +320,7 @@ impl App {
             run_id: self.run_id,
             displayed: false,
         }));
-        true
+        Ok(())
     }
 
     /// Deferred path: the agent is busy, so park the message and let

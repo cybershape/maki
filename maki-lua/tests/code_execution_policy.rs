@@ -11,11 +11,15 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use maki_agent::AgentMode;
 use maki_agent::mcp::test_support::{echo_session, echo_session_with_output, stub_session};
+use maki_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
     DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, local_tool,
 };
-use maki_config::{PluginFileConfig, PluginsConfig};
+use maki_config::{
+    Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig, ProjectConfig,
+    ToolKey,
+};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 
@@ -713,6 +717,195 @@ fn code_execution_description_aliases_hyphenated_functions() {
     )
     .expect("probe must describe code_execution");
     assert!(desc.contains("functions: get_docs"), "got: {desc}");
+}
+
+#[test_case::test_case("2-srv.3-get", "_2_srv", "_3_get", "_2_srv__3_get" ; "leading_digits")]
+#[test_case::test_case("class.switch", "class_", "switch_", "class__switch" ; "js_keywords")]
+#[test_case::test_case("fs.from", "fs_", "from", "fs__from" ; "sandbox_global_and_js_identifier")]
+#[test_case::test_case("--proto--.lookup", "__proto___", "lookup", "__proto____lookup" ; "global_prototype")]
+fn mcp_js_names_match_description_help_and_dispatch(
+    qualified: &'static str,
+    lib: &str,
+    function: &str,
+    flat: &str,
+) {
+    let (reg, _host) = setup_global();
+    let ctx = shaped_ctx(&reg, with_mcp(qualified));
+    let desc = run_tool(
+        &reg,
+        &ctx,
+        TOOLS_MCP_PROBE,
+        serde_json::json!({ "mcp": true }),
+    )
+    .unwrap();
+    assert!(desc.contains(&format!("- {lib}:")), "{desc}");
+    assert!(desc.contains(&format!("functions: {function}")), "{desc}");
+    let help = run_tool(
+        &reg,
+        &ctx,
+        "library_help",
+        serde_json::json!({"library_name": lib, "function_name": function}),
+    )
+    .unwrap();
+    assert!(
+        help.contains(&format!("async function {function}(")),
+        "{help}"
+    );
+    for call in [format!("{lib}.{function}"), flat.to_owned()] {
+        let err = exec_code(&reg, &ctx, &format!("await {call}()")).unwrap_err();
+        assert!(err.contains(MCP_REACHED_ERR), "{err}");
+        assert!(
+            err.contains(&format!(
+                "library_name: \"{lib}\", function_name: \"{function}\""
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn mcp_library_alias_collision_keeps_both_libraries_callable() {
+    let (reg, _host) = setup_global();
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(stub_session(&[
+            ("class.lookup", "keyword"),
+            ("class-.lookup", "hyphen"),
+        ]));
+    });
+    for (library, description) in [("class_", "keyword"), ("class__", "hyphen")] {
+        let help = run_tool(
+            &reg,
+            &ctx,
+            "library_help",
+            serde_json::json!({"library_name": library, "function_name": "lookup"}),
+        )
+        .unwrap();
+        assert!(help.contains(description), "{help}");
+        let err = exec_code(&reg, &ctx, &format!("await {library}.lookup()")).unwrap_err();
+        assert!(err.contains(MCP_REACHED_ERR), "{err}");
+    }
+}
+
+#[test]
+fn mcp_alias_collision_preserves_exact_route_and_permission_key() {
+    const EXACT: &str = "srv.get_docs";
+    const DENIED: &str = "hyphenated tool";
+    const ALLOWED: &str = "underscore tool";
+    let (reg, _host) = setup_global();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(stub_session(&[
+            (HYPHEN_QUALIFIED, DENIED),
+            (EXACT, ALLOWED),
+        ]));
+        ctx.permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig {
+                rules: vec![
+                    PermissionRule {
+                        tool: ToolKey::parse(HYPHEN_QUALIFIED).unwrap(),
+                        scope: None,
+                        effect: Effect::Deny,
+                    },
+                    PermissionRule {
+                        tool: ToolKey::parse(EXACT).unwrap(),
+                        scope: None,
+                        effect: Effect::Allow,
+                    },
+                ],
+                ..Default::default()
+            },
+            dir.path().to_owned(),
+            ProjectConfig::discover(dir.path()),
+            Arc::default(),
+        ));
+    });
+    let desc = run_tool(
+        &reg,
+        &ctx,
+        TOOLS_MCP_PROBE,
+        serde_json::json!({ "mcp": true }),
+    )
+    .unwrap();
+    assert!(desc.contains("functions: get_docs_, get_docs"), "{desc}");
+    for (function, expected) in [
+        ("get_docs", ALLOWED),
+        ("get_docs_", DENIED),
+        ("get-docs", DENIED),
+    ] {
+        let help = run_tool(
+            &reg,
+            &ctx,
+            "library_help",
+            serde_json::json!({"library_name": "srv", "function_name": function}),
+        )
+        .unwrap();
+        assert!(help.contains(expected), "{help}");
+    }
+    for call in ["srv.get_docs_", "srv['get-docs']"] {
+        let err = exec_code(&reg, &ctx, &format!("await {call}()")).unwrap_err();
+        assert!(err.contains(PERMISSION_DENIED_PREFIX), "{err}");
+    }
+    for call in ["srv.get_docs", HYPHEN_ALIAS] {
+        let err = exec_code(&reg, &ctx, &format!("await {call}()")).unwrap_err();
+        assert!(err.contains(MCP_REACHED_ERR), "{err}");
+    }
+}
+
+#[test]
+fn mcp_shadowing_does_not_reassign_an_exact_function_name() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(stub_session(&[
+            (HYPHEN_QUALIFIED, ""),
+            ("srv.get_docs", ""),
+        ]));
+        let tool = local_tool(ToolAudience::all(), |_, _| {
+            Box::pin(async { Ok(CLIENT_TOOL_OUT.to_owned()) })
+        });
+        ctx.local_tools = Arc::new(HashMap::from([(HYPHEN_ALIAS.to_owned(), tool)]));
+    });
+    let out = exec_code(
+        &reg,
+        &ctx,
+        "console.log(typeof srv.get_docs, await srv__get_docs())",
+    )
+    .unwrap();
+    assert!(
+        out.contains(&format!("undefined {CLIENT_TOOL_OUT}")),
+        "{out}"
+    );
+    let err = exec_code(&reg, &ctx, "await srv.get_docs_()").unwrap_err();
+    assert!(err.contains(MCP_REACHED_ERR), "{err}");
+}
+
+#[test]
+fn mcp_namespace_never_binds_a_shadowing_client_tool() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |ctx| {
+        ctx.mcp = Some(stub_session(&[(MCP_TOOL_QUALIFIED, "")]));
+        let tool = local_tool(ToolAudience::all(), |_, _| {
+            Box::pin(async { Ok(CLIENT_TOOL_OUT.to_owned()) })
+        });
+        ctx.local_tools = Arc::new(HashMap::from([(MCP_TOOL_WIRE.to_owned(), tool)]));
+    });
+    let out = exec_code(
+        &reg,
+        &ctx,
+        "console.log(typeof srv, await srv__fetch_issue())",
+    )
+    .unwrap();
+    assert!(
+        out.contains(&format!("undefined {CLIENT_TOOL_OUT}")),
+        "{out}"
+    );
+    let err = run_tool(
+        &reg,
+        &ctx,
+        "library_help",
+        serde_json::json!({"library_name":"srv", "function_name":"fetch_issue"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Library 'srv' not found"), "{err}");
 }
 
 #[test]

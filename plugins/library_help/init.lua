@@ -1,75 +1,5 @@
 local ToolView = require("maki.tool_view")
-
-local JS_IDENTIFIER = "^[%a_$][%w_$]*$"
-local JS_KEYWORDS = {
-  ["await"] = true,
-  ["break"] = true,
-  ["case"] = true,
-  ["catch"] = true,
-  ["class"] = true,
-  ["const"] = true,
-  ["continue"] = true,
-  ["debugger"] = true,
-  ["default"] = true,
-  ["delete"] = true,
-  ["do"] = true,
-  ["else"] = true,
-  ["enum"] = true,
-  ["export"] = true,
-  ["extends"] = true,
-  ["false"] = true,
-  ["finally"] = true,
-  ["for"] = true,
-  ["function"] = true,
-  ["if"] = true,
-  ["import"] = true,
-  ["in"] = true,
-  ["instanceof"] = true,
-  ["new"] = true,
-  ["null"] = true,
-  ["return"] = true,
-  ["super"] = true,
-  ["switch"] = true,
-  ["this"] = true,
-  ["throw"] = true,
-  ["true"] = true,
-  ["try"] = true,
-  ["typeof"] = true,
-  ["var"] = true,
-  ["void"] = true,
-  ["while"] = true,
-  ["with"] = true,
-  ["yield"] = true,
-  ["let"] = true,
-  ["static"] = true,
-  ["implements"] = true,
-  ["interface"] = true,
-  ["package"] = true,
-  ["private"] = true,
-  ["protected"] = true,
-  ["public"] = true,
-}
-
-local function to_js_identifier(name)
-  if not name or #name == 0 then
-    return nil
-  end
-  local clean = name:gsub("[^%w_$]", "_")
-  if clean:match("^%d") then
-    clean = "_" .. clean
-  end
-  if JS_KEYWORDS[clean] then
-    clean = clean .. "_"
-  end
-  return clean:match(JS_IDENTIFIER) and clean or nil
-end
-
-local function identifier_alias(name)
-  if not name or #name == 0 or name:match("^%d") then
-    return nil
-  end
-  return to_js_identifier(name)
-end
+local mcp_bindings = require("maki.mcp_bindings").libraries
 
 local function returns_lines(output_schema, type_fn, indent)
   if type(output_schema) ~= "table" then
@@ -177,10 +107,9 @@ local function format_js_doc(name, desc, schema, output_schema)
   end
 
   local sig_args_str = #sig_lines > 0 and ("{\n" .. table.concat(sig_lines, "\n") .. "\n}") or ""
-  local fn_name = identifier_alias(name) or name
   local ret_type = output_schema and ("Promise<" .. js_type(output_schema) .. ">") or "Promise<string>"
   local doc_lines = {
-    string.format("async function %s(%s): %s", fn_name, sig_args_str, ret_type),
+    string.format("async function %s(%s): %s", name, sig_args_str, ret_type),
   }
   if desc and #desc > 0 then
     table.insert(doc_lines, "")
@@ -272,14 +201,17 @@ maki.api.register_tool({
       return { llm_output = "error fetching external libraries: " .. err, is_error = true }
     end
 
-    libs = libs or {}
+    local tools, tools_err = maki.agent.callable_tools(ctx)
+    if tools_err then
+      return { llm_output = "error fetching callable tools: " .. tools_err, is_error = true }
+    end
+    libs = mcp_bindings(libs, tools, true)
     local matched_lib = nil
     local available_libs = {}
 
     for _, lib in ipairs(libs) do
-      local lib_alias = identifier_alias(lib.name) or lib.name
-      table.insert(available_libs, lib_alias)
-      if lib.name == library_name or lib_alias == library_name then
+      table.insert(available_libs, lib.js_name)
+      if lib.name == library_name or lib.js_name == library_name then
         matched_lib = lib
         break
       end
@@ -307,14 +239,11 @@ maki.api.register_tool({
     end
 
     local matched_fn = nil
-    local matched_fn_name = nil
     local available_funcs = {}
-    for _, fn in ipairs(matched_lib.functions or {}) do
-      local fn_alias = identifier_alias(fn.name) or fn.name
-      table.insert(available_funcs, fn_alias)
-      if fn.name == function_name or fn_alias == function_name then
+    for _, fn in ipairs(matched_lib.functions) do
+      table.insert(available_funcs, fn.js_name)
+      if fn.name == function_name or fn.js_name == function_name then
         matched_fn = fn
-        matched_fn_name = fn_alias
         break
       end
     end
@@ -334,12 +263,7 @@ maki.api.register_tool({
       }
     end
 
-    local doc = format_js_doc(
-      matched_fn_name or matched_fn.name,
-      matched_fn.description,
-      matched_fn.schema,
-      matched_fn.output_schema
-    )
+    local doc = format_js_doc(matched_fn.js_name, matched_fn.description, matched_fn.schema, matched_fn.output_schema)
     return { llm_output = doc }
   end,
 })

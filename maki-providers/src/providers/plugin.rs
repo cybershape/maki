@@ -1388,7 +1388,7 @@ impl Provider for PluginProvider {
     }
 
     fn needs_model_discovery(&self) -> bool {
-        self.inner.needs_model_discovery()
+        self.entry.hooks.list_models.is_some() || self.inner.needs_model_discovery()
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -1727,7 +1727,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use futures::FutureExt;
-    use maki_config::providers::base_url_env_var;
+    use maki_config::providers::{base_url_env_var, set_override};
     use maki_storage::auth::{PluginAuthData, save_plugin_auth};
     use maki_storage::id::MakiId;
     use serde_json::json;
@@ -1737,6 +1737,8 @@ mod tests {
     use super::*;
     use crate::ContentBlock;
     use crate::model::FactSource;
+    use crate::model_registry::restore_cached_models;
+    use crate::provider::discover_provider;
     use crate::retry::RetryKind;
     use crate::test_support::{Canned, isolated_home, serve};
 
@@ -1918,6 +1920,61 @@ mod tests {
     impl Hook<AuthPurpose, PluginAuth> for FailingAuth {
         fn call(&self, _purpose: AuthPurpose) -> BoxFuture<'_, Result<PluginAuth, AgentError>> {
             Box::pin(async move { Err(AgentError::api(self.0, TOKEN_ENDPOINT_ERROR)) })
+        }
+    }
+
+    struct DynamicCatalogue;
+
+    impl Hook<(), Vec<ModelInfo>> for DynamicCatalogue {
+        fn call(&self, (): ()) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async {
+                Ok(vec![ModelInfo {
+                    extra: Some(json!({"route": MODEL_ID})),
+                    ..ModelInfo::id_only(MODEL_ID.into())
+                }])
+            })
+        }
+    }
+
+    impl Hook<BodyInput, Value> for DynamicCatalogue {
+        fn call(&self, input: BodyInput) -> BoxFuture<'_, Result<Value, AgentError>> {
+            let expected = (input.model == MODEL_ID).then(|| json!({"route": MODEL_ID}));
+            assert_eq!(input.model_info, expected);
+            Box::pin(async { Err(AgentError::Cancelled) })
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_discovery_passes_only_the_requested_models_extra_to_build_body() {
+        const SLUG: &str = "dynamic-catalogue";
+        let _guard = set_override(ProvidersConfig::default());
+        let mut reg = registration(SLUG);
+        reg.decl.accepts_arbitrary_models = Some(false);
+        reg.decl.base_url = None;
+        reg.hooks.list_models = Some(Arc::new(DynamicCatalogue));
+        reg.hooks.build_body = Some(Arc::new(DynamicCatalogue));
+        register_loaded(reg).unwrap();
+        restore_cached_models(HashMap::from([(
+            SLUG.to_string(),
+            vec![ModelInfo::id_only(MODEL_ID.into())],
+        )]));
+        let provider = create(SLUG, Timeouts::default()).unwrap();
+        let (tx, _rx) = unbounded_channel();
+        for id in [MODEL_ID, MODEL_VARIANT] {
+            let model = Model::from_spec(&format!("{SLUG}/{id}")).unwrap();
+            discover_provider(&model, provider.as_ref()).await.unwrap();
+            let result = provider
+                .stream_message(
+                    &model,
+                    &[],
+                    "",
+                    &json!([]),
+                    &tx,
+                    RequestOptions::default(),
+                    None,
+                )
+                .await;
+            assert!(matches!(result, Err(AgentError::Cancelled)));
         }
     }
 

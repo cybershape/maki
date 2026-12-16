@@ -9864,6 +9864,12 @@ ListPicker.range_spans = range_spans
 ListPicker.clamp_parts = clamp_parts
 ```
 
+### `require("maki.mcp_bindings")`
+
+```lua
+function McpBindings.libraries(modules, tools, live)
+```
+
 ### `require("maki.output_limits")`
 
 ```lua

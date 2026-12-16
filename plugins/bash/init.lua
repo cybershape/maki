@@ -918,8 +918,33 @@ maki.api.register_tool({
 
     view:append({ { "Waiting for output...", "dim" } })
 
+    local function hand_over()
+      local entered, enter_err = enter_background()
+      if not entered then
+        return nil, enter_err
+      end
+      return receipt(tail, log.path, max_bytes)
+    end
+
+    local function move()
+      local moved, move_err = ctx:background()
+      if not moved then
+        notes[#notes + 1] = FOREGROUND_NOTE:format(tostring(move_err))
+      end
+      return moved == true
+    end
+
+    local core_background = input.background == true and ctx:core_tasks()
+    local move_first = core_background and not ctx:nested()
+    local via_herdr = core_background
+    if move_first then
+      ctx:on_background(hand_over)
+      via_herdr = move()
+    end
+
     local job, err = maki.fn.jobstart(command, {
       cwd = workdir,
+      herdr = via_herdr,
       env = {
         GIT_TERMINAL_PROMPT = "0",
         NO_COLOR = "1",
@@ -939,13 +964,9 @@ maki.api.register_tool({
       return { llm_output = "error: " .. err, is_error = true }
     end
 
-    ctx:on_background(function()
-      local entered, enter_err = enter_background()
-      if not entered then
-        return nil, enter_err
-      end
-      return receipt(tail, log.path, max_bytes)
-    end)
+    if not move_first then
+      ctx:on_background(hand_over)
+    end
 
     -- Esc or deadline: hand back the lines streamed so far, so the model
     -- keeps what the user just watched instead of a bare error.
@@ -959,13 +980,8 @@ maki.api.register_tool({
       ctx:finish(cut)
     end)
 
-    -- Fails where background work is off (a zero --background-timeout), and
-    -- then the command simply stays in the foreground.
-    if input.background == true then
-      local moved, move_err = ctx:background()
-      if not moved then
-        notes[#notes + 1] = FOREGROUND_NOTE:format(tostring(move_err))
-      end
+    if input.background == true and not core_background then
+      move()
     end
 
     return nil

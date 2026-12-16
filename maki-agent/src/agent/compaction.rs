@@ -590,7 +590,7 @@ pub(super) async fn compact_history(
     strip_thinking(&mut compaction_history);
     strip_reasoning_effort(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    let active_scope_note = spine.active.as_ref().map(|scope| {
+    let active_scope_note = spine.active_scope(hooks.registry).map(|scope| {
         let mut note = format!(
             "Active open work scope at compaction (now folded into this summary; start fresh without calling scope_close): {}",
             scope.goal
@@ -864,7 +864,7 @@ pub async fn compact(
         CompactionPlan::Skipped
     } else {
         let spine = SpineState::from_messages(history.as_slice());
-        let open_scope = spine.active.as_ref().map(|s| s.goal.as_str());
+        let open_scope = spine.active_scope(hooks.registry).map(|s| s.goal.as_str());
         steer_compaction(hooks, config, reason, instructions, false, open_scope).await
     };
     if hooks.cancel.is_cancelled() {
@@ -921,7 +921,9 @@ pub async fn compact(
     let summarized_input = ledger.totals().since(&spent_before).usage.total_input();
     let context_size_before = size_before.max(summarized_input.min(u32::MAX as u64) as u32);
     let context_size_after = gauge.size();
-    let has_open_scope = SpineState::from_messages(history.as_slice()).has_open_scope();
+    let has_open_scope = SpineState::from_messages(history.as_slice())
+        .active_scope(hooks.registry)
+        .is_some();
     event_tx.send(AgentEvent::CompactionDone {
         context_size_before,
         context_size_after,
@@ -1171,7 +1173,8 @@ mod tests {
     use crate::agent::frame::RunContext;
     use crate::agent::hook::testing::script;
     use crate::cancel::CancelToken;
-    use crate::tools::{RequestTools, ToolRegistry};
+    use crate::tools::test_support::mock_tool;
+    use crate::tools::{RequestTools, ToolAudience, ToolRegistry, ToolSource};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
     use std::path::Path;
@@ -1425,6 +1428,14 @@ mod tests {
     ) {
         let (raw_tx, _rx) = unbounded_channel();
         let registry = ToolRegistry::new();
+        registry
+            .register(
+                mock_tool(crate::SCOPE_CLOSE_TOOL, ToolAudience::all()),
+                ToolSource {
+                    plugin: "scope".into(),
+                },
+            )
+            .unwrap();
         let model = default_model();
         let cancel = CancelToken::none();
         compact_history(

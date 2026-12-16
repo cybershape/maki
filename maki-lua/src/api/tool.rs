@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use maki_agent::agent::tool_dispatch::{identifier_alias, routed_view};
+use maki_agent::agent::tool_dispatch::{identifier_alias, js_identifier_alias, routed_view};
 use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
@@ -20,8 +20,8 @@ use maki_agent::tools::{
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
-    ToolOutput,
+    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, McpModuleInfo, SharedBuf,
+    TextOutput, ToolOutput,
 };
 use maki_config::{
     CompatibilityAgent, CompatibilityConfig, Effect, PermissionRule, ToolKey, ToolOutputLines,
@@ -99,6 +99,21 @@ fn local_tool_handles(tool: &str) -> Option<ToolHandles> {
     LOCAL_TOOL_HANDLES.with(|c| c.borrow().as_ref().and_then(|f| f(tool)))
 }
 
+pub(crate) fn mcp_js_names(module: &McpModuleInfo) -> Value {
+    let mut names = json!({});
+    let mut add = |name: &str| {
+        if let Some(alias) = js_identifier_alias(name) {
+            names[name] = Value::String(alias);
+        }
+    };
+    add(&module.name);
+    for function in &module.functions {
+        add(&function.name);
+        add(&format!("{}__{}", module.name, function.name));
+    }
+    names
+}
+
 fn dctx_json(ctx: &DescriptionContext) -> Value {
     let mut obj = json!({
         "audience": ctx.audience.name().unwrap_or("main"),
@@ -113,6 +128,7 @@ fn dctx_json(ctx: &DescriptionContext) -> Value {
                     "name": m.name,
                     "description": m.description,
                     "functions": m.functions.iter().map(|f| &f.name).collect::<Vec<_>>(),
+                    "js_names": mcp_js_names(m),
                 })
             })
             .collect();

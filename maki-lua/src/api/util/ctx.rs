@@ -592,6 +592,10 @@ impl UserData for LuaCtx {
             }))
         });
 
+        methods.add_method("core_tasks", |_, this, ()| {
+            Ok(cfg!(unix) && this.config().is_some_and(|config| config.core_tasks))
+        });
+
         methods.add_method("backgrounded", |_, this, ()| {
             Ok(this
                 .agent()

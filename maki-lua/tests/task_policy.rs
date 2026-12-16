@@ -151,7 +151,7 @@ maki.agent.resolve_model = function(ctx, opts)
 end
 
 maki.agent.delegation = function()
-  return maki.json.decode('{"thinking":"high","fast":false,"tools":[],"permission_rules":[]}')
+  return maki.json.decode('{"thinking":"high","fast":false,"tools":[],"parent_permissions":"permissions-dir","project_grant":{"root":"checkout","files":[]}}')
 end
 local docs = {}
 maki.herdr = {
@@ -1145,7 +1145,11 @@ fn herdr_receives_completed_dependencies_and_the_parent_delegation() {
     let prompt = request["prompt"].as_str().unwrap();
     assert!(prompt.contains(PLAIN_TEXT) && prompt.ends_with(TASK_PROMPT));
     assert_eq!(request["delegation"]["tools"], json!([]));
-    assert_eq!(request["delegation"]["permission_rules"], json!([]));
+    assert_eq!(
+        request["delegation"]["parent_permissions"],
+        "permissions-dir"
+    );
+    assert_eq!(request["delegation"]["project_grant"]["files"], json!([]));
     assert_eq!(request["background"], true);
     assert_eq!(snap["prompt_count"], 0);
     assert_eq!(snap["closed"], 2);

@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, TryLockError};
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use maki_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
     PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
-use maki_storage::blocking;
 use maki_storage::id::SessionRef;
+use maki_storage::{StorageError, atomic_write, blocking};
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{info, warn};
 
+use crate::parent_mode::private_dir;
 use crate::tools::PermissionScopes;
 use crate::tools::registry::BoxFuture;
 use crate::{AgentEvent, CancelToken, EventSender};
@@ -33,6 +37,11 @@ pub const DECISION_SOURCE_USER_ALWAYS: &str = "user_always";
 pub const DECISION_SOURCE_USER_ABORT: &str = "user_abort";
 pub const DECISION_SOURCE_PLUGIN: &str = "plugin";
 
+const OWNER_FILE: &str = "owner";
+const PERMISSIONS_FILE: &str = "permissions.json";
+const PARENT_UNAVAILABLE: &str = "parent session permissions unavailable";
+const PARENT_CHANGED: &str = "parent permissions changed while awaiting approval; retry the call";
+const PARENT_PROTECTED: &str = "tasks cannot change the parent permission state";
 const TASK_TOOL: &str = "task";
 const BASH_TOOL: &str = "bash";
 const READ_TOOL: &str = "read";
@@ -365,14 +374,50 @@ impl PluginRuleStore {
     }
 }
 
+struct Publisher {
+    _owner: File,
+    dir: TempDir,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SessionPermissions {
+    rules: Vec<PermissionRule>,
+    yolo: bool,
+    #[serde(skip)]
+    yolo_explicit: bool,
+    #[serde(skip)]
+    publisher: Option<Publisher>,
+}
+
+impl SessionPermissions {
+    fn publish(&self, dir: &Path) -> Result<(), StorageError> {
+        atomic_write(&dir.join(PERMISSIONS_FILE), &serde_json::to_vec(self)?)
+    }
+
+    fn changed(&mut self) {
+        if let Some(publisher) = &self.publisher
+            && let Err(error) = self.publish(publisher.dir.path())
+        {
+            warn!(%error, "could not publish parent permissions; revoking delegated access");
+            self.publisher = None;
+        }
+    }
+
+    fn read(dir: &Path) -> Result<Self, StorageError> {
+        let bytes = fs::read(dir.join(PERMISSIONS_FILE))?;
+        let owner = File::open(dir.join(OWNER_FILE))?;
+        if !matches!(owner.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+            return Err(io::Error::other(PARENT_UNAVAILABLE).into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
 pub struct PermissionManager {
-    session_rules: Mutex<Vec<PermissionRule>>,
+    session: Mutex<SessionPermissions>,
+    parent_permissions: Option<PathBuf>,
     config_rules: Vec<PermissionRule>,
     builtin_rules: Vec<PermissionRule>,
-    yolo: AtomicBool,
-    /// Whether the user set yolo for this session themselves, which is what
-    /// makes it worth persisting.
-    yolo_explicit: AtomicBool,
     /// What `--yolo` / `always_yolo` seeded `yolo` with, so a session with no
     /// stored intent falls back to the flag instead of to off.
     seed_yolo: bool,
@@ -422,10 +467,12 @@ impl PermissionManager {
 
         Self {
             builtin_rules,
-            session_rules: Mutex::new(Vec::new()),
+            session: Mutex::new(SessionPermissions {
+                yolo: config.yolo,
+                ..Default::default()
+            }),
+            parent_permissions: None,
             config_rules,
-            yolo: AtomicBool::new(config.yolo),
-            yolo_explicit: AtomicBool::new(false),
             seed_yolo: config.yolo,
             default: config.default,
             tool_defaults: config.tool_defaults,
@@ -438,16 +485,42 @@ impl PermissionManager {
         }
     }
 
+    pub fn with_parent_permissions(mut self, dir: PathBuf) -> Self {
+        self.parent_permissions = Some(dir);
+        self
+    }
+
+    pub fn share_permissions(&self) -> Result<PathBuf, StorageError> {
+        if let Some(parent) = &self.parent_permissions {
+            return Ok(parent.clone());
+        }
+        let mut session = self.session();
+        if let Some(publisher) = &session.publisher {
+            return Ok(normalize_scope_prefix(publisher.dir.path()));
+        }
+        let dir = private_dir()?;
+        let path = normalize_scope_prefix(dir.path());
+        let owner = File::create_new(path.join(OWNER_FILE))?;
+        owner.try_lock().map_err(io::Error::from)?;
+        session.publish(&path)?;
+        session.publisher = Some(Publisher { _owner: owner, dir });
+        Ok(path)
+    }
+
     /// Fresh manager for a new session runtime: shares config and builtin
     /// rules plus the current yolo state, but owns empty session rules so
     /// restoring one session never clobbers another's grants.
     pub fn fork(&self) -> Self {
+        let session = self.session();
         Self {
-            session_rules: Mutex::new(Vec::new()),
+            session: Mutex::new(SessionPermissions {
+                yolo: session.yolo,
+                yolo_explicit: session.yolo_explicit,
+                ..Default::default()
+            }),
+            parent_permissions: self.parent_permissions.clone(),
             config_rules: self.config_rules.clone(),
             builtin_rules: self.builtin_rules.clone(),
-            yolo: AtomicBool::new(self.is_yolo()),
-            yolo_explicit: AtomicBool::new(self.yolo_explicit.load(Ordering::Relaxed)),
             seed_yolo: self.seed_yolo,
             default: self.default,
             tool_defaults: self.tool_defaults.clone(),
@@ -483,8 +556,8 @@ impl PermissionManager {
         }]
     }
 
-    fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
-        self.session_rules.lock().unwrap_or_else(|e| {
+    fn session(&self) -> MutexGuard<'_, SessionPermissions> {
+        self.session.lock().unwrap_or_else(|e| {
             warn!("permission mutex was poisoned, recovering");
             e.into_inner()
         })
@@ -503,7 +576,19 @@ impl PermissionManager {
         plan_path: Option<&Path>,
         session_id: Option<&SessionRef>,
     ) -> PermissionCheck {
-        let session = self.session_rules();
+        let parent = match self
+            .parent_permissions
+            .as_deref()
+            .map(SessionPermissions::read)
+            .transpose()
+        {
+            Ok(parent) => parent,
+            Err(error) => {
+                warn!(%error, PARENT_UNAVAILABLE);
+                return PermissionCheck::Denied(PARENT_UNAVAILABLE.to_owned());
+            }
+        };
+        let session = self.session();
         let plugin = self.plugin_rules.snapshot();
         let session_logs = self.session_logs_rule(tool, session_id);
 
@@ -521,7 +606,9 @@ impl PermissionManager {
         for scope in scopes {
             let mut has_allow = false;
             for (origin, r) in session
+                .rules
                 .iter()
+                .chain(parent.iter().flat_map(|p| &p.rules))
                 .map(|r| (ORIGIN_SESSION, r))
                 .chain(self.config_rules.iter().map(|r| (ORIGIN_CONFIG, r)))
                 .chain(
@@ -560,7 +647,8 @@ impl PermissionManager {
             }
         }
 
-        if self.yolo.load(Ordering::Relaxed) && gate.accepts(Approval::Standing) {
+        let yolo = parent.as_ref().map_or(session.yolo, |p| p.yolo);
+        if yolo && gate.accepts(Approval::Standing) {
             return PermissionCheck::Allowed;
         }
 
@@ -638,49 +726,58 @@ impl PermissionManager {
     }
 
     pub fn add_session_rule(&self, rule: PermissionRule) {
-        let mut rules = self.session_rules();
-        let exists = rules
-            .iter()
-            .any(|r| r.tool == rule.tool && r.scope == rule.scope && r.effect == rule.effect);
-        if !exists {
-            rules.push(rule);
+        let mut session = self.session();
+        if !session.rules.contains(&rule) {
+            session.rules.push(rule);
+            session.changed();
         }
     }
 
     /// The explicit toggle, so it also claims the session's intent: `/yolo` off
     /// under `--yolo` genuinely turns the session off and is remembered.
     pub fn toggle_yolo(&self) -> bool {
-        let enabled = !self.yolo.fetch_xor(true, Ordering::Relaxed);
-        self.yolo_explicit.store(true, Ordering::Relaxed);
-        enabled
+        let mut session = self.session();
+        session.yolo = !session.yolo;
+        session.yolo_explicit = true;
+        session.changed();
+        session.yolo
     }
 
     /// Replaces whatever this session was running with: `Some` is the user's
     /// stored intent, `None` means they never expressed one and the seed
     /// applies again.
     pub fn set_session_yolo(&self, stored: Option<bool>) {
-        self.yolo
-            .store(stored.unwrap_or(self.seed_yolo), Ordering::Relaxed);
-        self.yolo_explicit
-            .store(stored.is_some(), Ordering::Relaxed);
+        let mut session = self.session();
+        session.yolo = stored.unwrap_or(self.seed_yolo);
+        session.yolo_explicit = stored.is_some();
+        session.changed();
     }
 
     pub fn is_yolo(&self) -> bool {
-        self.yolo.load(Ordering::Relaxed)
+        match &self.parent_permissions {
+            Some(dir) => SessionPermissions::read(dir).is_ok_and(|p| p.yolo),
+            None => self.session().yolo,
+        }
     }
 
     /// What the session may persist. A one-shot `--yolo` is a property of the
     /// invocation, so on its own it stores nothing.
     pub fn persisted_yolo(&self) -> Option<bool> {
-        self.yolo_explicit
-            .load(Ordering::Relaxed)
-            .then(|| self.is_yolo())
+        let session = self.session();
+        session.yolo_explicit.then_some(session.yolo)
     }
 
-    /// Outside-cwd paths are not blocked here. They flow through the normal
-    /// permission prompt (which uses the same canonicalization via
-    /// [`scope_matches`]). Only unresolvable boundaries are hard-blocked.
     pub fn boundary_block_reason(&self, path: &Path) -> Option<String> {
+        if self
+            .parent_permissions
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
+            || self.session().publisher.as_ref().is_some_and(|publisher| {
+                path.starts_with(normalize_scope_prefix(publisher.dir.path()))
+            })
+        {
+            return Some(PARENT_PROTECTED.to_owned());
+        }
         match physical_boundary_check(&self.cwd, path) {
             Some(_) => None,
             None => Some(format!(
@@ -692,7 +789,7 @@ impl PermissionManager {
     }
 
     pub fn session_rules_snapshot(&self) -> Vec<PermissionRule> {
-        self.session_rules().clone()
+        self.session().rules.clone()
     }
 
     /// Removes every session rule that answers to {rule}. An MCP scope is
@@ -704,14 +801,20 @@ impl PermissionManager {
                 && r.effect == rule.effect
                 && (rule.tool.is_mcp() || r.scope == rule.scope)
         };
-        let mut rules = self.session_rules();
-        let before = rules.len();
-        rules.retain(|r| !answers(r));
-        rules.len() != before
+        let mut session = self.session();
+        let before = session.rules.len();
+        session.rules.retain(|r| !answers(r));
+        let removed = session.rules.len() != before;
+        if removed {
+            session.changed();
+        }
+        removed
     }
 
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
-        *self.session_rules() = rules;
+        let mut session = self.session();
+        session.rules = rules;
+        session.changed();
     }
 
     pub fn project_config(&self) -> &ProjectConfig {
@@ -848,11 +951,11 @@ impl PermissionManager {
         ask: Option<&str>,
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
-        let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
-            Some(_) => self.check_escalated(tool, scopes, plan_path),
-            None => self.check_inner(tool, scopes, force_prompt, plan_path, session),
-        };
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
+        let check = || match ask {
+            Some(_) => self.check_escalated(tool, &scope_refs, plan_path),
+            None => self.check_inner(tool, &scope_refs, scopes.force_prompt, plan_path, session),
+        };
         let tool_string = tool.to_string();
         let scope_display = || scopes.scopes.join("; ");
         // Every deny is built here and every approval passes through
@@ -875,23 +978,34 @@ impl PermissionManager {
             Ok(None)
         };
         let by_rule = || {
-            if self.yolo.load(Ordering::Relaxed) {
+            if self.is_yolo() {
                 DECISION_SOURCE_YOLO
             } else {
                 DECISION_SOURCE_RULE
             }
         };
 
-        let (pt, ps, force_prompt) = match check(tool, &scope_refs, scopes.force_prompt) {
+        let recheck = |approved: &[String]| {
+            if self.parent_permissions.is_some() {
+                let reason = match check() {
+                    PermissionCheck::Denied(reason) => reason,
+                    PermissionCheck::NeedsPrompt { scopes, .. }
+                        if scopes.iter().any(|scope| !approved.contains(scope)) =>
+                    {
+                        PARENT_CHANGED.to_owned()
+                    }
+                    _ => return Ok(()),
+                };
+                return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
+            }
+            Ok(())
+        };
+        let ps = match check() {
             PermissionCheck::Allowed => return allowed(by_rule()),
             PermissionCheck::Denied(reason) => {
                 return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
             }
-            PermissionCheck::NeedsPrompt {
-                tool,
-                scopes,
-                force_prompt,
-            } => (tool, scopes, force_prompt),
+            PermissionCheck::NeedsPrompt { scopes, .. } => scopes,
         };
 
         // Asked before the prompt lock, so a slow layer never holds up a prompt
@@ -906,7 +1020,10 @@ impl PermissionManager {
             && let Ok(Some(LayerAnswer { plugin, verdict })) = cancel.race(layers.answer(&ps)).await
         {
             return match verdict {
-                LayerVerdict::Allow => allowed(DECISION_SOURCE_PLUGIN).map(|_| Some(plugin)),
+                LayerVerdict::Allow => {
+                    recheck(&ps)?;
+                    allowed(DECISION_SOURCE_PLUGIN).map(|_| Some(plugin))
+                }
                 LayerVerdict::Deny { guidance } => Err(deny(
                     DECISION_SOURCE_PLUGIN,
                     PLUGIN_DENIED_REASON.to_owned(),
@@ -942,8 +1059,7 @@ impl PermissionManager {
                 None,
             ));
         };
-        let refs: Vec<&str> = ps.iter().map(|s| s.as_str()).collect();
-        let (t2, s2) = match check(&pt, &refs, force_prompt) {
+        let (t2, s2) = match check() {
             PermissionCheck::Allowed => return allowed(by_rule()),
             PermissionCheck::Denied(reason) => {
                 return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
@@ -1003,6 +1119,9 @@ impl PermissionManager {
                 None,
                 None,
             ));
+        }
+        if answer.is_allow() {
+            recheck(&s2)?;
         }
         // The session rules go in before the next ask can take the channel,
         // so its re-check already sees them.
@@ -1356,6 +1475,143 @@ mod tests {
 
     fn default_mgr() -> PermissionManager {
         mgr_with(PermissionsConfig::default(), PathBuf::from("/tmp"))
+    }
+
+    #[test_case(true ; "initial_yolo")]
+    #[test_case(false ; "initial_session_allow")]
+    fn delegated_permissions_track_parent_changes(yolo: bool) {
+        let (_, command, scope) = BACK_TO_BACK_ASKS[0];
+        let tool = ToolKey::native(BASH_TOOL);
+        let parent = seeded_mgr(yolo);
+        if !yolo {
+            parent.add_session_rule(allow_rule(scope));
+        }
+        let dir = parent.share_permissions().unwrap();
+        let child = seeded_mgr(true).with_parent_permissions(dir.clone());
+        let check = || outcome(child.check(&tool, command, None));
+        assert_eq!(check(), ALLOWED);
+        if yolo {
+            assert!(!parent.toggle_yolo());
+        } else {
+            assert!(parent.remove_session_rule(&allow_rule(scope)));
+        }
+        assert_eq!(check(), PROMPTS);
+        child.add_session_rule(allow_rule(scope));
+        assert_eq!(check(), ALLOWED);
+        parent.set_session_yolo(Some(true));
+        parent.add_session_rule(deny_rule(scope));
+        assert_eq!(check(), DENIED);
+        parent.load_session_rules(Vec::new());
+        assert_eq!(check(), ALLOWED);
+        assert_eq!(parent.share_permissions().unwrap(), dir);
+        for manager in [&parent, &child] {
+            assert_eq!(
+                manager
+                    .boundary_block_reason(&dir.join(PERMISSIONS_FILE))
+                    .as_deref(),
+                Some(PARENT_PROTECTED)
+            );
+        }
+        drop(parent);
+        assert_eq!(check(), DENIED);
+    }
+
+    #[test_case(true ; "revoked_scope_was_not_prompted")]
+    #[test_case(false ; "unchanged_parent_accepts_answer")]
+    #[tokio::test]
+    async fn delegated_permissions_recheck_after_prompt(revoke: bool) {
+        let [(id, cargo, scope), (_, git, _)] = BACK_TO_BACK_ASKS;
+        let parent = default_mgr();
+        parent.add_session_rule(allow_rule(scope));
+        let child = default_mgr().with_parent_permissions(parent.share_permissions().unwrap());
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let approve = async {
+            let Some(Envelope {
+                event: AgentEvent::PermissionRequest { scopes, .. },
+                ..
+            }) = events.recv().await
+            else {
+                panic!("expected a permission request");
+            };
+            assert_eq!(scopes, [git]);
+            if revoke {
+                assert!(parent.remove_session_rule(&allow_rule(scope)));
+            }
+            answer_tx
+                .send(TaggedAnswer::new(id.to_owned(), PermissionAnswer::AllowSession).encode())
+                .unwrap();
+        };
+        let tool = ToolKey::native(BASH_TOOL);
+        let scopes = PermissionScopes {
+            scopes: vec![cargo.to_owned(), git.to_owned()],
+            force_prompt: false,
+        };
+        let cancel = CancelToken::none();
+        let (result, ()) = tokio::join!(
+            child.enforce(
+                &tool,
+                &scopes,
+                None,
+                &event_tx,
+                Some(&answers),
+                id,
+                &cancel,
+                None,
+                None,
+                None
+            ),
+            approve,
+        );
+        if revoke {
+            assert_eq!(result.unwrap_err().reason, PARENT_CHANGED);
+            assert!(child.session_rules_snapshot().is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(outcome(child.check(&tool, git, None)), ALLOWED);
+        }
+    }
+
+    #[test]
+    fn delegated_permissions_failed_publication_revokes_old_workers() {
+        let parent = seeded_mgr(true);
+        let dir = parent.share_permissions().unwrap();
+        let child = default_mgr().with_parent_permissions(dir.clone());
+        let path = dir.join(PERMISSIONS_FILE);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!parent.toggle_yolo());
+        let fresh = parent.share_permissions().unwrap();
+        assert_ne!(fresh, dir);
+        let tool = ToolKey::native(BASH_TOOL);
+        let command = BACK_TO_BACK_ASKS[0].1;
+        assert_eq!(outcome(child.check(&tool, command, None)), DENIED);
+        let next = default_mgr().with_parent_permissions(fresh);
+        assert_eq!(outcome(next.check(&tool, command, None)), PROMPTS);
+    }
+
+    #[test_case(true ; "corrupted_state")]
+    #[test_case(false ; "stale_state_after_crash")]
+    fn delegated_permissions_require_a_live_publisher(intact_owner: bool) {
+        let parent = seeded_mgr(true);
+        let dir = parent.share_permissions().unwrap();
+        let child = default_mgr().with_parent_permissions(dir.clone());
+        if intact_owner {
+            fs::write(dir.join(PERMISSIONS_FILE), b"{").unwrap();
+        } else {
+            parent
+                .session()
+                .publisher
+                .as_ref()
+                .unwrap()
+                ._owner
+                .unlock()
+                .unwrap();
+        }
+        let check = child.check(&ToolKey::native(BASH_TOOL), BACK_TO_BACK_ASKS[0].1, None);
+        assert!(matches!(check, PermissionCheck::Denied(reason) if reason == PARENT_UNAVAILABLE));
     }
 
     #[tokio::test]

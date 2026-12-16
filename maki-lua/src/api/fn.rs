@@ -115,6 +115,10 @@ fn jobstart(
     let mut tail = None;
 
     if let Some(ref opts) = opts {
+        #[cfg(unix)]
+        {
+            spec.herdr = plugin.as_ref() == "bash" && opts.opt_bool("herdr").unwrap_or(false);
+        }
         spec.cwd = opts.opt("cwd").ok().flatten();
         spec.env = opts
             .get::<Table>("env")
