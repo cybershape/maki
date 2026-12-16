@@ -10,16 +10,20 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `8df1519f8caf7209616d0eedd17de9e8bd5076a2`
-  - **Commit date**: `Mon Dec 14 18:20:55 2026 -0300`
-  - **Commit author**: `Thibault Saunier <tsaunier@igalia.com>`
-  - **Commit message**: `fix(providers): show the server's words for an error it says will not change`
+  - **Commit SHA**: `09dccb2de0959a91f252fac6b45133c42520196f`
+  - **Commit date**: `Mon Dec 7 02:34:21 2026 +0100`
+  - **Commit author**: `Luca Barbato <lu_zero@gentoo.org>`
+  - **Commit message**: `feat: cap a model's context window from config or per session`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `8df1519f`.
+> `upstream/main` has been synchronized through commit `09dccb2d`.
+>
+> The single commit after `8df1519f` (`09dccb2d`: `feat: cap a model's context window from config or per session`) was cherry-picked (`bf5c4181`). Conflicts were resolved to preserve fork behavior: `maki-providers/src/providers/aperture.rs` stayed deleted (with `aperture` branching omitted from `stated_model_window`), `ModelTier` remained removed in `maki-config/src/providers.rs`, `maki-docgen/src/gen_providers.rs`, `maki-lua/src/api/model.rs`, `maki-agent/src/agent/run.rs`, and `site/docs/content/providers/_index.md`, `/workflow` stayed removed in `maki-ui/src/app/commands.rs`, `maki-ui/src/components/command.rs`, and `site/docs/content/commands/_index.md`, `maki-storage/src/sessions.rs` kept `usage_by_model` (`add_model_usage`), `maki-providers/src/providers/custom.rs` kept fast-pricing/fast-capability/name preservation before calling `apply_configured_context()`, `maki-config/src/providers.rs` separated `is_local_server` (`ollama`, `llama-cpp`) from `is_local_endpoint` so `responses` supports `context_window` overrides via `/context model` (targeting `provider/id` for combos too) and `[[responses.models]]` without ignored-field warnings, and unit tests in `maki-providers/src/model.rs`, `maki-config/src/providers.rs`, `maki-lua/src/api/model.rs`, `maki-ui/src/event_loop.rs`, and `maki-ui/src/app/tests.rs` were updated for `responses/` specs and the fork's `200_000` test model window.
+>
+> Previously, `upstream/main` was synchronized through commit `8df1519f`:
 >
 > Both commits after `26916dcb` (`f221a36f`: `fix(providers): stop waiting out an error the server says will not change`, and `8df1519f`: `fix(providers): show the server's words for an error it says will not change`) were cherry-picked (`9055d375` and `cd24560e`). In `f221a36f`, `maki-agent/src/agent/streaming.rs` was resolved to use `e.backoff_kind()` while keeping this fork's wake-grace check (`retry.is_in_wake_grace()`) and `system_sleep_triggers_retry_and_announces` test, and golden files for removed/skipped providers (`deepseek`, `mistral`, `openrouter`, `regolo`, `requesty`, `synthetic`, `tensorx`) stayed deleted. In `8df1519f`, `maki-providers/src/error.rs` kept only `SPEND_CAP` alongside the fork's existing test constants.
 >
