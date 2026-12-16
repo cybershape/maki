@@ -54,31 +54,31 @@ local schema = {
   properties = {
     name = {
       type = "string",
-      description = "Cool, task-inspired codename (3-8 letters, e.g. Forge, Atlas, Nyx, Hawk) from myth, sci-fi, nature, or tools, not a role label. Unique among running tasks.",
+      description = "Unique active codename, 3-8 letters (e.g. Forge or Nyx). Avoid role labels.",
     },
     description = {
       type = "string",
-      description = "Short (3-5 words) description of the task",
+      description = "Task title (3-5 words)",
     },
     prompt = {
       type = "string",
-      description = "Detailed task prompt for the agent",
+      description = "Instructions and context",
     },
     subagent_type = {
       type = "string",
-      description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
+      description = '"research" (default) or "general"',
     },
     thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
+      description = "off|adaptive|minimal|low|medium|high|xhigh|max or integer budget. Inherits and never exceeds parent.",
     },
     output_schema = {
       type = "object",
-      description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string.",
+      description = "JSON Schema for the final result, returned as a validated JSON string.",
     },
     after = {
       type = "array",
       items = { type = "string" },
-      description = "Task codenames that must finish successfully before this subagent starts (can name tasks launched in the same turn or batch). Their final outputs are prepended to this task's prompt; if any fails or is stopped, this task fails without running.",
+      description = "Prerequisite codenames, including tasks launched in the same turn. A failed or stopped prerequisite prevents execution.",
     },
   },
 }
@@ -88,7 +88,7 @@ local schema = {
 if opts.allow_model then
   schema.properties.model = {
     type = "string",
-    description = 'Exact model spec (e.g. "proxy/codex/gpt-6.2-sol") or partial model name (e.g. "sol"). If multiple models match, an error lists the options so you can ask the user. Overrides the combo default.',
+    description = "Override the combo default with a model spec or partial name. Ask the user if several models match.",
   }
 end
 

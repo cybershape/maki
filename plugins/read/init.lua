@@ -12,17 +12,10 @@ local CUT_NOTE_MORE = " and %d more"
 local CUT_NOTE_WHOLE_LINE = " Read one alone (limit=1) for up to %d bytes of it."
 local CUT_NOTE_MAX_LINES = 5
 
-local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
-
-- In compact mode, when many lines remain, a zero or large limit can return a structural index from line 1 or a shortened excerpt. Use offset and a smaller limit for the source lines.
-- Use the **index** tool or **grep** tool first to find the offset and limit.
-- Only read the sections you actually need.
-- Use truncation hints (e.g. "truncated lines X-Y") to continue with the correct offset.
-- Do not reread the same range (same file and same offset).
-- Prefer grep to locate content instead of scanning full files.
-- Call in parallel when reading multiple files.
-- Avoid tiny repeated slices - read a larger window if you need more context.
-- Do not use read to probe whether a path exists - use glob (or fs.existsSync inside code_execution) instead.]]
+local DESCRIPTION =
+  [[Read numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
+- In compact mode a large or zero limit may return an index at line 1 or a shorter excerpt. Use a smaller limit for source lines.
+- Reuse visible content. Reread if the file changed, output was incomplete or the content left context. Avoid existence probes.]]
 
 local opts = maki.api.register_options(output_limits.extend({
   max_line_bytes = { default = 500, min = 80, desc = "Truncate lines the model sees at this many bytes." },
@@ -379,7 +372,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- When using **read**, only read the sections you need; use **grep** to locate targets or **index** for structure on files > 400 lines.",
+  content = "- Use **read** directly for small files or known ranges. Locate relevant sections first in large files.",
 })
 
 maki.api.register_tool({

@@ -13,22 +13,23 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
+use maki_agent::agent::HostPrompt;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
-    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience,
-    ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach, ToolRegistry,
-    ToolSource, timeout_annotation,
+    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, RequestTools, Tool,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach,
+    ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
     ToolOutput, TurnCompleteEvent,
 };
 use maki_config::{
-    AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, MaxWidth, Permission, PluginsConfig,
-    ThinkingLines, ToolKey, ToolOutputLines,
+    AgentConfig, AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, MaxWidth, Permission,
+    PluginsConfig, ThinkingLines, ToolKey, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
@@ -145,13 +146,34 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
 #[test_case::test_case(PromptId::Research, "research" ; "research")]
 #[test_case::test_case(PromptId::General, "general" ; "general")]
 fn builtin_plugins_prompt(id: PromptId, name: &str) {
-    let (_reg, host) = builtins_host();
+    let (reg, host) = builtins_host();
     let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
     let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
-    insta::assert_snapshot!(
-        format!("builtin_plugins_prompt_{name}"),
-        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
+    let model = Model::from_spec("responses/claude-opus-4-8").unwrap();
+    let config = AgentConfig::default();
+    let audience = match id {
+        PromptId::System => ToolAudience::MAIN,
+        PromptId::Research => ToolAudience::RESEARCH_SUB,
+        PromptId::General => ToolAudience::GENERAL_SUB,
+        PromptId::Plan => unreachable!(),
+    };
+    let ctx = DescriptionContext {
+        filter: &ToolFilter::from_config(&config, &model, &[]),
+        audience,
+        workflow: false,
+        mcp: false,
+        mcp_libraries: None,
+    };
+    let defs = reg.definitions_with_background(&vars, &ctx, false, true);
+    let tools = RequestTools::assembled(defs, &config, &model);
+    let enabled = |name: &str| tools.is_enabled(name);
+    let prompt = slots.for_tools(&reg, &enabled).render_with_tools(
+        id,
+        &vars,
+        SNAPSHOT_INSTRUCTIONS,
+        &enabled,
     );
+    insta::assert_snapshot!(format!("builtin_plugins_prompt_{name}"), prompt);
 }
 
 /// A tool can be registered and still stay invisible to the model, so this
@@ -5907,19 +5929,29 @@ fn scope_switch_controls_tools_and_prompt_hints(enabled: bool) {
         .into_config(&[])
         .unwrap();
     host.load_builtins(&config.plugins).unwrap();
-    let names = request_tool_names(&reg, &config.agent);
+    let model = Model::from_spec("responses/claude-opus-4-8").unwrap();
+    let vars = Vars::new();
     let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let tools = runtime().block_on(RequestTools::build(
+        &reg,
+        &vars,
+        &model,
+        &config.agent,
+        &[],
+        false,
+        None,
+    ));
+    let request =
+        HostPrompt::default().context(&vars, SNAPSHOT_INSTRUCTIONS, &slots, &model, tools);
     for tool in ["scope_open", "scope_close", "scope_next"] {
         assert_eq!(reg.has(tool), enabled);
-        assert_eq!(names.iter().any(|name| name == tool), enabled);
-        for id in [PromptId::System, PromptId::Research, PromptId::General] {
-            assert_eq!(
-                slots
-                    .render(id, &Vars::new(), SNAPSHOT_INSTRUCTIONS)
-                    .contains(tool),
-                enabled
-            );
-        }
+        assert_eq!(request.tools.is_enabled(tool), enabled);
+        assert_eq!(request.system.contains(tool), enabled, "{tool}");
+    }
+    let facts = request.facts.unwrap();
+    assert_eq!(facts.hints.contains_key("scope/tool_usage"), enabled);
+    if enabled {
+        assert!(request.system.contains(&facts.hints["scope/tool_usage"]));
     }
     assert!(reg.has(TASK_TOOL));
 }

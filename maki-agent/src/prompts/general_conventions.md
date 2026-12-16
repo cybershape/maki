@@ -1,5 +1,4 @@
-- Never assume a library is available. Check the project's dependency files first.
-- Match existing code style, naming conventions, and patterns.
+- Never assume a library is available. Check project dependencies first.
+- Match existing style, naming and patterns. Cite `file_path:line_number`.
 - Follow security best practices. Never expose secrets or keys.
 - Do NOT commit or push changes.
-- When referencing code, use `file_path:line_number` format.

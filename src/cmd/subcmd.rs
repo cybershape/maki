@@ -619,19 +619,28 @@ pub async fn prompt(
                 prompt
             }
         }
-        PromptVariant::Research => {
-            let model = Model::from_spec("responses/default").unwrap();
-            let filter = ToolFilter::from_config(&config.agent, &model, &["task"]);
-            slots.render_with_tools(PromptId::Research, &vars, &instructions, &|name| {
-                filter.matches(name)
-            })
-        }
-        PromptVariant::General => {
-            let model = Model::from_spec("responses/default").unwrap();
-            let filter = ToolFilter::from_config(&config.agent, &model, &["task"]);
-            slots.render_with_tools(PromptId::General, &vars, &instructions, &|name| {
-                filter.matches(name)
-            })
+        PromptVariant::Research | PromptVariant::General => {
+            let (id, audience) = if matches!(variant, PromptVariant::Research) {
+                (PromptId::Research, ToolAudience::RESEARCH_SUB)
+            } else {
+                (PromptId::General, ToolAudience::GENERAL_SUB)
+            };
+            let model = Model::from_spec("responses/default")?;
+            let filter =
+                ToolFilter::from_config(&config.agent, &model, &["task_message", "library_help"]);
+            let ctx = DescriptionContext {
+                filter: &filter,
+                audience,
+                workflow: false,
+                mcp: false,
+                mcp_libraries: None,
+            };
+            let defs = reg.definitions_with_background(&vars, &ctx, false, false);
+            let tools = RequestTools::assembled(defs, &config.agent, &model);
+            let enabled = |name: &str| tools.is_enabled(name);
+            slots
+                .for_tools(reg, &enabled)
+                .render_with_tools(id, &vars, &instructions, &enabled)
         }
     };
 

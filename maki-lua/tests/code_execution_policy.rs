@@ -4,6 +4,7 @@
 
 use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
+use std::fs;
 use std::iter;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -12,6 +13,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use maki_agent::AgentMode;
 use maki_agent::mcp::test_support::{echo_session, echo_session_with_output, stub_session};
 use maki_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
+use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
     DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, local_tool,
@@ -353,29 +355,129 @@ fn describe_excludes_list_dir_when_filtered() {
     );
 }
 
-#[test]
-fn describe_notes_batch_execution_when_batch_tool_disabled() {
-    let (reg, _host) = setup();
-    let desc_default = describe(&reg, &ToolFilter::All, ToolAudience::MAIN, false);
-    assert!(
-        !desc_default.contains("the batch tool is disabled"),
-        "did not expect batch disabled note when batch is enabled: {desc_default}"
-    );
+fn assembled_description(
+    reg: &ToolRegistry,
+    audience: ToolAudience,
+    filter: &ToolFilter,
+    mcp_tools: &[(&str, &str)],
+    supports_examples: bool,
+) -> String {
+    let modules = stub_session(mcp_tools).modules();
+    let ctx = DescriptionContext {
+        filter,
+        audience,
+        workflow: false,
+        mcp: !modules.is_empty(),
+        mcp_libraries: (!modules.is_empty()).then_some(&modules),
+    };
+    let defs =
+        runtime().block_on(reg.described_definitions(&Vars::new(), &ctx, supports_examples, true));
+    let def = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|def| def["name"] == CODE_EXECUTION)
+        .unwrap();
+    assert!(def.get("input_examples").is_none());
+    assert!(!def["input_schema"].to_string().contains("browse"));
+    def["description"].as_str().unwrap().to_owned()
+}
 
-    let desc_disabled = describe(
+#[test_case::test_case(true ; "native_examples")]
+#[test_case::test_case(false ; "inline_examples")]
+fn research_gets_one_runnable_example_without_write_tools(supports_examples: bool) {
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let desc = assembled_description(
         &reg,
-        &ToolFilter::AllExcept(vec!["batch".into()]),
+        ToolAudience::RESEARCH_SUB,
+        &ToolFilter::All,
+        &[],
+        supports_examples,
+    );
+    for hidden in [
+        "edit(",
+        "write(",
+        "writeFileSync",
+        "appendFileSync",
+        "mkdirSync",
+        "browse",
+        "library_help",
+        MCP_NOTE_SUBSTR,
+    ] {
+        assert!(!desc.contains(hidden), "unexpected {hidden}: {desc}");
+    }
+    assert!(desc.contains("Prefer `batch`"), "{desc}");
+    assert!(desc.contains("- grep({"), "{desc}");
+    assert_eq!(desc.matches("```json").count(), 1, "{desc}");
+    let (_, example) = desc.split_once("```json\n").unwrap();
+    let mut input: serde_json::Value =
+        serde_json::from_str(example.strip_suffix("\n```").unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["lib.rs", "main.ts"] {
+        fs::write(dir.path().join(file), "// TODO: remove marker").unwrap();
+    }
+    fs::write(dir.path().join("other.rs"), "// TODOS").unwrap();
+    input["vars"]["dir"] = serde_json::json!(dir.path());
+    let ctx = shaped_ctx(&reg, |ctx| ctx.audience = ToolAudience::RESEARCH_SUB);
+    let out = run_tool(&reg, &ctx, CODE_EXECUTION, input).unwrap();
+    assert!(out.contains("lib.rs") && out.contains("main.ts"), "{out}");
+    assert!(
+        !out.contains("marker") && !out.contains("other.rs"),
+        "{out}"
+    );
+}
+
+#[test]
+fn assembled_description_tracks_tools_and_mcp_functions() {
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let desc = assembled_description(
+        &reg,
         ToolAudience::MAIN,
+        &ToolFilter::All,
+        &[("browse.execute", "")],
+        true,
+    );
+    for visible in [
+        "- edit({",
+        "- write({",
+        "writeFileSync",
+        "`browse.execute`",
+        "vars.script",
+        "library_help",
+        "output schema",
+    ] {
+        assert!(desc.contains(visible), "missing {visible}: {desc}");
+    }
+    let filter = ToolFilter::AllExcept(vec![
+        "batch".into(),
+        "grep".into(),
+        "library_help".into(),
+        "read".into(),
+        "write".into(),
+    ]);
+    let desc = assembled_description(
+        &reg,
+        ToolAudience::MAIN,
+        &filter,
+        &[("browse.tabs", "")],
         false,
     );
-    assert!(
-        desc_disabled.contains("the batch tool is disabled"),
-        "expected batch disabled note when batch is filtered: {desc_disabled}"
-    );
-    assert!(
-        desc_disabled.contains("await gather(...)"),
-        "expected gather note when batch is filtered: {desc_disabled}"
-    );
+    assert!(desc.contains("Use `await gather(...)`"), "{desc}");
+    assert!(desc.contains("functions: tabs"), "{desc}");
+    for hidden in [
+        "batch",
+        "grep",
+        "```json",
+        "library_help",
+        "browse.execute",
+        "vars.script",
+        "readFileSync",
+        "writeFileSync",
+    ] {
+        assert!(!desc.contains(hidden), "unexpected {hidden}: {desc}");
+    }
 }
 
 #[test]
@@ -1696,8 +1798,8 @@ fn describe_names_the_js_sandbox_and_signatures() {
         "expected JS object signature, got: {desc}"
     );
     assert!(
-        desc.contains("grep({ pattern: vars.pat })"),
-        "concurrency example should use vars.pat for grep: {desc}"
+        !desc.contains("grep"),
+        "an unregistered tool must not appear in the description: {desc}"
     );
     assert!(
         desc.contains("`vars`"),

@@ -4,7 +4,6 @@
 
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
-local tool_filter = require("maki.tool_filter")
 require("jobs")
 require("picker")
 require("stop")
@@ -202,34 +201,12 @@ local function release_codename(sid, name)
   end
 end
 
-local function build_description(batch_enabled)
-  local header_suffix = batch_enabled and " Best combined with batch." or ""
-  local launch_note = batch_enabled and "1. Launch independent tasks concurrently in a batch."
-    or "1. Launch independent tasks concurrently."
-  return string.format(
-    [[Launch an autonomous subagent to perform tasks independently.%s
-
-Subagent types (set via `subagent_type`):
-- `research` (default): Read-only tools. For codebase exploration or gathering context.
-- `general`: Implementation tools within the delegated permissions. For delegating implementation work.
-
-Lifecycle & coordination:
-- Subagents are run-to-completion: each runs until it finishes a turn with no tool calls, then closes and delivers its final output to you. A subagent cannot pause or idle-wait for you or a sibling.
-- Use `after` when a task depends on another task's work or output: the dependent task stays queued (zero turns/tokens) until all `after` tasks succeed, receives their outputs in its prompt, and fails without running if any dependency fails. Never launch a dependent subagent early and tell it to wait or sleep.
-- A background launch returns a receipt. Continue other work or end your turn; the result arrives automatically. Do not poll or sleep for it. If the call cannot move to the background, it runs in the foreground and returns the final result directly.
-
-Notes:
-%s
-2. The subagent's output is not visible to the user. Summarize it in your response.
-3. Each invocation starts fresh - inline any needed context into the prompt (plus `after` for upstream task outputs).
-4. Tell it to return concise summaries with file:line refs, not full file contents.
-]],
-    header_suffix,
-    launch_note
-  )
-end
-
-local description = build_description(true)
+local description =
+  [[Delegate a self-contained task to a fresh subagent. `research` (default) is read-only. `general` can implement changes within delegated permissions.
+- Supply context and request concise file:line findings. Summarize the private result for the user.
+- Subagents are run-to-completion. A turn without tool calls ends the task. Never ask them to wait.
+- `after` queues a task until all prerequisites succeed and supplies their outputs. Any failure cancels it before it runs.
+- A background receipt means the result will arrive automatically. Continue independent work or end your turn. Do not poll or sleep. A foreground call returns the final result directly.]]
 
 local examples = {
   {
@@ -429,9 +406,6 @@ end
 maki.api.register_tool({
   name = "task",
   description = description,
-  describe = function(dctx)
-    return build_description(tool_filter.matches("batch", dctx))
-  end,
   kind = "execute",
   audiences = { "main" },
   examples = examples,

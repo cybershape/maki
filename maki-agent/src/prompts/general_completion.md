@@ -1,2 +1,1 @@
-- Summarize your work and findings.
-- If you cannot complete what was asked for, say so clearly and explain why.
+- Summarize changes, findings and any blockers.

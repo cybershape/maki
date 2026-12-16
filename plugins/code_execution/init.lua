@@ -40,10 +40,23 @@ local ANNOTATION_SEP = " · "
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
   .. ERROR_PREFIX
   .. "...` for the failed call."
-local JS_TOOLS_HEADER = "\n\nAvailable tools (async JavaScript functions taking an options object):\n"
-local JS_WORKFLOW_TOOLS_NOTE =
-  "\nWorkflow mode: orchestrate subagents from this script. Await every `task(...)` call and use `gather(task(...), task(...))` for parallel fan-out. Pass `output_schema` to task for machine-readable results (a JSON string, parse with `JSON.parse`).\n"
-local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
+local JS_DESCRIPTION =
+  [[Execute JavaScript in an embedded QuickJS sandbox for dependent calls, filtering or summarizing results. Call a single simple tool directly.
+Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
+Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
+`await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
+Always pass regexes with escapes or metacharacters, shell commands with quotes or variables, multiline text and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash. JSON decodes `\b` and `\t` before JS, even with String.raw.
+Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.]]
+local JS_BATCH = "Prefer `batch` for independent calls when you need all results in full."
+local JS_NO_BATCH = "Use `await gather(...)` for independent calls."
+local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the listed workflow tools. Await each call."
+local WORKFLOW_OFF_NOTE = "Not callable: %s"
+local JS_MCP =
+  [[External libraries are globals. Use `await lib.fn({ ... })` without import or require. Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
+local JS_GREP_EXAMPLE = [=[Example: list Rust and TypeScript files with TODOs.
+```json
+{"vars":{"dir":".","pat":"\\bTODO\\b"},"code":"const hits = await gather(...['*.rs', '*.ts'].map(glob => grep({ pattern: vars.pat, path: vars.dir, glob }))); return hits.flatMap(s => s.split('\\n')).filter(line => line.endsWith('.rs:') || line.endsWith('.ts:') || line.startsWith('[ERROR]'));"}
+```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
   "\n\nHint: ES module `import` statements are not supported in script mode. Built-ins (`vars`, `fs`, `path`, `process`, `env`, `gather`, `sleep`), tools, and external libraries are already pre-bound globals; use them directly without importing."
@@ -1039,56 +1052,20 @@ local function build_body(ctx, code)
   return buf, view, highlight
 end
 
-local function common_description_parts(batch_disabled, mcp_lib_names)
-  local use_prefix = batch_disabled and "Use for parallel/batch calls (the batch tool is disabled; use gather), "
-    or "Use for "
-  local concurrency_label = batch_disabled and "Concurrency / Batch execution" or "Concurrency"
-  local batch_note = batch_disabled
-      and " The batch tool is disabled; use code_execution with `await gather(...)` to run multiple independent tool calls concurrently (replacing batch)."
-    or ""
-  local concurrency = string.format(
-    "- %s: `const [a, b] = await gather(read({ path: 'a.rs', offset: 1, limit: 100 }), grep({ pattern: vars.pat }))` (close `gather(...)` with `)`, not `])`, unless you opened `gather([...])`; or use `Promise.all` / `Promise.allSettled`). `gather(...)` keeps sibling results, returning `[ERROR] ...` for any failed slot.%s",
-    concurrency_label,
-    batch_note
-  )
-  local single_call = batch_disabled
-      and "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly (batching 2+ independent calls via gather is allowed when batch is disabled)."
-    or "- NEVER use as a proxy or wrapper for a single tool call. If no code logic, chaining, or output filtering is needed, invoke the tool directly."
-
-  local mcp_line = ""
-  if mcp_lib_names and #mcp_lib_names > 0 then
-    mcp_line = string.format(
-      "\n- Pre-bound external libraries: %s (injected as global objects — DO NOT import or require, call directly via `await <lib>.<fn>({ ... })`). Functions that declare an output schema return an object/array directly (no `JSON.parse` needed); others return strings.",
-      table.concat(mcp_lib_names, ", ")
-    )
+local function fs_description(callable)
+  local methods = { "existsSync", "statSync", "readdirSync" }
+  if callable.read then
+    table.insert(methods, "readFileSync")
   end
-
-  return use_prefix, concurrency, mcp_line, single_call
+  if callable.write then
+    table.insert(methods, "writeFileSync")
+    table.insert(methods, "mkdirSync")
+    if (callable.write.properties or {}).append then
+      table.insert(methods, "appendFileSync")
+    end
+  end
+  return "`fs` (UTF-8 only, subject to permissions and hooks): " .. table.concat(methods, ", ") .. "."
 end
-
-local function build_description(batch_disabled, mcp_lib_names)
-  local use_prefix, concurrency, mcp_line, single_call = common_description_parts(batch_disabled, mcp_lib_names)
-
-  return ([[Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime.
-
-Purpose:
-- %schained/dependent tool calls and filtering/processing results, e.g. filtering tool output. **DRAMATICALLY** cheaper than sequential tool calls!
-- Exclusively for orchestrating and chaining the available async tool functions listed below (such as `read`, `grep`, `bash`, `edit`).
-- For heavy data analysis, npm/Python packages, or full runtime features: DO NOT execute them here. Run scripts on the host system via the `bash` tool instead.
-
-Execution Model & Globals:
-- Write standard JavaScript with top-level `await`. Output results via `console.log(...)`, `return`, or a final expression.
-- All built-in tools are async globals taking a single options object and returning strings: `const result = await read({ path: 'file.txt', offset: 1, limit: 100 })`.
-- `grep` takes a Rust regex: escape literal `(`, `)`, `[`, `]`, `{`, `}` with `\`. Inside `code_execution`, you MUST pass patterns containing backslashes or regex metacharacters via `vars` (e.g. `vars: { pat: 'foo\\(|bar\\{' }` and `grep({ pattern: vars.pat })`) instead of inline JS strings — never rely on normal quotes or `String.raw` (JSON still decodes `\b`/`\t` before JS runs); inside JSON tool arguments, backslashes in `vars` must be written `\\`.
-- Tool results are complete. Only what you print/return is capped.
-%s
-- Built-in globals (no import needed): `vars` (JSON object from the tool's `vars` parameter, `{}` when omitted — REQUIRED for regexes containing escapes/delimiters, shell commands with quotes/variables, multiline or template strings with `${...}` or backticks, and `browse.execute` scripts), `fs` (`readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `existsSync`, `mkdirSync` — UTF-8 only; prefer `fs.existsSync(path)` over `read` to check existence), `path` (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`), `env` / `process.env` (safe subset), `process.cwd()`, `gather`, `sleep(ms)`, `console.log` / `print`. `require('fs')` and `require('path')` also work.%s
-- Fresh sandbox each run: no state persists between executions.
-%s
-- NOT a thinking scratchpad. Reason in your response text.]]):format(use_prefix, concurrency, mcp_line, single_call)
-end
-
-local description = build_description(false, nil)
 
 local schema = {
   type = "object",
@@ -1097,43 +1074,16 @@ local schema = {
   properties = {
     code = {
       type = "string",
-      description = "JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`.",
+      description = "JavaScript with top-level await.",
     },
     vars = {
       type = "object",
-      description = "Optional JSON object bound as global `vars` before `code` runs. REQUIRED for regexes with escapes/delimiters, shell commands with quotes, multiline/template strings with `${...}` or backticks, and `browse.execute` scripts (e.g. `vars.pat`, `vars.cmd`, `vars.old`, `vars.script`).",
+      description = "JSON object exposed as `vars` before execution.",
     },
     timeout = {
       type = "integer",
       description = "Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget.",
     },
-  },
-}
-
-local examples = {
-  {
-    vars = {
-      def_pat = [[fn parse_config\(]],
-      caller_pat = [[\bparse_config\(]],
-    },
-    code = [[const [definitions, callers] = await gather(
-  grep({ pattern: vars.def_pat, glob: '*.rs', limit: 5 }),
-  grep({ pattern: vars.caller_pat, glob: '*test*.rs', limit: 5 })
-);
-console.log(definitions, callers);]],
-  },
-  {
-    vars = {
-      old_tpl = [[status("Error: ${msg}")]],
-      new_tpl = [[status("Failed: ${msg}")]],
-    },
-    code = [[await edit({ path: 'src/app.kt', old_string: vars.old_tpl, new_string: vars.new_tpl });]],
-  },
-  {
-    code = [[const content = await webfetch({ url: 'https://example.com/docs' });
-for (const line of content.split('\n')) {
-  if (line.toLowerCase().includes('auth')) console.log(line);
-}]],
   },
 }
 
@@ -1177,11 +1127,10 @@ local function sandbox_schema(t)
   }
 end
 
-local function signature(t)
-  local shown = sandbox_schema(t)
-  local schema_props = (shown and shown.properties) or {}
+local function signature(bind, shown)
+  local schema_props = shown.properties or {}
   local required = {}
-  for _, r in ipairs((shown and shown.required) or {}) do
+  for _, r in ipairs(shown.required or {}) do
     required[r] = true
   end
   local names = {}
@@ -1201,7 +1150,7 @@ local function signature(t)
     params[#params + 1] = required[pname] and (pname .. ": " .. ptype) or (pname .. "?: " .. ptype)
   end
   local arg_sig = #params > 0 and ("{ " .. table.concat(params, ", ") .. " }") or ""
-  return "- " .. (t.alias or t.name) .. "(" .. arg_sig .. ") -> Promise<string>"
+  return "- " .. bind .. "(" .. arg_sig .. ") -> Promise<string>"
 end
 
 -- Keep cheap: runs on every request build. get_tools skips descriptions
@@ -1209,53 +1158,67 @@ end
 local function describe(dctx)
   local tools = maki.api.get_tools()
   local libs = dctx.mcp and mcp_bindings(dctx.mcp_libraries or {}, tools, false) or {}
-  local mcp_lib_names = {}
-  for _, lib in ipairs(libs) do
-    table.insert(mcp_lib_names, lib.js_name)
+  local offered = {}
+  for _, t in ipairs(tools) do
+    if table.find(t.audiences, dctx.audience) and tool_filter.matches(t.name, dctx, t.alias) then
+      offered[t.name] = true
+    end
   end
-  local batch_disabled = not tool_filter.matches("batch", dctx)
-  local base_desc = build_description(batch_disabled, mcp_lib_names)
-  local parts = { base_desc, JS_TOOLS_HEADER }
-  local has_workflow_only, gated = false, {}
-  -- Ask as if workflow were on, then hold back what it would unlock: those
-  -- names are listed as not callable, so the model stops trying them.
+
+  local callable, signatures, gated = {}, {}, {}
+  local has_workflow_only = false
+  -- Ask as if workflow were on, then list what it would unlock as gated.
   for _, t in ipairs(interpreter_tools(tools, dctx.audience, true)) do
-    if tool_filter.matches(t.name, dctx, t.alias) then
+    local bind = t.alias or t.name
+    if offered[t.name] and bind:match(JS_IDENTIFIER) and (t.name ~= "library_help" or #libs > 0) then
       if t.workflow_only and not dctx.workflow then
-        gated[#gated + 1] = t.name
+        table.insert(gated, bind)
       else
         has_workflow_only = has_workflow_only or t.workflow_only
-        parts[#parts + 1] = signature(t) .. "\n"
+        callable[bind] = sandbox_schema(t) or {}
+        table.insert(signatures, signature(bind, callable[bind]))
       end
     end
   end
+  local parts = { JS_DESCRIPTION, offered.batch and JS_BATCH or JS_NO_BATCH, fs_description(callable) }
+  if #signatures > 0 then
+    table.insert(parts, "Available tools:")
+    table.insert(parts, table.concat(signatures, "\n"))
+  end
   if has_workflow_only then
-    parts[#parts + 1] = JS_WORKFLOW_TOOLS_NOTE
+    table.insert(parts, JS_WORKFLOW_TOOLS_NOTE)
+    if callable.task and (callable.task.properties or {}).output_schema then
+      table.insert(parts, "Use `task` with `output_schema` for JSON strings to parse with `JSON.parse`.")
+    end
   end
   if #gated > 0 then
-    parts[#parts + 1] = WORKFLOW_OFF_NOTE:format(table.concat(gated, ", "))
+    table.insert(parts, WORKFLOW_OFF_NOTE:format(table.concat(gated, ", ")))
   end
   if #libs > 0 then
-    local lines = {
-      "\nExternal libraries (pre-bound global objects, callable in JavaScript via `await <library_name>.<function_name>({ ... })`; DO NOT import or require):",
-    }
+    table.insert(parts, JS_MCP)
     for _, lib in ipairs(libs) do
-      local lib_name = lib.js_name
-      local desc = (lib.description and #lib.description > 0) and lib.description or "(no description)"
       local fn_names = {}
       for _, fn in ipairs(lib.functions) do
         table.insert(fn_names, fn.js_name)
       end
-      local fns = #fn_names > 0 and table.concat(fn_names, ", ") or "(none)"
-      table.insert(lines, string.format("- %s: %s\n  functions: %s", lib_name, desc, fns))
+      local desc = lib.description and #lib.description > 0 and (" " .. lib.description) or ""
+      table.insert(parts, string.format("- %s:%s\n  functions: %s", lib.js_name, desc, table.concat(fn_names, ", ")))
+      if lib.name == "browse" and table.find(fn_names, "execute") then
+        table.insert(parts, "Pass `" .. lib.js_name .. ".execute` scripts via `vars.script`.")
+      end
     end
-    table.insert(
-      lines,
-      'Use `library_help({ library_name: "...", function_name: "..." })` to inspect parameter schemas and function documentation. Always inspect unfamiliar external library functions with library_help before calling them for the first time.\n'
-    )
-    parts[#parts + 1] = table.concat(lines, "\n")
+    if offered.library_help then
+      table.insert(parts, "Always inspect unfamiliar functions with `library_help` before calling them.")
+    end
   end
-  return table.concat(parts)
+  if callable.grep then
+    table.insert(parts, [[For `grep` (Rust regex), escape literal ()[]{} with `\`.]])
+    local params = callable.grep.properties or {}
+    if params.pattern and params.path and params.glob then
+      table.insert(parts, JS_GREP_EXAMPLE)
+    end
+  end
+  return table.concat(parts, "\n")
 end
 
 -- Publishes the script before the permission prompt paints. Highlight is
@@ -1657,10 +1620,9 @@ end
 
 maki.api.register_tool({
   name = "code_execution",
-  description = description,
+  description = JS_DESCRIPTION,
   describe = describe,
   schema = schema,
-  examples = examples,
   kind = "execute",
   audiences = { "main", "research_sub", "general_sub" },
   start_annotation = { field = "timeout", kind = "timeout" },

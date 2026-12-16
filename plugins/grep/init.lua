@@ -272,13 +272,9 @@ maki.api.register_tool({
   name = "grep",
   permission = "fs_read",
   kind = "search",
-  description = [[Search file contents using regex.
-
-- Respects .gitignore.
-- Results grouped by file, sorted by modification time.
-- Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. Escape literal `(`, `)`, `[`, `]`, `{`, `}`. In direct tool calls do NOT double-escape (e.g. `\[` not `\\[`); inside `code_execution`, ALWAYS pass patterns containing escapes or delimiters via `vars` (e.g. `vars.pat`; in JSON tool arguments write backslashes in `vars` as `\\`) instead of inline JS strings.
-- Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
+  description = [[Search file contents with Rust regex. Respects .gitignore and groups matches by file in modification order.
+- Run independent searches in parallel. Omit surrounding quotes and escape literal ()[]{} once (e.g. `\[`).
+- `\n`, `(?s)` or `(?m)` enables multiline matching.]],
 
   schema = {
     type = "object",

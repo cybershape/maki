@@ -1,7 +1,6 @@
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
-local tool_filter = require("maki.tool_filter")
 local bash_log = require("bash_log")
 
 local RTK_REWRITE_TIMEOUT_MS = 2000
@@ -550,25 +549,10 @@ local function collect_commands(node, source)
   return out
 end
 
-local function build_description(batch_enabled, ce_enabled)
-  local independent = batch_enabled and " Use batch for independent ones."
-    or (ce_enabled and " Use code_execution with gather for independent ones." or "")
-  return string.format(
-    [[Execute a bash command.
-Commands run in the session's working directory (see Environment) by default.
-
-- Read, list, search, and edit files with dedicated tools, not cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
-- Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
-- Do NOT use to communicate text to the user.
-- Chain dependent commands with `&&`.%s
-- Provide a short `toolcall_reason` (one short sentence).
-- Output sent to the model is cut beyond 2000 lines or 50KB; the reply then names a log with the full output.
-- Interactive commands (sudo, ssh prompts) fail immediately.]],
-    independent
-  )
-end
-
-local description = build_description(true, true)
+local description = [[Run a bash command in the session directory by default.
+- Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
+- Use dedicated file tools. Do not use shell output to communicate with the user.
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Interactive prompts fail immediately.]]
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
@@ -600,9 +584,6 @@ maki.api.register_tool({
   name = "bash",
   kind = "execute",
   description = description,
-  describe = function(dctx)
-    return build_description(tool_filter.matches("batch", dctx), tool_filter.matches("code_execution", dctx))
-  end,
   schema = {
     type = "object",
     properties = {

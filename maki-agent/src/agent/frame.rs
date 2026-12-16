@@ -60,11 +60,10 @@ impl RunContext {
         model: &Model,
         tools: RequestTools,
     ) -> Self {
-        let slots = slots.for_tools(ToolRegistry::global(), tools.filter());
+        let slots = slots.for_tools(ToolRegistry::global(), &|name| tools.is_enabled(name));
         let system = build_system_prompt(vars, instructions, &slots, model, &tools);
         Self {
             system,
-            tools,
             facts: Some(PromptFacts {
                 date: vars.apply("{date}").into_owned(),
                 cwd: vars.apply("{cwd}").into_owned(),
@@ -74,8 +73,9 @@ impl RunContext {
                 } else {
                     String::new()
                 },
-                hints: hint_facts(&slots),
+                hints: hint_facts(&slots, &tools),
             }),
+            tools,
             authored: String::new(),
         }
         .with_prompt_policy(&slots)
@@ -159,9 +159,12 @@ impl HostPrompt {
 pub type RunContextBuilder =
     Arc<dyn Fn(&Model, bool) -> BoxFuture<'static, RunContext> + Send + Sync>;
 
-fn hint_facts(slots: &ResolvedPrompts) -> BTreeMap<String, String> {
+fn hint_facts(slots: &ResolvedPrompts, tools: &RequestTools) -> BTreeMap<String, String> {
     let mut hints: BTreeMap<String, String> = BTreeMap::new();
     for slot in Slot::iter() {
+        if !slots.has_slot(PromptId::System, slot) {
+            continue;
+        }
         if slot.kind() == SlotKind::Singleton {
             let content = slots.section(PromptId::System, slot);
             if content != PromptId::System.default_section(slot) {
@@ -169,7 +172,7 @@ fn hint_facts(slots: &ResolvedPrompts) -> BTreeMap<String, String> {
             }
             continue;
         }
-        for entry in slots.get(PromptId::System, slot) {
+        for entry in slots.visible_entries(PromptId::System, slot, &|name| tools.is_enabled(name)) {
             hints
                 .entry(format!("{}/{slot}", entry.plugin))
                 .and_modify(|content| {
@@ -414,6 +417,7 @@ mod tests {
     use super::*;
     use crate::AgentConfig;
     use crate::mcp::test_support::stub_session;
+    use crate::prompt::SlotEntry;
     use arc_swap::ArcSwap;
     use serde_json::json;
     use test_case::test_case;
@@ -561,6 +565,43 @@ mod tests {
             RequestTools::assembled(defs, &AgentConfig::default(), &model),
         );
         assert_eq!(fingerprint(&ctx, None, &model) != legacy, changed);
+    }
+
+    #[test_case("{{tool_usage}}", false ; "usage_only")]
+    #[test_case("{{efficient_tools}}", true ; "explicit_tools_only")]
+    #[test_case("{{identity}}", false ; "no_tool_slots")]
+    fn facts_only_record_rendered_hints(template: &str, shows_extra: bool) {
+        let mut slots = ResolvedPrompts::default();
+        slots.set_template(PromptId::System, template.into());
+        for (slot, plugin, content) in [
+            (Slot::ToolUsage, "scope", "open a scope"),
+            (Slot::EfficientTools, "extra", "index"),
+            (Slot::EfficientTools, "extra", "hidden"),
+            (Slot::ToolUsage, "extra", ""),
+        ] {
+            slots.insert(
+                PromptId::System,
+                slot,
+                SlotEntry {
+                    plugin: plugin.into(),
+                    content: content.into(),
+                },
+            );
+        }
+        let model = model(NATIVE_MODEL);
+        let tools = RequestTools::assembled(
+            json!([{"name":"index"}, {"name":"scope_open"}]),
+            &AgentConfig::default(),
+            &model,
+        );
+        let request = RunContext::render(&Vars::new(), "", &slots, &model, tools);
+        let hints = request.facts.unwrap().hints;
+        assert_eq!(hints.len(), usize::from(shows_extra));
+        assert_eq!(request.system.contains("index"), shows_extra);
+        assert!(!request.system.contains("open a scope"));
+        if shows_extra {
+            assert_eq!(hints["extra/efficient_tools"], "index");
+        }
     }
 
     fn host_context(host: &HostPrompt) -> RunContext {

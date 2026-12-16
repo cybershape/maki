@@ -3,17 +3,13 @@
 -- parent. Keeping the name leaves room for subagent-to-subagent messages.
 
 local PARENT_DESCRIPTION =
-  [[Message a running background subagent by codename, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-The call needs both id and message. Set interrupt only when it must act now: it cuts the current step, running tools included.]]
+  [[Send a new fact or instruction to a background subagent by id. It reads the message after its current step. Use interrupt only for urgent changes, as it cancels running tools.]]
 local SUB_DESCRIPTION =
-  [[Report to the parent agent mid-task: a key finding that changes the plan, a blocker needing direction, or a risk.
-The parent reads it at its next step, or wakes to read it when idle. You are run-to-completion: once you stop calling tools, your task closes and your final answer goes to the parent (you cannot wait idle for a reply).
-Keep working on independent work after reporting. If you are blocked with no local work left, NEVER sleep or poll: put the blocker and completed artifacts in your final answer and finish so the parent can dispatch a follow-up. Never report routine progress.]]
-local ID_DESCRIPTION =
-  "Parent only: task codename from 'Subagent <name>' or the <id> of the '(task <id>)' tag shown when the task moved to the background. A batch's id reaches every subagent in it"
-local MESSAGE_DESCRIPTION = "What the subagent should know or do, or what the parent must know"
-local INTERRUPT_DESCRIPTION = "Parent only: cut the current step short"
-local REASON_DESCRIPTION = "Why you are calling this tool and what you expect."
+  [[Report a finding, blocker or risk that changes the parent's plan. Skip routine progress. You are run-to-completion. Continue independent work and NEVER sleep or poll for a reply. If blocked, finish with your results and blocker.]]
+local ID_DESCRIPTION = "Parent only. Subagent codename or background task id. A group id reaches all its subagents."
+local MESSAGE_DESCRIPTION = "Instruction or report"
+local INTERRUPT_DESCRIPTION = "Parent only. Cancel the current step for immediate delivery."
+local REASON_DESCRIPTION = "Purpose in one short sentence."
 local QUEUED = "Message queued for %s."
 local INTERRUPTED = "Interrupted %s with the message."
 local NO_SESSION_ERR = "no parent session to report to"
@@ -135,11 +131,11 @@ maki.api.register_tool({
 maki.api.register_prompt_hint({
   prompt = { "research", "general" },
   slot = "tool_usage",
-  content = "- You are a run-to-completion subagent: you exit as soon as you end your turn without tool calls, and cannot idle-wait for the parent or siblings. NEVER call `sleep` to wait for the parent or another task; if blocked with no remaining work, summarize what is ready and what is blocking in your final answer and finish.",
+  content = "- Use **task_message** for important mid-task reports. Continue independent work after reporting.",
 })
 
 maki.api.register_prompt_hint({
   prompt = "system",
   slot = "tool_usage",
-  content = "- Subagents are run-to-completion and cannot idle-wait for replies; use **after** on **task** for task dependencies instead of telling a subagent to wait. A `[Report from <codename>]` observation is a mid-task report: use it to adjust your plan or launch follow-up work once blockers clear. Never send acknowledgements; if nothing needs action, end your turn.",
+  content = "- `[Report from <codename>]` is a progress update. Act if needed, skip acknowledgements and continue independent work. When none remains, end your turn for automatic delivery. Do not poll or sleep.",
 })

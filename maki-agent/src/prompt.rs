@@ -5,7 +5,8 @@ use std::sync::Arc;
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::template::Vars;
-use crate::tools::{ToolFilter, ToolRegistry, is_builtin_tool};
+use crate::tools::{TASK_TOOL_NAME, ToolRegistry, is_builtin_tool};
+use crate::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL};
 
 pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
     fn valid_names() -> String {
@@ -25,7 +26,6 @@ pub const COMPACTION_USER: &str = include_str!("prompts/compaction_user.md");
 pub const DEFAULT_IDENTITY: &str = include_str!("prompts/system_identity.md");
 pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone.md");
 
-const DEFAULT_EFFICIENT_TOOLS: &str = include_str!("prompts/efficient_tools.md");
 const INSTRUCTIONS_MARKER: &str = "instructions";
 const INSTRUCTIONS_SLOT: &str = "{{instructions}}";
 
@@ -113,23 +113,19 @@ impl PromptId {
             (PromptId::System, Slot::Identity) => DEFAULT_IDENTITY,
             (PromptId::System, Slot::Tone) => DEFAULT_TONE,
             (PromptId::System, Slot::Objectivity) => include_str!("prompts/system_objectivity.md"),
-            (PromptId::System, Slot::ToolUsage) => include_str!("prompts/system_tool_usage.md"),
             (PromptId::System, Slot::Conventions) => include_str!("prompts/system_conventions.md"),
             (PromptId::System, Slot::Completion) => include_str!("prompts/system_completion.md"),
             (PromptId::Research, Slot::Identity) => include_str!("prompts/research_identity.md"),
             (PromptId::Research, Slot::Tone) => include_str!("prompts/research_tone.md"),
-            (PromptId::Research, Slot::ToolUsage) => include_str!("prompts/research_tool_usage.md"),
             (PromptId::Research, Slot::Completion) => {
                 include_str!("prompts/research_completion.md")
             }
             (PromptId::General, Slot::Identity) => include_str!("prompts/general_identity.md"),
             (PromptId::General, Slot::Tone) => include_str!("prompts/general_tone.md"),
-            (PromptId::General, Slot::ToolUsage) => include_str!("prompts/general_tool_usage.md"),
             (PromptId::General, Slot::Conventions) => {
                 include_str!("prompts/general_conventions.md")
             }
             (PromptId::General, Slot::Completion) => include_str!("prompts/general_completion.md"),
-            (_, Slot::EfficientTools) => DEFAULT_EFFICIENT_TOOLS,
             _ => "",
         }
     }
@@ -163,11 +159,15 @@ impl ResolvedPrompts {
         self.entries.entry((prompt, slot)).or_default().push(entry);
     }
 
-    /// Without the hints of plugins whose every tool `filter` keeps out of the
+    /// Without the hints of plugins whose every tool `enabled` keeps out of the
     /// run, so the prompt never tells the model to call a tool it can't see.
     /// A singleton slot stays: a persona is not about a tool.
-    pub fn for_tools(&self, registry: &ToolRegistry, filter: &ToolFilter) -> Cow<'_, Self> {
-        let hidden = registry.plugins_filtered_out(filter);
+    pub fn for_tools(
+        &self,
+        registry: &ToolRegistry,
+        enabled: &impl Fn(&str) -> bool,
+    ) -> Cow<'_, Self> {
+        let hidden = registry.plugins_filtered_out(enabled);
         if hidden.is_empty() {
             return Cow::Borrowed(self);
         }
@@ -290,24 +290,20 @@ impl ResolvedPrompts {
                 .unwrap_or_else(|| prompt.default_section(slot))
                 .to_string();
         }
+        let entries = self.visible_entries(prompt, slot, is_tool_enabled);
         let replacement = self.sections.get(&(prompt, slot));
         if slot == Slot::EfficientTools {
             if let Some(r) = replacement {
                 return std::iter::once(r.as_str())
-                    .chain(entries.iter().map(|entry| entry.content.as_str()))
+                    .chain(entries.map(|entry| entry.content.as_str()))
                     .filter(|content| !content.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            let candidates = ["batch", "code_execution", "task"];
-            let mut efficient: Vec<&str> = candidates
-                .iter()
-                .copied()
-                .filter(|&t| is_tool_enabled(t))
-                .collect();
+            let mut efficient = Vec::new();
             for entry in entries {
                 let name = entry.content.trim();
-                if !name.is_empty() && is_tool_enabled(name) && !efficient.contains(&name) {
+                if !efficient.contains(&name) {
                     efficient.push(name);
                 }
             }
@@ -327,107 +323,69 @@ impl ResolvedPrompts {
         if !default.is_empty() {
             out.push(default);
         }
-        for entry in entries {
-            if slot == Slot::ToolUsage
-                && is_builtin_tool(&entry.plugin)
-                && !is_tool_enabled(&entry.plugin)
-            {
-                continue;
-            }
-            if slot == Slot::ToolUsage
-                && entry.plugin.as_ref() == "bash"
-                && !is_tool_enabled("batch")
-            {
-                let adjusted = entry
-                    .content
-                    .replace(". Use batch for independent ones.", ".");
-                if !adjusted.is_empty() {
-                    out.push(adjusted);
-                }
-            } else if !entry.content.is_empty() {
-                out.push(entry.content.clone());
-            }
-        }
+        out.extend(entries.map(|entry| entry.content.clone()));
         out.join("\n")
+    }
+
+    pub(crate) fn visible_entries<'a>(
+        &'a self,
+        prompt: PromptId,
+        slot: Slot,
+        enabled: &'a impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &'a SlotEntry> {
+        self.get(prompt, slot).iter().filter(move |entry| {
+            if entry.content.trim().is_empty() {
+                return false;
+            }
+            match slot {
+                Slot::EfficientTools => enabled(entry.content.trim()),
+                Slot::ToolUsage => match entry.plugin.as_ref() {
+                    "scope" => [SCOPE_OPEN_TOOL, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL]
+                        .into_iter()
+                        .all(enabled),
+                    TASK_TOOL_NAME if matches!(prompt, PromptId::Research | PromptId::General) => {
+                        enabled("task_message")
+                    }
+                    name => !is_builtin_tool(name) || enabled(name),
+                },
+                _ => true,
+            }
+        })
     }
 }
 
-fn default_tool_usage(prompt: PromptId, is_tool_enabled: &impl Fn(&str) -> bool) -> String {
-    match prompt {
-        PromptId::System => {
-            let batch = is_tool_enabled("batch");
-            let code_execution = is_tool_enabled("code_execution");
-            let task = is_tool_enabled("task");
-
-            let mut lines = Vec::new();
-            lines.push("- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.".to_string());
-
-            let parallel = match (batch, code_execution) {
-                (true, true) => Some("**batch** or `gather(...)` in **code_execution**"),
-                (true, false) => Some("**batch**"),
-                (false, true) => Some("`gather(...)` in **code_execution**"),
-                (false, false) => None,
-            };
-            if let Some(tool) = parallel {
-                lines.push(format!(
-                    "- Run independent reads, searches, and checks concurrently with {tool}."
-                ));
-            }
-            lines
-                .push("- Run dependent calls and edits to the same path sequentially.".to_string());
-            if code_execution {
-                lines
-                    .push("- Use **code_execution** to chain calls or filter results.".to_string());
-            }
-            if task {
-                let delegation = if batch {
-                    "- Use **task** ONLY for independent subtasks that need parallel execution (launch concurrently with **batch** of **task** calls)."
-                } else {
-                    "- Use **task** ONLY for independent subtasks that need parallel execution."
-                };
-                lines.push(format!("{delegation} Set `after` to prerequisite task codenames when a subtask needs their outputs; never spawn a subagent for sequential work that shares your current context."));
-            }
-            lines.push("- Read files before editing them. Match surrounding context, conventions, and imports.".to_string());
-            lines.push("- Prefer edits over full file writes.".to_string());
-            lines.push("- The `toolcall_reason` parameter is one short sentence explaining why you are calling this tool and what you expect. Do not mention file names or paths. It helps the user understand your rationale; providing it is strongly encouraged.".to_string());
-            lines.join("\n")
-        }
-        PromptId::Research => {
-            let batch = is_tool_enabled("batch");
-            let code_execution = is_tool_enabled("code_execution");
-            let mut lines = Vec::new();
-            lines.push("- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.");
-            if batch {
-                lines.push("- **Use batch** for 2+ independent reads, greps, or globs. Never call them one at a time sequentially.");
-            } else if code_execution {
-                lines.push("- **Use code_execution** (with gather) for 2+ independent reads, greps, or globs, as batch is disabled. Never call them one at a time sequentially.");
-            }
-            if code_execution {
-                lines.push("- **Use code_execution** for dependent/chained calls (e.g. glob then read matches) or filtering large tool outputs.");
-            }
-            lines.join("\n")
-        }
-        PromptId::General => {
-            let batch = is_tool_enabled("batch");
-            let code_execution = is_tool_enabled("code_execution");
-            let mut lines = Vec::new();
-            lines.push("- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.");
-            if batch && code_execution {
-                lines.push("- **Use batch** for 2+ independent parallel calls, **code_execution** for dependent/chained calls or filtering/processing results.");
-            } else if batch {
-                lines.push("- **Use batch** for 2+ independent parallel calls.");
-            } else if code_execution {
-                lines.push("- **Use code_execution** for 2+ independent parallel calls (via gather, as batch is disabled) or dependent/chained calls and filtering/processing results.");
-            }
-            lines.push("- Read files before editing them. Look at surrounding context and imports to match conventions.");
-            lines.push("- Prefer edit/multiedit over write; targeted edits use far fewer tokens.");
-            lines.push(
-                "- NEVER create files unless absolutely necessary. Prefer editing existing files.",
-            );
-            lines.join("\n")
-        }
-        _ => String::new(),
+fn default_tool_usage(prompt: PromptId, enabled: &impl Fn(&str) -> bool) -> String {
+    if prompt == PromptId::Plan {
+        return String::new();
     }
+    let mut lines =
+        vec!["- Call a single tool directly. Keep results concise. Run dependent calls in order."];
+    if enabled("batch") {
+        lines.push("- Use **batch** for independent calls when you need all results.");
+    }
+    if enabled("code_execution") {
+        lines.push(if enabled("batch") {
+            "- Use **code_execution** to chain calls or process results. Use `gather(...)` for independent calls within a script."
+        } else {
+            "- Use **code_execution** to chain calls or process results. Run independent calls concurrently with `gather(...)`."
+        });
+    }
+    if matches!(prompt, PromptId::Research | PromptId::General) {
+        lines.push("- You are a run-to-completion subagent. A turn without tool calls ends your task. NEVER call `sleep` or poll to wait for others. If blocked with no independent work left, finish with your results and blocker.");
+    }
+    if prompt == PromptId::System && enabled(TASK_TOOL_NAME) {
+        lines.push("- Delegate self-contained work with **task**. Launch independent tasks concurrently and use `after` for dependencies. Keep tightly coupled steps in your own context.");
+    }
+    if prompt != PromptId::Research && (enabled("edit") || enabled("write") || enabled("multiedit"))
+    {
+        lines.push("- Read existing files before editing. Match local conventions and imports. Prefer targeted edits, and edit the same file sequentially. Create files only when necessary.");
+    }
+    if prompt == PromptId::System {
+        lines.push(
+            "- Give a short `toolcall_reason` explaining the purpose without file names or paths.",
+        );
+    }
+    lines.join("\n")
 }
 
 /// Render without environment variables, for callers that supply none.
@@ -441,9 +399,9 @@ mod tests {
     use test_case::test_case;
 
     use crate::tools::test_support::mock_tool;
-    use crate::tools::{ToolAudience, ToolSource};
+    use crate::tools::{ToolAudience, ToolFilter, ToolSource};
 
-    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, code_execution, task";
+    const EFFICIENT_LINE: &str = "Most efficient tools:";
 
     fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedPrompts {
         let mut slots = ResolvedPrompts::default();
@@ -466,14 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_slots_emit_template_and_native_efficient_line() {
+    fn empty_slots_emit_template_without_tool_rankings() {
         let out = assemble(PromptId::System, &ResolvedPrompts::default(), "");
         assert!(out.starts_with("You are Maki"));
         assert!(
             !out.contains("{{"),
             "unfilled marker left in output:\n{out}"
         );
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}.")));
+        assert!(!out.contains(EFFICIENT_LINE));
     }
 
     /// One test to pin the whole System layout: every slot shows up, in order,
@@ -534,7 +492,7 @@ mod tests {
         };
         prompts.insert(PromptId::System, Slot::Identity, persona);
 
-        let prompts = prompts.for_tools(&registry, &filter);
+        let prompts = prompts.for_tools(&registry, &|name| filter.matches(name));
         let section = prompts.section(PromptId::System, Slot::ToolUsage);
 
         assert_eq!(section.contains(HINT), hinted);
@@ -565,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn efficient_tools_extras_join_native_list() {
+    fn efficient_tools_lists_explicit_extras() {
         let s = slots(
             PromptId::System,
             &[
@@ -574,7 +532,7 @@ mod tests {
             ],
         );
         let out = assemble(PromptId::System, &s, "");
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, index, foo.")));
+        assert!(out.contains(&format!("{EFFICIENT_LINE} index, foo.")));
     }
 
     #[test]
@@ -618,7 +576,7 @@ mod tests {
         );
         let out = assemble(PromptId::Research, &s, "");
         assert!(!out.contains("DROPPED"));
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, EXTRA.")));
+        assert!(out.contains(&format!("{EFFICIENT_LINE} EXTRA.")));
     }
 
     #[test_case(PromptId::System, Slot::ToolUsage, true ; "system_tool_usage")]
@@ -770,7 +728,7 @@ mod tests {
         let mut prompts = slots(PromptId::System, &[(Slot::EfficientTools, EXTRA)]);
         prompts.set_section(PromptId::System, Slot::EfficientTools, String::new());
         let out = assemble(PromptId::System, &prompts, "");
-        assert!(!out.contains(NATIVE_EFFICIENT_LINE));
+        assert!(!out.contains(EFFICIENT_LINE));
         assert!(out.contains(&format!("\n{EXTRA}\n")));
     }
 
@@ -903,51 +861,14 @@ mod tests {
         ] {
             assert_eq!(out.contains(tool), available, "{tool}");
         }
-        assert_eq!(
-            out.contains("independent reads, searches, and checks concurrently"),
-            batch || code_execution
-        );
         assert_eq!(out.contains("`gather(...)`"), code_execution);
         assert_eq!(
-            out.contains("chain calls or filter results"),
+            out.contains("chain calls or process results"),
             code_execution
         );
-        assert_eq!(out.contains("**batch** of **task** calls"), batch && task);
         assert_eq!(out.contains("`after`"), task);
-        assert!(out.contains("dependent calls and edits to the same path sequentially"));
-        let efficient: Vec<_> = ["batch", "code_execution", "task"]
-            .into_iter()
-            .filter(|name| enabled(name))
-            .collect();
-        if efficient.is_empty() {
-            assert!(!out.contains("Most efficient tools:"));
-        } else {
-            assert!(out.contains(&format!("Most efficient tools: {}.", efficient.join(", "))));
-        }
-    }
-
-    #[test]
-    fn bash_tool_usage_adjusts_for_batch_disabled() {
-        let mut s = ResolvedPrompts::default();
-        s.insert(
-            PromptId::System,
-            Slot::ToolUsage,
-            SlotEntry {
-                plugin: Arc::from("bash"),
-                content: "- Chain dependent commands with `&&`. Use batch for independent ones."
-                    .into(),
-            },
-        );
-        let out_enabled = s.render_with_tools(PromptId::System, &Vars::default(), "", &|_| true);
-        assert!(
-            out_enabled
-                .contains("- Chain dependent commands with `&&`. Use batch for independent ones.")
-        );
-
-        let out_disabled =
-            s.render_with_tools(PromptId::System, &Vars::default(), "", &|n| n != "batch");
-        assert!(out_disabled.contains("- Chain dependent commands with `&&`."));
-        assert!(!out_disabled.contains("Use batch for independent ones"));
+        assert!(out.contains("edit the same file sequentially"));
+        assert!(!out.contains(EFFICIENT_LINE));
     }
 
     #[test]
@@ -969,72 +890,46 @@ mod tests {
         assert!(!out_disabled.contains("- Use the **grep** tool when searching."));
     }
 
-    #[test]
-    fn research_tool_usage_with_disabled_tools() {
-        let p = ResolvedPrompts::default();
-        let out_batch_disabled =
-            p.render_with_tools(PromptId::Research, &Vars::default(), "", &|n| n != "batch");
-        assert!(!out_batch_disabled.contains("**Use batch**"));
-        assert!(out_batch_disabled.contains(
-            "- **Use code_execution** (with gather) for 2+ independent reads, greps, or globs, as batch is disabled. Never call them one at a time sequentially."
-        ));
-        assert!(out_batch_disabled.contains(
-            "- **Use code_execution** for dependent/chained calls (e.g. glob then read matches) or filtering large tool outputs."
-        ));
-
-        let out_both_disabled =
-            p.render_with_tools(PromptId::Research, &Vars::default(), "", &|n| {
-                n != "batch" && n != "code_execution"
-            });
-        assert!(!out_both_disabled.contains("**Use batch**"));
-        assert!(!out_both_disabled.contains("**Use code_execution**"));
+    #[test_case(PromptId::Research ; "research")]
+    #[test_case(PromptId::General ; "general")]
+    fn child_tool_usage_matches_enabled_tools(prompt: PromptId) {
+        let prompts = ResolvedPrompts::default();
+        for names in [
+            vec![],
+            vec!["batch"],
+            vec!["code_execution"],
+            vec!["batch", "code_execution"],
+        ] {
+            let out = prompts
+                .render_with_tools(prompt, &Vars::default(), "", &|name| names.contains(&name));
+            for name in ["batch", "code_execution", "task"] {
+                assert_eq!(
+                    out.contains(&format!("**{name}**")),
+                    names.contains(&name),
+                    "{out}"
+                );
+            }
+            assert_eq!(
+                out.contains("`gather(...)`"),
+                names.contains(&"code_execution")
+            );
+            assert!(!out.contains("targeted edits"));
+        }
     }
 
     #[test]
-    fn general_tool_usage_with_disabled_tools() {
-        let p = ResolvedPrompts::default();
-        let out_batch_disabled =
-            p.render_with_tools(PromptId::General, &Vars::default(), "", &|n| n != "batch");
-        assert!(!out_batch_disabled.contains("**Use batch**"));
-        assert!(out_batch_disabled.contains(
-            "- **Use code_execution** for 2+ independent parallel calls (via gather, as batch is disabled) or dependent/chained calls and filtering/processing results."
-        ));
-
-        let out_code_disabled =
-            p.render_with_tools(PromptId::General, &Vars::default(), "", &|n| {
-                n != "code_execution"
-            });
-        assert!(!out_code_disabled.contains("**code_execution**"));
-        assert!(out_code_disabled.contains("- **Use batch** for 2+ independent parallel calls."));
-
-        let out_both_disabled =
-            p.render_with_tools(PromptId::General, &Vars::default(), "", &|n| {
-                n != "batch" && n != "code_execution"
-            });
-        assert!(!out_both_disabled.contains("- **Use batch**"));
-        assert!(!out_both_disabled.contains("- **Use code_execution**"));
-    }
-
-    #[test]
-    fn efficient_tools_deduplicates_extras() {
-        let mut s = ResolvedPrompts::default();
-        s.insert(
+    fn efficient_tools_filters_and_deduplicates_extras() {
+        let prompts = slots(
             PromptId::System,
-            Slot::EfficientTools,
-            SlotEntry {
-                plugin: Arc::from("code_execution"),
-                content: "code_execution".into(),
-            },
+            &[
+                (Slot::EfficientTools, "index"),
+                (Slot::EfficientTools, "index"),
+                (Slot::EfficientTools, "hidden"),
+            ],
         );
-        s.insert(
-            PromptId::System,
-            Slot::EfficientTools,
-            SlotEntry {
-                plugin: Arc::from("index"),
-                content: "index".into(),
-            },
-        );
-        let out = s.render_with_tools(PromptId::System, &Vars::default(), "", &|_| true);
-        assert!(out.contains("Most efficient tools: batch, code_execution, task, index."));
+        let out = prompts.section_with_tools(PromptId::System, Slot::EfficientTools, &|name| {
+            name == "index"
+        });
+        assert_eq!(out, "Most efficient tools: index.");
     }
 }

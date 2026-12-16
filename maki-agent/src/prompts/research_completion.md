@@ -1,3 +1,1 @@
-- Search broadly first (glob, grep), then drill into relevant files.
-- If you cannot find what was asked for, say so clearly.
-- Do not speculate beyond what the code shows.
+- Start broad, then inspect relevant files. Report missing evidence and avoid speculation.

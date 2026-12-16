@@ -1218,31 +1218,22 @@ fn a_bad_codename_is_refused() {
 }
 
 #[test]
-fn task_description_omits_batch_when_batch_is_filtered() {
+fn task_description_works_without_batch() {
     let (reg, _host) = load_task_host();
-    let desc_for = |filter: ToolFilter| {
-        let asked = reg
-            .get(TASK_TOOL)
-            .expect("task tool must be registered")
-            .tool
-            .describe(&DescriptionContext {
-                filter: &filter,
-                audience: ToolAudience::MAIN,
-                workflow: false,
-                mcp: false,
-                mcp_libraries: None,
-            })
-            .expect("task must provide describe");
-        runtime().block_on(asked).expect("task describe succeeds")
+    let task = reg.get(TASK_TOOL).unwrap();
+    let ctx = DescriptionContext {
+        filter: &ToolFilter::All,
+        audience: ToolAudience::MAIN,
+        workflow: false,
+        mcp: false,
+        mcp_libraries: None,
     };
-
-    let enabled = desc_for(ToolFilter::All);
-    assert!(enabled.contains("Best combined with batch."), "{enabled}");
-
-    let disabled = desc_for(ToolFilter::AllExcept(vec!["batch".into()]));
-    assert!(!disabled.contains("batch"), "{disabled}");
-    assert!(
-        disabled.contains("1. Launch independent tasks concurrently."),
-        "{disabled}"
-    );
+    let description = match task.tool.describe(&ctx) {
+        Some(description) => runtime().block_on(description).unwrap(),
+        None => task.tool.description(&ctx).into_owned(),
+    };
+    assert!(!description.contains("batch"), "{description}");
+    for rule in ["`after`", "run-to-completion", "Do not poll or sleep"] {
+        assert!(description.contains(rule), "{description}");
+    }
 }

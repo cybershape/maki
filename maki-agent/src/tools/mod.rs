@@ -302,9 +302,7 @@ impl RequestTools {
     }
 
     pub fn is_enabled(&self, name: &str) -> bool {
-        if let Some(defs) = self.definitions.as_array()
-            && !defs.is_empty()
-        {
+        if let Some(defs) = self.definitions.as_array() {
             return defs
                 .iter()
                 .any(|d| d[TOOL_NAME_FIELD].as_str() == Some(name));

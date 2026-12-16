@@ -15,8 +15,10 @@ Maki ships with 28 built-in tools in this reference (27 on by default, 1 opt-in 
 
 ### `bash` {#bash}
 
-Execute a bash command.
-Commands run in the session's working directory (see Environment) by default.
+Run a bash command in the session directory by default.
+- Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
+- Use dedicated file tools. Do not use shell output to communicate with the user.
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Interactive prompts fail immediately.
 
 **Permission:** `run`
 
@@ -25,6 +27,7 @@ Commands run in the session's working directory (see Environment) by default.
 | `background` | boolean | no |  | Set true to run in the background. Omit timeout for the configured default. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
 | `timeout` | integer | no | 120 | Seconds before timeout. 0 expires immediately. Omit for the configured timeout. |
+| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
 | `workdir` | string | no | cwd | Working directory |
 
 ### `powershell` {#powershell}
@@ -45,6 +48,7 @@ Execute a command through Windows PowerShell. Windows PowerShell 5.1 environment
 | `head` | integer | no |  | Return only the first N lines |
 | `tail` | integer | no |  | Return only the last N lines |
 | `timeout` | integer | no | 180 | Timeout in seconds |
+| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
 | `workdir` | string | no | current directory | Working directory |
 
 ### `list_dir` {#list_dir}
@@ -59,7 +63,9 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 ### `read` {#read}
 
-Read a file. Returns contents with line numbers (1-indexed).
+Read numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
+- In compact mode a large or zero limit may return an index at line 1 or a shorter excerpt. Use a smaller limit for source lines.
+- Reuse visible content. Reread if the file changed, output was incomplete or the content left context. Avoid existence probes.
 
 **Permission:** `fs_read`
 
@@ -145,7 +151,9 @@ Find files by glob pattern.
 
 ### `grep` {#grep}
 
-Search file contents using regex.
+Search file contents with Rust regex. Respects .gitignore and groups matches by file in modification order.
+- Run independent searches in parallel. Omit surrounding quotes and escape literal ()[]{} once (e.g. `\[`).
+- `\n`, `(?s)` or `(?m)` enables multiline matching.
 
 **Permission:** `fs_read`
 
@@ -184,7 +192,7 @@ View an image file (png, jpeg, gif, webp) so you can actually see it; it is retu
 
 ### `batch` {#batch}
 
-Executes multiple independent tool calls concurrently to reduce round-trips.
+Run up to 25 independent calls concurrently when you need all results. Order is unspecified and failures do not stop other calls. Never nest batches or batch dependent operations, edits to the same file or calls requiring result processing.
 
 **Permission:** undeclared
 
@@ -194,15 +202,20 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 
 ### `code_execution` {#code_execution}
 
-Execute JavaScript in an embedded QuickJS sandbox — NOT a full Node.js runtime.
+Execute JavaScript in an embedded QuickJS sandbox for dependent calls, filtering or summarizing results. Call a single simple tool directly.
+Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
+Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
+`await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
+Always pass regexes with escapes or metacharacters, shell commands with quotes or variables, multiline text and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash. JSON decodes `\b` and `\t` before JS, even with String.raw.
+Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `code` | string | yes | JavaScript code with top-level await. Tools return strings, take an options object, and MUST be awaited: `const result = await read({ path: '/file', offset: 1, limit: 100 })`. |
+| `code` | string | yes | JavaScript with top-level await. |
 | `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
-| `vars` | object | no | Optional JSON object bound as global `vars` before `code` runs. REQUIRED for regexes with escapes/delimiters, shell commands with quotes, multiline/template strings with `${...}` or backticks, and `browse.execute` scripts (e.g. `vars.pat`, `vars.cmd`, `vars.old`, `vars.script`). |
+| `vars` | object | no | JSON object exposed as `vars` before execution. |
 
 ### `library_help` {#library_help}
 
@@ -231,52 +244,60 @@ Use this tool when you need to ask the user questions during execution. This all
 
 ### `scope_open` {#scope_open}
 
-Open an inline work scope whenever a local subtask will span multiple turns or generate substantial intermediate output (multi-file investigation, large diffs or logs, build/test/lint loops, debugging, temporary local servers), while subsequent work will not need the raw file contents or full outputs—only its conclusion, verification result, and side effects.
+Group local work in this session, such as a multi-file investigation, a build/test loop or a temporary server.
+- No nesting or launching subagents. Background shell commands are allowed.
+- Closing or advancing stops those commands and drops intermediate calls, results and unread output. User inputs, attachments and parent interventions survive in order alongside your outcome.
 
 **Permission:** none
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `goal` | string | yes | Short description of the subtask this scope covers |
+| `goal` | string | yes | Subtask goal |
 
 ### `scope_close` {#scope_close}
 
-Close the active inline work scope and return a concise `outcome` to the outer task.
+Close the active scope. Call alone after the other tools finish. Background commands in this scope stop automatically.
+Include findings, verification, changed paths and side effects in `outcome`. Give exact paths, line ranges and symbols needed for later work.
 
 **Permission:** none
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `outcome` | string | yes | Concise final result, findings, and all modified file paths/side effects to return to the outer task |
+| `outcome` | string | yes | Summary for the outer task |
 
 ### `scope_next` {#scope_next}
 
-Close the active inline work scope with `outcome` and immediately open a sibling scope with `goal`.
+Close the active scope and start a sibling with `goal`. Call alone after the other tools finish. Background commands in this scope stop automatically.
+Include findings, verification, changed paths and side effects in `outcome`. Give exact paths, line ranges and symbols needed for later work.
 
 **Permission:** none
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `goal` | string | yes | Short description of the next sibling subtask scope |
-| `outcome` | string | yes | Concise final result, findings, and all modified file paths/side effects from the closing scope |
+| `goal` | string | yes | Next subtask goal |
+| `outcome` | string | yes | Summary of the closing scope |
 
 ## Agent & Knowledge
 
 ### `task` {#task}
 
-Launch an autonomous subagent to perform tasks independently. Best combined with batch.
+Delegate a self-contained task to a fresh subagent. `research` (default) is read-only. `general` can implement changes within delegated permissions.
+- Supply context and request concise file:line findings. Summarize the private result for the user.
+- Subagents are run-to-completion. A turn without tool calls ends the task. Never ask them to wait.
+- `after` queues a task until all prerequisites succeed and supplies their outputs. Any failure cancels it before it runs.
+- A background receipt means the result will arrive automatically. Continue independent work or end your turn. Do not poll or sleep. A foreground call returns the final result directly.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `after` | array | no | Task codenames that must finish successfully before this subagent starts (can name tasks launched in the same turn or batch). Their final outputs are prepended to this task's prompt; if any fails or is stopped, this task fails without running. |
-| `description` | string | yes | Short (3-5 words) description of the task |
-| `name` | string | yes | Cool, task-inspired codename (3-8 letters, e.g. Forge, Atlas, Nyx, Hawk) from myth, sci-fi, nature, or tools, not a role label. Unique among running tasks. |
-| `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
-| `prompt` | string | yes | Detailed task prompt for the agent |
-| `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
-| `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `after` | array | no | Prerequisite codenames, including tasks launched in the same turn. A failed or stopped prerequisite prevents execution. |
+| `description` | string | yes | Task title (3-5 words) |
+| `name` | string | yes | Unique active codename, 3-8 letters (e.g. Forge or Nyx). Avoid role labels. |
+| `output_schema` | object | no | JSON Schema for the final result, returned as a validated JSON string. |
+| `prompt` | string | yes | Instructions and context |
+| `subagent_type` | string | no | "research" (default) or "general" |
+| `thinking` | any | no | off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max or integer budget. Inherits and never exceeds parent. |
 
 ### `task_stop` {#task_stop}
 
@@ -296,9 +317,9 @@ Message a running subagent by id from the parent, or report to the parent from a
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Parent only: task codename from 'Subagent &lt;name&gt;' or the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
-| `interrupt` | boolean | no | Parent only: cut the current step short |
-| `message` | string | yes | What the subagent should know or do, or what the parent must know |
+| `id` | string | yes | Parent only. Subagent codename or background task id. A group id reaches all its subagents. |
+| `interrupt` | boolean | no | Parent only. Cancel the current step for immediate delivery. |
+| `message` | string | yes | Instruction or report |
 
 ### `todo_write` {#todo_write}
 

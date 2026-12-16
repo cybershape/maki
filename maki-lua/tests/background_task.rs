@@ -1539,7 +1539,8 @@ fn task_schema_and_prompts_document_lifecycle_and_after() {
 
     let system_prompt = assemble(PromptId::System, &prompts, "");
     assert!(
-        system_prompt.contains("use **after** on **task**"),
+        system_prompt.contains("`after` for dependencies")
+            && system_prompt.contains("continue independent work"),
         "{system_prompt}"
     );
 }

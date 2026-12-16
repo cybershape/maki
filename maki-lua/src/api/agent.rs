@@ -648,12 +648,10 @@ async fn system_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<String>> {
-    let (slots, instructions_config, disabled_tools, tool_filter, filter) = {
+    let (slots, instructions_config, filter) = {
         let agent_ctx = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
         let slots = Arc::clone(&agent_ctx.prompt_slots);
         let instructions_config = agent_ctx.config.instructions.clone();
-        let disabled_tools = agent_ctx.config.disabled_tools.clone();
-        let tool_filter = Arc::clone(&agent_ctx.tool_filter);
         let filter = match opts.opt::<LuaValue>("tools")? {
             Some(tools) => match lua_to_json(&lua, &tools)? {
                 defs @ JsonValue::Array(_) => Arc::clone(
@@ -661,15 +659,13 @@ async fn system_prompt(
                 ),
                 _ => return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR)),
             },
-            None => Arc::new(config_filter(ToolFilter::All, agent_ctx, &agent_ctx.model)),
+            None => Arc::new(config_filter(
+                (*agent_ctx.tool_filter).clone(),
+                agent_ctx,
+                &agent_ctx.model,
+            )),
         };
-        (
-            slots,
-            instructions_config,
-            disabled_tools,
-            tool_filter,
-            filter,
-        )
+        (slots, instructions_config, filter)
     };
     let prompt_id_str: String = opts.get("prompt_id")?;
     let prompt_id = match prompt_id_str.as_str() {
@@ -700,13 +696,8 @@ async fn system_prompt(
             .map(|registry| Arc::clone(&registry))
             .ok_or(NO_REGISTRY_ERR)
     );
-    let slots = slots.for_tools(&registry, &filter);
-    let is_enabled = |name: &str| {
-        if prompt_id != maki_agent::prompt::PromptId::System && name == "task" {
-            return false;
-        }
-        maki_agent::tools::is_tool_enabled(&disabled_tools, name) && tool_filter.matches(name)
-    };
+    let is_enabled = |name: &str| filter.matches(name);
+    let slots = slots.for_tools(&registry, &is_enabled);
     Ok((
         Some(slots.render_with_tools(prompt_id, &vars, &instructions, &is_enabled)),
         None,
@@ -2992,6 +2983,50 @@ mod tests {
 
         assert!(error.is_none(), "{error:?}");
         assert_eq!(system.unwrap().contains(TOOL_HINT), hinted);
+    }
+
+    #[test_case("research", &["task_message", "read"] ; "research_message_only")]
+    #[test_case("general", &["read", "code_execution"] ; "general_without_batch")]
+    #[test_case("research", &[] ; "no_tools")]
+    #[tokio::test]
+    async fn child_guidance_matches_published_tools(role: &str, names: &[&str]) {
+        let lua = Lua::new();
+        let registry = ToolRegistry::new();
+        registry
+            .register(
+                mock_tool("task_message", ToolAudience::all()),
+                ToolSource {
+                    plugin: "task".into(),
+                },
+            )
+            .unwrap();
+        lua.set_app_data(Arc::new(registry));
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut prompts = ResolvedPrompts::default();
+        prompts.insert(
+            role.parse().unwrap(),
+            Slot::ToolUsage,
+            SlotEntry {
+                plugin: "task".into(),
+                content: TOOL_HINT.into(),
+            },
+        );
+        ctx.prompt_slots = Arc::new(prompts);
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("prompt_id", role).unwrap();
+        let defs: Vec<_> = names.iter().map(|name| json!({"name": name})).collect();
+        opts.set("tools", json_to_lua(&lua, &json!(defs)).unwrap())
+            .unwrap();
+        let (system, error) = system_prompt(lua.clone(), ctx.borrow().unwrap(), opts)
+            .await
+            .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let system = system.unwrap();
+        assert_eq!(system.contains(TOOL_HINT), names.contains(&"task_message"));
+        for tool in ["batch", "code_execution", "multiedit"] {
+            assert_eq!(system.contains(tool), names.contains(&tool), "{system}");
+        }
     }
 
     #[test_case("research", PromptId::Research ; "research_child")]

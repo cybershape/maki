@@ -20,7 +20,7 @@ use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
 
 use super::hook::ToolHook;
 use super::schema::{inject_toolcall_reason, sanitize_tool_input_schema};
-use super::{DescriptionContext, ToolContext, ToolFilter};
+use super::{DescriptionContext, ToolContext};
 use crate::agent::AgentHook;
 
 bitflags! {
@@ -490,12 +490,12 @@ impl ToolRegistry {
             .map(|inv| inv.start_header())
     }
 
-    /// Plugins that registered tools of which `filter` lets none through.
-    pub fn plugins_filtered_out(&self, filter: &ToolFilter) -> Vec<Arc<str>> {
+    /// Plugins that registered tools of which `enabled` lets none through.
+    pub fn plugins_filtered_out(&self, enabled: &impl Fn(&str) -> bool) -> Vec<Arc<str>> {
         let tools = self.tools.load();
         let mut visible: BTreeMap<&Arc<str>, bool> = BTreeMap::new();
         for tool in tools.iter() {
-            *visible.entry(&tool.source.plugin).or_default() |= filter.matches(tool.name());
+            *visible.entry(&tool.source.plugin).or_default() |= enabled(tool.name());
         }
         visible
             .into_iter()
@@ -650,6 +650,7 @@ mod tests {
     use test_case::test_case;
     use tokio::task::yield_now;
 
+    use crate::tools::ToolFilter;
     use crate::tools::test_support::{mock_tool, mock_tool_with_schema};
 
     const ANY_TOOL_NAME: &str = "schemaless";

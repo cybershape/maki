@@ -359,7 +359,7 @@ pub fn append_tool_examples(description: &mut String, examples: &[Value]) {
             section.push_str(code);
         } else {
             section.push_str("\n```json\n");
-            section.push_str(&format!("{example:#}"));
+            section.push_str(&example.to_string());
         }
         section.push_str("\n```");
     }
@@ -1469,18 +1469,21 @@ mod tests {
         assert!(wire[0].get("input_examples").is_none());
     }
 
-    #[test]
-    fn responses_tool_examples_are_readable_and_appear_once() {
-        let args = json!({"tool_calls": [{"tool": "read"}]});
-        let code = "await gather(a(), b())";
-        let examples = json!([args, {"code": code}, args]);
+    #[test_case(r#"{"tool_calls":[{"tool":"read  file"}]}"# ; "nested_arguments")]
+    #[test_case(r#"{"code":"a()\nb()","timeout":1}"# ; "code_with_options")]
+    fn responses_tool_examples_compact_json_and_preserve_code_once(compact: &str) {
+        let args: Value = serde_json::from_str(compact).unwrap();
+        let code = "const a = 1;\n  await b(a);";
+        let examples = json!([args, {"code": code}, null, args, {"code": code}]);
         let mut tools = json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_examples": examples}]);
         let wire = convert_tools(&tools);
         let expected =
-            format!("{TOOL_DESCRIPTION}\n\nExamples:\n```json\n{args:#}\n```\n```\n{code}\n```");
+            format!("{TOOL_DESCRIPTION}\n\nExamples:\n```json\n{compact}\n```\n```\n{code}\n```");
         assert_eq!(wire[0]["description"], expected);
         assert!(wire[0].get("input_examples").is_none());
         tools[0]["description"] = json!(expected);
+        assert_eq!(convert_tools(&tools), wire);
+        tools[0].as_object_mut().unwrap().remove("input_examples");
         assert_eq!(convert_tools(&tools), wire);
     }
 
