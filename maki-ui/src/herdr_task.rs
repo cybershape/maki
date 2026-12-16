@@ -37,7 +37,7 @@ use crate::components::{
 use crate::repaint::{Dirty, IDLE_POLL};
 use crate::terminal::TerminalGuard;
 use crate::text_buffer::sanitize;
-use crate::{TaskStatusReporter, appearance, color_compat, theme};
+use crate::{TaskStatusReporter, appearance, color_compat, terminal_image, theme};
 
 const INPUT_HINT: &str = "Enter sends guidance · Esc stops the task";
 const WAIT_HINT: &str = "Opening session · Esc stops the task";
@@ -349,6 +349,7 @@ pub async fn interact_with_task(
     let (_guard, mut terminal) = TerminalGuard::init_for_task(max_log_bytes)?;
     color_compat::init();
     appearance::init(ui_config.theme.as_ref());
+    terminal_image::init(ui_config.inline_images);
     if let Some(pair) = &ui_config.theme
         && let Err(err) = theme::apply_configured(pair)
     {
@@ -385,6 +386,7 @@ pub async fn interact_with_task(
                     Event::Paste(text) if pane.permission.is_open() => pane.permission.handle_paste(&text),
                     Event::Paste(text) if !pane.detail.is_open() => { pane.input.handle_paste(&text); }
                     Event::Mouse(event) => pane.mouse(event, areas, lines),
+                    Event::Resize(..) => terminal_image::resize(),
                     _ => {}
                 }
                 dirty = Dirty::YES;

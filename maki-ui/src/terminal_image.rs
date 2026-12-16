@@ -1,7 +1,7 @@
 use std::io::{Cursor, IsTerminal, stdout};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
@@ -9,25 +9,83 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use maki_highlight::pool::{Job, job_thread};
 use maki_providers::ImageSource;
 use ratatui::layout::Size;
-use ratatui_image::{FontSize, picker::Picker, sliced::SlicedProtocol};
+use ratatui_image::{
+    FontSize, Resize,
+    picker::{Picker, ProtocolType},
+    protocol::Protocol,
+    sliced::SlicedProtocol,
+};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::oneshot::{self, Receiver};
 
 use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 use crate::repaint::Dirty;
-use crate::terminal;
+use crate::{terminal, tty_probe};
 
 const MAX_IMAGE_ROWS: u16 = 20;
-const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
+const FALLBACK_CELL: Size = Size::new(10, 20);
+const CELL_QUERY: &[u8] = b"\x1b[16t";
+const CELL_REPLY: &[u8] = b"\x1b[6;";
+const MAX_CELL_PIXELS: u16 = 512;
 const DECODE_THREAD: &str = "inline-image";
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static CELL_SIZE: Mutex<Option<Size>> = Mutex::new(None);
 
 /// Decoding gets a thread of its own rather than the highlight one: that one
 /// is single threaded to bound syntect's regex cache, and a multi-megabyte
 /// decode queued ahead of the transcript's highlight jobs stalls the whole UI.
 static DECODE_JOBS: LazyLock<Sender<Job>> = LazyLock::new(|| job_thread(DECODE_THREAD));
 
-pub(crate) fn invalidate() {
+fn cell_size(width: u16, height: u16) -> Option<Size> {
+    (width.min(height) > 0 && width.max(height) <= MAX_CELL_PIXELS)
+        .then_some(Size::new(width, height))
+}
+
+fn window_cell() -> Option<Size> {
+    let size = crossterm::terminal::window_size().ok()?;
+    cell_size(
+        size.width.checked_div(size.columns)?,
+        size.height.checked_div(size.rows)?,
+    )
+}
+
+fn parse_cell_reply(buf: &[u8]) -> Option<Size> {
+    let start = tty_probe::find(buf, CELL_REPLY)? + CELL_REPLY.len();
+    let end = tty_probe::find(&buf[start..], b"t")?;
+    let (height, width) = str::from_utf8(&buf[start..start + end])
+        .ok()?
+        .split_once(';')?;
+    cell_size(width.parse().ok()?, height.parse().ok()?)
+}
+
+pub(crate) fn init(inline_images: bool) {
+    let cell =
+        if inline_images && stdout().is_terminal() && terminal::caps().image_protocol.is_some() {
+            Some(
+                window_cell()
+                    .or_else(|| tty_probe::query(CELL_QUERY).and_then(|buf| parse_cell_reply(&buf)))
+                    .unwrap_or(FALLBACK_CELL),
+            )
+        } else {
+            None
+        };
+    *CELL_SIZE.lock().unwrap_or_else(PoisonError::into_inner) = cell;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn resize() {
+    let mut cell = CELL_SIZE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cell.is_some()
+        && let Some(size) = window_cell()
+        && *cell != Some(size)
+    {
+        *cell = Some(size);
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn resume() {
+    resize();
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -36,18 +94,13 @@ pub(crate) fn generation() -> u64 {
 }
 
 pub(crate) fn picker(inline_images: bool) -> Option<Picker> {
-    if !inline_images || !stdout().is_terminal() {
+    if !inline_images {
         return None;
     }
+    let cell = (*CELL_SIZE.lock().unwrap_or_else(PoisonError::into_inner))?;
     let protocol = terminal::caps().image_protocol?;
-    let font = crossterm::terminal::window_size()
-        .ok()
-        .filter(|size| size.columns > 0 && size.rows > 0)
-        .map(|size| FontSize::new(size.width / size.columns, size.height / size.rows))
-        .filter(|font| font.width > 0 && font.height > 0)
-        .unwrap_or(FALLBACK_FONT_SIZE);
     #[allow(deprecated)]
-    let mut picker = Picker::from_fontsize(font);
+    let mut picker = Picker::from_fontsize(FontSize::new(cell.width, cell.height));
     picker.set_protocol_type(protocol);
     Some(picker)
 }
@@ -206,7 +259,28 @@ fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedPro
         width.min(u16::MAX / font.width),
         MAX_IMAGE_ROWS.min(u16::MAX / font.height),
     );
-    Ok(SlicedProtocol::new(picker, image, Some(size))?)
+    let resize = Resize::default();
+    let size = resize.size_for(&image, font, size);
+    let image = if picker.protocol_type() == ProtocolType::Iterm2 {
+        resize.resize(&image, font, size, None)
+    } else {
+        image
+    };
+    let mut protocol = SlicedProtocol::new(picker, image, Some(size))?;
+    if let SlicedProtocol::Sliced(rows) = &mut protocol {
+        for row in rows {
+            if let Protocol::ITerm2(slice) = row
+                && let Some(start) = slice.data.find(";width=")
+                && let Some(end) = slice.data[start..].find(";doNotMoveCursor=")
+            {
+                slice.data.replace_range(
+                    start..start + end,
+                    &format!(";width={};height=1;preserveAspectRatio=0", slice.size.width),
+                );
+            }
+        }
+    }
+    Ok(protocol)
 }
 
 #[cfg(test)]
@@ -225,7 +299,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::oneshot;
 
-    use super::{ImageState, InlineImage, encode};
+    use super::{ImageState, InlineImage, encode, parse_cell_reply};
     use crate::repaint::Dirty;
 
     const EXPECTED_IDLE: &str = "nothing to encode with, so the image must stay idle";
@@ -234,6 +308,15 @@ mod tests {
     const MALFORMED_IMAGE: &[u8] = b"not an image";
     const IMAGE_WIDTH: u16 = 4;
     const IMAGE_HEIGHT: u16 = 6;
+
+    #[test_case(b"\x1b[6;32;14t\x1b[?62c" => Some(Size::new(14, 32)); "height_before_width")]
+    #[test_case(b"\x1b[?62c" => None; "unsupported")]
+    #[test_case(b"\x1b[6;0;14t" => None; "missing_pixels")]
+    #[test_case(b"\x1b[6;32;14" => None; "partial")]
+    #[test_case(b"\x1b[6;65535;65535t" => None; "invalid_dimensions")]
+    fn terminal_cell_size(reply: &[u8]) -> Option<Size> {
+        parse_cell_reply(reply)
+    }
 
     #[test_case(false; "valid_png")]
     #[test_case(true; "malformed_image")]

@@ -140,6 +140,7 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
         let (_guard, mut terminal) = terminal::TerminalGuard::init(params.max_log_bytes)?;
         color_compat::init();
         appearance::init(params.ui_config.theme.as_ref());
+        terminal_image::init(params.ui_config.inline_images);
         let el = event_loop::EventLoop::new(&mut terminal, params).await?;
         el.run(initial_prompt).await?
     };

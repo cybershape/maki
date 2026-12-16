@@ -752,7 +752,7 @@ fn pop_terminal_modes() {
 }
 
 pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
-    crate::terminal_image::invalidate();
+    crate::terminal_image::resume();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();
     stdout().execute(EnableBracketedPaste).ok();

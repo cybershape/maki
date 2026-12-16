@@ -1294,6 +1294,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn note_resize(&mut self) -> Dirty {
+        crate::terminal_image::resize();
         let now = Instant::now();
         if let Some(debounce) = &mut self.resize_debounce {
             if debounce.touch(now) == Dirty::YES {

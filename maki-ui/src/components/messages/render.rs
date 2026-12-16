@@ -17,6 +17,7 @@ use super::segment::Segment;
 
 const FRAME_LEFT: &str = "│ ";
 const FRAME_RIGHT: &str = " │";
+const KITTY_PLACEMENT: &str = ",U=1,";
 
 struct RowChrome<'a> {
     left_inset: u16,
@@ -113,6 +114,16 @@ impl RenderCursor {
         } else {
             let position = SignedPosition::from((0, -(self.skip as i16)));
             frame.render_widget(SlicedImage::new(protocol, position), area);
+            if let SlicedProtocol::Kitty(_) = protocol
+                && let Some(cell) = frame.buffer_mut().cell_mut((area.x, area.y))
+                && let Some((header, payload)) = cell.symbol().split_once(KITTY_PLACEMENT)
+            {
+                let size = protocol.size();
+                cell.set_symbol(&format!(
+                    "{header}{KITTY_PLACEMENT}c={},r={},{payload}",
+                    size.width, size.height
+                ));
+            }
         }
         self.skip = 0;
         self.y += visible_rows;
@@ -302,6 +313,60 @@ mod tests {
     const BLANK_ROW: &str = "every viewport row must get some of the image";
     const WRONG_ROW: &str = "the clipped rows must be the ones the full draw put there";
     const GUTTER_VIEWPORT: Rect = Rect::new(0, 0, 8, 4);
+
+    #[test_case(ProtocolType::Kitty, 20, 8, 5, 0; "kitty_fallback_metrics")]
+    #[test_case(ProtocolType::Kitty, 40, 4, 3, 0; "kitty_zoomed")]
+    #[test_case(ProtocolType::Kitty, 20, 8, 5, 2; "kitty_first_draw_clipped")]
+    #[test_case(ProtocolType::Iterm2, 20, 8, 5, 0; "iterm_fallback_metrics")]
+    #[test_case(ProtocolType::Iterm2, 40, 4, 3, 0; "iterm_zoomed")]
+    fn image_placement_matches_reserved_rows(
+        protocol: ProtocolType,
+        cell_height: u16,
+        cols: u16,
+        rows: u16,
+        skip: u16,
+    ) -> Result<()> {
+        const AREA: Rect = Rect::new(0, 0, 40, 24);
+        const REPLY: &str = "reply";
+        const IMAGE_WIDTH: u32 = 80;
+        const IMAGE_HEIGHT: u32 = 100;
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(cell_height / 2, cell_height));
+        picker.set_protocol_type(protocol);
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(IMAGE_WIDTH, IMAGE_HEIGHT).write_to(&mut png, ImageFormat::Png)?;
+        let source = ImageSource::new(
+            ImageMediaType::Png,
+            STANDARD.encode(png.into_inner()).into(),
+        );
+        let mut image = InlineImage::new_prepared(source, &picker, AREA.width)?;
+        assert_eq!(image.height(), rows);
+        let mut terminal = Terminal::new(TestBackend::new(AREA.width, AREA.height))?;
+        let reply = Segment::with_lines(vec![Line::from(REPLY)], None);
+        let spacer = Segment::framed_spacer(reply.frame);
+        let frame = terminal.draw(|frame| {
+            let mut cursor = RenderCursor::new(skip, AREA);
+            cursor.render_image(&mut image, Some(&picker), true, frame);
+            cursor.render_segment(&spacer, None, false, frame);
+            cursor.render_segment(&reply, None, false, frame);
+        })?;
+        let first = frame.buffer[(0, 0)].symbol();
+        if protocol == ProtocolType::Kitty {
+            assert!(first.contains(&format!(",c={cols},r={rows},")));
+        } else {
+            for y in 0..rows {
+                assert!(
+                    frame.buffer[(0, y)]
+                        .symbol()
+                        .contains(&format!(";width={cols};height=1;"))
+                );
+            }
+        }
+        let bottom = rows - skip;
+        assert_eq!(frame.buffer[(0, bottom)].symbol(), " ");
+        assert_eq!(frame.buffer[(0, bottom + 1)].symbol(), &REPLY[..1]);
+        Ok(())
+    }
 
     #[test_case(ProtocolType::Iterm2; "iterm2")]
     #[test_case(ProtocolType::Kitty; "kitty")]
