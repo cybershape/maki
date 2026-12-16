@@ -214,6 +214,7 @@ fn model_from_def(
         thinking: thinking_source,
         vision: vision_source,
     };
+    model.apply_configured_context();
     model
 }
 

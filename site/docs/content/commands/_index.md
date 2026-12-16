@@ -27,6 +27,7 @@ Type `/` in the input box to open the command palette.
 | `/btw` | Ask a quick question (no tools, no history pollution) |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) |
 | `/fast` | Toggle fast mode (models with a fast service tier) |
+| `/context` | Show or set the context window: a token count caps this session, model sets the provider/model row (default lifts either) |
 | `/exit` | Exit the application |
 | `/reload` | Reload plugins and config (! stops background tasks) |
 | `/trust` | Trust this folder: load its project config and save project answers |
@@ -124,7 +125,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
 - Needs `session_write`: `/new`, `/fork`.
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
-- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/thinking`.
+- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/context`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
 - Only when you type it: `/yolo`, `/trust`, `/permissions`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
 

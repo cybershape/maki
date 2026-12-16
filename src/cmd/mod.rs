@@ -13,7 +13,9 @@ use color_eyre::eyre::Context;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
-use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
+use maki_config::{
+    Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
+};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -200,6 +202,7 @@ async fn cli_stack_for_project(
                 .context("invalid config")?;
             config.permissions = load_permissions(project);
             config.validate()?;
+            install_context_ceiling(config.context_window);
             Ok(config)
         },
     )
