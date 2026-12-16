@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::env::consts::{ARCH, OS};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -27,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::lock::{Lock, LockError};
-use crate::{StateDir, StorageError, atomic_write, now_epoch, now_millis, plans};
+use crate::{StateDir, StorageError, atomic_write, now_epoch, now_millis, plans, version};
 
 const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
@@ -492,6 +493,37 @@ impl<M> Default for HistorySnapshot<M> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BuildChange {
+    timestamp: u64,
+    /// Historical count at open, not an index into a later compacted transcript.
+    messages_at_open: usize,
+    build_commit: Option<String>,
+    build_version: String,
+    platform: String,
+    architecture: String,
+}
+
+impl BuildChange {
+    fn current(timestamp: u64, messages_at_open: usize) -> Self {
+        Self {
+            timestamp,
+            messages_at_open,
+            build_commit: version::BUILD_COMMIT.map(str::to_owned),
+            build_version: version::CURRENT.into(),
+            platform: OS.into(),
+            architecture: ARCH.into(),
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.build_commit.as_deref() == version::BUILD_COMMIT
+            && self.build_version == version::CURRENT
+            && self.platform == OS
+            && self.architecture == ARCH
+    }
+}
+
 /// The conversation collections are private so every change goes through a
 /// mutator that classifies itself: `revision` says "this needs writing",
 /// `epoch` says "append cursors into the log are void". The other fields stay
@@ -535,6 +567,8 @@ pub struct Session<M, U, T> {
     subagent_message_timestamps: HashMap<String, Vec<Option<u64>>>,
     #[serde(skip)]
     header_timestamp: Option<u64>,
+    #[serde(skip)]
+    build_history: Arc<Vec<BuildChange>>,
     #[serde(skip)]
     meta_timestamp: u64,
     /// Bumped by every mutation, so a checkpoint knows if there is anything
@@ -843,6 +877,8 @@ enum LogRecord<M, U, T> {
         model: String,
         cwd: String,
         created_at: u64,
+        #[serde(default)]
+        build_history: Arc<Vec<BuildChange>>,
         #[serde(default, alias = "ts", skip_serializing_if = "Option::is_none")]
         timestamp: Option<u64>,
     },
@@ -1497,6 +1533,7 @@ where
             model: session.model.clone(),
             cwd: session.cwd.clone(),
             created_at: session.created_at,
+            build_history: Arc::clone(&session.build_history),
             timestamp: header_ts,
         },
     )?;
@@ -1610,6 +1647,7 @@ where
     let mut subagent_messages: HashMap<String, Vec<M>> = HashMap::new();
     let mut subagent_message_timestamps: HashMap<String, Vec<Option<u64>>> = HashMap::new();
     let mut header_timestamp = None;
+    let mut build_history = Arc::default();
     let mut meta_timestamp = 0u64;
     let mut title = DEFAULT_TITLE.to_string();
     let mut token_usage = U::default();
@@ -1654,6 +1692,7 @@ where
                 model: h_model,
                 cwd: h_cwd,
                 created_at: h_created,
+                build_history: h_build_history,
                 timestamp: h_timestamp,
             } => {
                 check_log_format(v)?;
@@ -1662,6 +1701,7 @@ where
                 cwd = h_cwd;
                 created_at = h_created;
                 header_timestamp = h_timestamp;
+                build_history = h_build_history;
                 got_header = true;
             }
             LogRecord::Msg { d, timestamp } => {
@@ -1740,6 +1780,7 @@ where
         tool_output_timestamps,
         subagent_message_timestamps,
         header_timestamp,
+        build_history,
         meta_timestamp,
         sealed_by: SealedBy::Unknown,
     })
@@ -2111,6 +2152,7 @@ where
             tool_output_timestamps: HashMap::new(),
             subagent_message_timestamps: HashMap::new(),
             header_timestamp: Some(now_ms),
+            build_history: Arc::new(vec![BuildChange::current(now_ms, 0)]),
             meta_timestamp: now_ms,
             revision: 0,
             content_revision: 0,
@@ -2118,6 +2160,18 @@ where
             rewrites: 0,
             sealed_by: SealedBy::Unknown,
         }
+    }
+
+    fn record_build(&mut self, timestamp: u64) {
+        if self
+            .build_history
+            .last()
+            .is_some_and(BuildChange::is_current)
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.build_history)
+            .push(BuildChange::current(timestamp, self.messages.len()));
     }
 
     pub fn messages(&self) -> &[M] {
@@ -2242,6 +2296,7 @@ where
         self.created_at = now_epoch();
         let now_ms = now_millis();
         self.header_timestamp = Some(now_ms);
+        self.record_build(now_ms);
         self.meta_timestamp = now_ms;
         self.rewrite_messages();
         Ok(self)
@@ -2707,10 +2762,12 @@ where
         let Some(path) = locate_session_file(dir, id) else {
             return Err(StorageError::NotFound(id.to_string()).into());
         };
-        let session = load_session_at::<M, U, T>(&path)?;
+        let mut session = load_session_at::<M, U, T>(&path)?;
         if path != jsonl_path(dir, id) {
             migrate_legacy(dir, &session, claim);
         }
+        // The first persist rewrites the header. A migration alone isn't a resume.
+        session.record_build(now_millis());
         Ok(session)
     }
 
@@ -2846,8 +2903,10 @@ mod tests {
     use crate::frame::PromptFacts;
     use crate::id::MakiId;
     use crate::paths::session_task_logs_dir;
+    use crate::version;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
+    use std::env::consts::{ARCH, OS};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -3398,6 +3457,89 @@ mod tests {
         assert_eq!(loaded.subagent_messages["sub-2"].len(), 1);
         assert_eq!(loaded.message_timestamps().len(), 3);
         assert!(loaded.tool_output_timestamps().contains_key("tool-1"));
+    }
+
+    #[test_case("build_version")]
+    #[test_case("build_commit")]
+    #[test_case("platform")]
+    #[test_case("architecture")]
+    fn build_history_tracks_resumes_and_survives_compaction(field: &str) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = TestSession::new("m", "/project");
+        session.push_message(user_message("first"));
+        claim_for(dir, &session).persist(&session).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        let raw = fs::read_to_string(&path).unwrap();
+        let (first, rest) = raw.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(first).unwrap();
+        let mut current = json!({
+            "timestamp": header["timestamp"],
+            "messages_at_open": 0,
+            "build_version": version::CURRENT,
+            "build_commit": version::BUILD_COMMIT,
+            "platform": OS,
+            "architecture": ARCH,
+        });
+        assert_eq!(header["build_history"], json!([current]));
+        let mut original = current.clone();
+        original["timestamp"] = json!(1);
+        let mut previous = original.clone();
+        previous[field] = json!("previous");
+        previous["timestamp"] = json!(2);
+        header["build_history"] = json!([original, previous]);
+        fs::write(&path, format!("{header}\n{rest}")).unwrap();
+
+        let (mut resumed, claim) = TestSession::claim_and_load_from(session.id, dir).unwrap();
+        resumed.push_message(assistant_message("reply"));
+        claim.persist(&resumed).unwrap();
+        resumed.push_message(user_message("second"));
+        claim.persist(&resumed).unwrap();
+        drop(claim);
+
+        let (mut resumed, claim) = TestSession::claim_and_load_from(session.id, dir).unwrap();
+        assert_eq!(resumed.messages().len(), 3);
+        resumed.replace_messages(vec![user_message("summary")]);
+        claim.persist(&resumed).unwrap();
+
+        let live = TestSession::read_only_from(session.id, dir).unwrap();
+        let history = json!(live.build_history);
+        assert!(history[2]["timestamp"].as_u64().unwrap() > 2);
+        current["timestamp"] = history[2]["timestamp"].clone();
+        current["messages_at_open"] = json!(1);
+        assert_eq!(history, json!([original, previous, current]));
+        let archives = archive_paths(dir, session.id);
+        assert_eq!(archives.len(), 1);
+        let archived = fs::read_to_string(&archives[0]).unwrap();
+        let header: Value = serde_json::from_str(archived.lines().next().unwrap()).unwrap();
+        assert_eq!(header["build_history"], history);
+    }
+
+    #[test]
+    fn legacy_log_records_the_first_known_build_only_on_save() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session = TestSession::new("m", "/project");
+        session.push_message(user_message("legacy"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let raw = fs::read_to_string(&path).unwrap();
+        let (first, rest) = raw.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(first).unwrap();
+        header.as_object_mut().unwrap().remove("build_history");
+        let legacy = format!("{header}\n{rest}");
+        fs::write(&path, &legacy).unwrap();
+
+        let (mut resumed, claim) = TestSession::claim_and_load_from(session.id, dir).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        resumed.push_message(assistant_message("reply"));
+        resumed.save_to(&claim, dir).unwrap();
+        let saved = TestSession::read_only_from(session.id, dir).unwrap();
+        assert_eq!(saved.messages()[0], session.messages()[0]);
+        assert_eq!(saved.build_history.len(), 1);
+        assert_eq!(saved.build_history[0].messages_at_open, 1);
+        assert!(saved.build_history[0].is_current());
     }
 
     #[test]

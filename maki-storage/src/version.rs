@@ -6,6 +6,10 @@ use reqwest::{Client, ClientBuilder, RequestBuilder};
 use crate::with_platform_tls;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD_COMMIT: Option<&str> = match env!("MAKI_BUILD_COMMIT") {
+    sha if sha.is_empty() => None,
+    sha => Some(sha),
+};
 const RELEASES_URL: &str = "https://api.github.com/repos/tontinton/maki/releases/latest";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

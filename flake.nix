@@ -10,6 +10,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       crane,
       rust-overlay,
@@ -90,6 +91,7 @@
             );
             cargoExtraArgs = "--package ${packageName}";
             MAKI_DISABLE_UPDATE = "1";
+            MAKI_BUILD_COMMIT = self.rev or (lib.removeSuffix "-dirty" (self.dirtyRev or ""));
           }
         );
 

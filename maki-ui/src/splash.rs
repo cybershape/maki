@@ -1,8 +1,8 @@
 use crate::components::keybindings::key;
 use crate::repaint::{Cadence, Dirty};
 use crate::theme::{self, lerp_u8};
-use crate::update;
 use maki_lua::LuaCommandInfo;
+use maki_storage::version;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -10,6 +10,7 @@ use std::time::Instant;
 
 const LOGO: &str = "maki";
 const TAGLINE: &str = "the efficient coder";
+const SHORT_COMMIT_LEN: usize = 8;
 const UPDATE_HINT: &str = " run maki update to get v";
 const HELP_SEGMENTS: &[(&str, bool)] = &[
     (key::HELP.label, true),
@@ -505,10 +506,16 @@ fn render_version(area: Rect, buf: &mut Buffer, fade: f32, y: u16, new_version: 
     }
     let theme = theme::current();
     let bg = theme.background;
-    let text = match new_version {
-        Some(v) => format!("v{}{UPDATE_HINT}{v}", update::CURRENT),
-        None => format!("v{}", update::CURRENT),
-    };
+    let mut text = format!("v{}", version::CURRENT);
+    if let Some(commit) = version::BUILD_COMMIT {
+        text.push_str(" (");
+        text.push_str(&commit[..SHORT_COMMIT_LEN]);
+        text.push(')');
+    }
+    if let Some(latest) = new_version {
+        text.push_str(UPDATE_HINT);
+        text.push_str(latest);
+    }
     let style = faded_style(theme.foreground, bg, VERSION_ALPHA * fade);
     let x_start = area.x + area.width.saturating_sub(text.chars().count() as u16 + 1);
     render_segments(area, buf, y, x_start, &[(&text, style)]);
@@ -633,6 +640,21 @@ mod tests {
         let mut buf = Buffer::empty(area);
         splash.render(area, &mut buf, Color::Blue, &[]);
         buffer_text(&buf)
+    }
+
+    #[test_case(None ; "current")]
+    #[test_case(Some(NEW_VERSION) ; "update_available")]
+    fn splash_shows_build_and_optional_update(latest: Option<&'static str>) {
+        let mut splash = Splash::new(false);
+        let _ = splash.poll_update(latest);
+        let mut expected = format!("v{}", version::CURRENT);
+        if let Some(commit) = version::BUILD_COMMIT {
+            expected.push_str(&format!(" ({commit:.8})"));
+        }
+        if let Some(latest) = latest {
+            expected.push_str(&format!("{UPDATE_HINT}{latest}"));
+        }
+        assert!(rendered(&splash).contains(&expected));
     }
 
     #[test_case(false ; "hidden_while_its_plugin_is_disabled")]
