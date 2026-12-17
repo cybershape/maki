@@ -2790,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "maki"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "maki-acp"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol-schema",
  "color-eyre",
@@ -2843,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "maki-agent"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "dotenvy",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config-macro"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "maki-docgen"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "maki-agent",
  "maki-config",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "maki-highlight"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "serde_json",
@@ -2948,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "maki-interpreter"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "futures",
  "getrandom 0.4.3",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua-macro"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "maki-markdown"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "fastrand",
  "maki-highlight",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "maki-otel"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "http",
  "maki-config",
@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "maki-pack"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "maki-storage",
  "serde",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "maki-providers"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "maki-storage"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "bs58",
  "etcetera",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "maki-ui"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "arc-swap",
