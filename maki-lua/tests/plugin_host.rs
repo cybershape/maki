@@ -4486,6 +4486,27 @@ fn builtin_opts_flow_from_setup_plugins() {
     assert!(!limit.desc.is_empty(), "declared desc surfaces");
 }
 
+#[test_case::test_case(json!({}), true ; "enabled_by_default")]
+#[test_case::test_case(json!({ "review": false }), false ; "disabled")]
+fn builtin_review_skill(opts: Value, enabled: bool) {
+    const SKILL: &str = "skill";
+    const MISSING: &str = "skill not found: review";
+    let mut config = PluginsConfig::from_plugins(HashMap::new());
+    config.opts.insert(SKILL.into(), json_obj(opts));
+    let (reg, _host) = builtins_host_with(&config);
+    let description = tool_description(&reg, &AgentConfig::default(), SKILL);
+    assert_eq!(description.contains("- review: "), enabled);
+    assert!(description.contains("- maki-plugin-dev: "));
+    let result = exec_tool(&reg, SKILL, json!({ "name": "review" }));
+    if enabled {
+        let output = result.unwrap();
+        assert!(output.starts_with("builtin:review\n"));
+        assert!(output.contains("`research`"));
+    } else {
+        assert!(result.unwrap_err().starts_with(MISSING));
+    }
+}
+
 fn websearch_config(provider: &str) -> PluginsConfig {
     PluginsConfig {
         enabled: true,

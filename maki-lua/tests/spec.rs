@@ -38,6 +38,7 @@ local function require(name)
   if name == "maki.shorten_path" then return function(path) return path end end
   if name == "maki.tool_view" then return {{}} end
   if name == "skill_helpers" then return helpers end
+  if name == "review" then return original_require(name) end
   if name == "plugin_dev" then return {{}} end
   if name == "plugin_dev_reference" then return {{}} end
   error(name)
@@ -81,6 +82,16 @@ for _, root in ipairs(roots) do
   assert((registered.description:find(skill_name(root), 1, true) ~= nil) == expected, root)
   assert((missing.llm_output:find(skill_name(root), 1, true) ~= nil) == expected, root)
   if expected then assert(scanned[root] == 2, root) end
+end
+maki.fs.read = function(path)
+  if path:find("/repo/.maki/skills/", 1, true) then
+    return "---\nname: review\ndescription: Project review\n---\nProject rules"
+  end
+end
+for _, enabled in ipairs({{ true, false }}) do
+  maki.api.register_options = function() return {{ review = enabled }} end
+  load_plugin()
+  assert(registered.description:find("- review: Project review", 1, true))
 end
 "#,
         claude_enabled = all && claude,

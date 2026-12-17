@@ -430,6 +430,7 @@ maki.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `plugin_dev` | boolean | `true` | - | Offer the builtin maki-plugin-dev skill for writing maki plugins. |
+| `review` | boolean | `true` | - | Offer the builtin review skill for code reviews. |
 
 ### `plugins.task`
 

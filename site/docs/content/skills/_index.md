@@ -15,7 +15,7 @@ Write one for anything you keep explaining: how you cut a release, how you write
 
 A skill is a directory with a `SKILL.md` inside. Maki looks for them every time the `skill` tool runs (and once at startup, to build the list). When two skills share a name, the one found last wins:
 
-1. The builtin `maki-plugin-dev` (if enabled)
+1. Enabled builtin skills (`review` and `maki-plugin-dev`)
 2. `~/.config/maki/skills/` (Windows: `%APPDATA%\maki\skills\`)
 3. `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/`
 4. In your project, walking from the current directory up to the `.git` root, at each step: `.maki/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/`
@@ -59,15 +59,31 @@ The `skill` tool lists every skill it found, the agent calls it with a name and 
 
 Skills are not slash commands: typing `/git-release` does nothing unless you also add a [custom command](/docs/commands/#custom-commands). Ask the agent to use a skill, or let it pick one on its own.
 
-## The builtin: maki-plugin-dev
+## Builtin skills
 
-Maki ships one skill, `maki-plugin-dev`. It teaches the agent how to write maki Lua plugins, and on load it writes the full Lua API reference to a file in the state dir, so the agent can read it in pieces instead of swallowing it whole. It carries the same guide you can read in [Plugins](/docs/plugins/), so "write me a plugin that ..." is usually enough. Turn it off if you never write plugins:
+### review
+
+Ask Maki to review local changes, a commit, a branch or a pull request. For example, “Review my changes against main.” The skill asks the agent to delegate the review to a fresh `research` subagent when `task` is available. Otherwise the agent reviews the changes directly.
+
+The reviewer checks for defects introduced by the change and reports each finding with a priority (`P0` to `P3`) and a file and line reference. It can also report that it found no issues.
+
+Set `plugins.skill.review = false` to disable the builtin. A project or personal skill named `review` still works.
+
+### maki-plugin-dev
+
+The `maki-plugin-dev` skill teaches the agent how to write Maki Lua plugins. On load it writes the full Lua API reference to a file in the state directory so the agent can read it in pieces. It uses the same guide as [Plugins](/docs/plugins/).
+
+Set `plugins.skill.plugin_dev = false` to disable this skill.
+
+### Configuration
+
+Both builtin skills are enabled by default. This example disables only `review`.
 
 ```lua
 -- ~/.config/maki/init.lua
 maki.setup({
     plugins = {
-        skill = { plugin_dev = false },
+        skill = { review = false },
     },
 })
 ```

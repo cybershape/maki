@@ -68,6 +68,7 @@ end
 
 local opts = maki.api.register_options({
   plugin_dev = { default = true, desc = "Offer the builtin maki-plugin-dev skill for writing maki plugins." },
+  review = { default = true, desc = "Offer the builtin review skill for code reviews." },
 })
 
 local ok, builtin, reference = pcall(function()
@@ -101,6 +102,9 @@ end
 local function discover_skills()
   local skills = {}
 
+  if opts.review then
+    skills.review = require("review")
+  end
   if builtin and opts.plugin_dev then
     skills[builtin.name] = {
       name = builtin.name,
