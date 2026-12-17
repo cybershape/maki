@@ -481,10 +481,10 @@ Invalid UTF-8 in the returned text becomes U+FFFD.
 "full" when code such as `code_execution` made the call. Apply output limits
 only in compact mode.
 
-`ctx:context_usage()` returns `{ size, window }`: the tokens the calling agent's
-context holds and that agent's own window, snapshotted when its run built
-the call's context. A subagent sees its own numbers, never the parent
-session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
+`ctx:context_usage()` returns `{ size, window }` for the agent that made
+the call: the tokens in its context and its context window, as they were
+when the call started. A subagent gets its own numbers. Outside a handler,
+as in `start` and restore, it returns `(nil, err)`.
 
 **Parameters:**
 
@@ -966,12 +966,11 @@ name the session now running or focused. What each event adds:
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
   `data.context_size_after`, `data.context_window`, and `data.summary`,
-  the text that replaced the history. `data.plugin` names the plugin
-  whose `agent.compact` layer wrote the result, absent for maki's own.
-- `"PlanReady"`: `data.path`, the absolute path of the plan file shown
-  for review. Fires each time a changed plan is shown, see
-  `maki.plan.read`. Plan state is per session, so pass `data.session_id`
-  to `maki.plan.read`.
+  the text that replaced the history. `data.plugin` is the plugin whose
+  `agent.compact` layer wrote the summary, and is absent when maki wrote it.
+- `"PlanReady"`: `data.path`, the absolute path of the plan shown for
+  review. Fires each time the user is shown a changed plan. Plan state is
+  per session, so pass `data.session_id` to `maki.plan.read`.
 - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
   first focus at startup.
 - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
@@ -1047,18 +1046,16 @@ per plugin and event, naming what was left out. Events a plugin fires
 under its own names arrive as fired.
 
 A subagent's run fires only `"TurnComplete"`, never tool or other turn
-events. `"TurnEnd"` fires once per turn of the main session. A
-compaction, a `/compact` or one `maki.session.request_compact` asked for,
-is no turn: it fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
-`"CompactionDone"` reports one that landed.
+events. In the main session, `"TurnEnd"` fires once per turn, and
+`"TurnStart"` fires as each turn starts, after the `"TurnEnd"` of the turn
+before. A turn woken by background work has an empty `data.text`.
 
-`"TurnStart"` fires as each turn of the main session starts, after the
-`"TurnEnd"` of the turn before. A turn woken by background work has an
-empty `data.text`.
+A compaction started by `/compact` or `maki.session.request_compact` is
+not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
+`"CompactionDone"` reports it when it finishes.
 
-Drivers are not all caught up. `"PlanReady"` is TUI only, and
-`maki-acp` fires no turn events: it runs the agent on its own loop and
-does not call the dispatcher yet.
+`"PlanReady"` fires only in the TUI. Under ACP, plugins get no turn
+events yet, because `maki-acp` runs the agent on its own loop.
 
 `"SessionEnd"` is the teardown signal: it fires first so handlers can
 still inspect or stop the session's jobs, then session-owned jobs are
@@ -1312,10 +1309,10 @@ tool `*` (`tool.*.input`) to wrap every tool. What a layer costs is in
 the [Hooks price table](/docs/hooks/#rules).
 
 The agent loop fires `agent.user_message`, `agent.stop`,
-`agent.compact.before`, and `agent.compact.prepare`, with the same
-contract, and `agent.compact`, which produces the compaction itself. Its
-layers share 30 seconds, and the time maki spends writing the summary does
-not count. Wrapping one needs `session_read`, because each slot hands
+`agent.compact.before`, `agent.compact.prepare` and `agent.compact` with
+the same contract. `agent.compact` produces the compaction. Its layers
+share 30 seconds, and the time maki spends writing the summary does not
+count. Wrapping one needs `session_read`, because each slot hands
 the layer text the user or the model wrote. It also needs `agent` and
 `session_write`, what sending a prompt needs, because the layer steers the
 agent. See [Hooks](/docs/hooks/).
@@ -1442,12 +1439,12 @@ maki.plan.read({opts?})
 Read the current plan state. Returns `{ mode, path, content, ready }`:
 - `mode` is `"plan"` or `"build"`.
 - `path` is the absolute plan path once the session has one, else `nil`.
-- `ready` is `true` once the user has been shown the plan for review. That
-  happens when the agent is done and the plan changed since it was last
+- `ready` is `true` once the user has been shown the plan for review. Maki
+  shows it when the agent is done and the plan changed since it was last
   shown, or on `<C-t>`. It stays `true` while later turns refine the plan.
 - `content` is the file contents, `nil` when the plan is not ready or the
-  read failed. While a turn runs it may be half edited. Implementing uses
-  the file as it is at that moment, and shows it again first if it changed.
+  read failed. While a turn runs, the agent may be in the middle of
+  editing it.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 
@@ -3221,9 +3218,9 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
-- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `cut` lists every line it cut as `{ line, bytes }`: its number in the file and its full length. `count = false` stops reading after the page and leaves `total` nil.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
 
-**Returns:** (`table?`, `string?`) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message.
+**Returns:** (`table?`, `string?`) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message. `cut` has a `{ line, bytes }` entry for each line `max_line_bytes` cut: its 1-based line number in the file and its length in bytes before the cut.
 
 **Example:**
 
@@ -3487,7 +3484,7 @@ Each entry is a two-element array `{name, type}` where type is one of
 `"file"`, `"directory"`, `"link"`, or `"unknown"`. Follows symlinks.
 `name` is relative to {path}, so nested entries (`depth` > 1) keep their
 directory, as in `"tests/lib.rs"`. A nested directory that cannot be read
-is listed without its contents; an unreadable {path} is an error.
+is listed without its contents, and an unreadable {path} is an error.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
@@ -3721,7 +3718,7 @@ grouped by file, similar to ripgrep output.
 
 Each result entry has a `path` and a list of `groups`. Each group contains
 `lines`, where every line has `line_nr`, `text`, and `is_match`. A line
-`max_line_bytes` cut also has `cut = true`, and its `text` ends in `...`.
+cut by `max_line_bytes` also has `cut = true`, and its `text` ends in `...`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
@@ -4649,8 +4646,8 @@ On the generic ladder, a model whose API has no adaptive mode leaves
 Declared effort fields keep `adaptive` separate because their fragments can
 differ from the provider fallback.
 
-`context_window` is the window the session runs with, under any cap.
-`context_window_override` is the session's cap, nil when it has none.
+`context_window` is the window the session uses, with any cap applied.
+`context_window_override` is the session's cap, or nil.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, thinking,
   thinking_shown, thinking_options, fast, supports_thinking,
@@ -4705,19 +4702,15 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{opts}` (`string|table`) A model spec, or a table with any of:
-  - `spec` (`string`) `"provider/id"`, as listed by `available()`;
+  - `spec` (`string`) `"provider/id"`, as listed by `available()`.
   - `thinking` (`string|number`) `"off"`, `"adaptive"`, an effort level
-
-  (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off;
-
-  - `fast` (`boolean`) Anthropic fast mode;
+    (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
+  - `fast` (`boolean`) Anthropic fast mode.
   - `context_window_override` (`integer|false`) caps this session's context
-
-  window in tokens, or `false` (or `0`) to lift the cap. A cap only lowers
-  the window, so a session compacts earlier. It is not `context_window`, the
-  effective window `get` reports, so `get` fed back into `set` never pins
-  it. Compaction reads the window that is left.
-
+    window in tokens, so it compacts earlier. `false` or `0` lifts the cap.
+    A cap can only lower the window. It is separate from the
+    `context_window` that `get` returns, so passing the result of `get`
+    to `set` never sets a cap.
 
 **Returns:** (`table|nil`, `string|nil`) The new state, or nil and an error.
 
@@ -5428,8 +5421,8 @@ maki.provider.http_error({res})
 
 Turn a failed `maki.net.request` response into a provider error. A hook
 returns it as `return nil, err`, and Maki handles it like a built-in
-provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait
-and `x-should-retry: false` skips it. A hook that raises instead fails as
+provider's failure: a 429 or 5xx is retried, `retry-after` sets the wait,
+and `x-should-retry: false` stops the retry. A hook that raises instead fails as
 a broken hook.
 
 {res} fields:
@@ -6103,11 +6096,11 @@ maki.session.request_compact({opts?})
 Asks a live session to compact its history, like `/compact`.
 
 Returns once the request is queued. A running agent compacts before its
-next model request, and an idle session compacts right away while its
-host still takes input. A second request fails until the first is taken.
-`agent.compact.before` sees it with reason `requested` and can still steer
-or skip it, and may defer it when it lands in a run. `"CompactionDone"`
-reports the result.
+next model request. An idle session compacts right away if its host still
+accepts input. A second request fails until the agent picks up the first.
+`agent.compact.before` sees the request with reason `requested` and can
+steer or skip it. It can defer it only while the agent runs.
+`"CompactionDone"` reports the result.
 
 Requires the `agent` and `session_write` [plugin permissions](#plugin-permissions).
 
@@ -6468,8 +6461,9 @@ Invalid UTF-8 becomes U+FFFD.
 **Parameters:**
 
 - `{html}` (`string`) HTML source text.
-- `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
-  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+- `{opts?}` (`table?`) Options:
+  - `skip_tags` (`string[]`) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 
 **Returns:** (`string?`, `string?`) Markdown text on success, or nil plus an error message.
 
@@ -6499,8 +6493,9 @@ Invalid UTF-8 becomes U+FFFD.
 **Parameters:**
 
 - `{html}` (`string`) HTML source text.
-- `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
-  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+- `{opts?}` (`table?`) Options:
+  - `skip_tags` (`string[]`) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`. Without a match, the whole page is converted.
 
 **Returns:** (`string?`, `string?`) Plain text on success, or nil plus an error message.
 
@@ -6837,29 +6832,24 @@ maki.treesitter.language.register("lua", "luau")
 maki.treesitter.language.add({lang}, {opts?})
 ```
 
-Registers {lang} for use with tree-sitter, like `vim.treesitter.language.add`.
+Registers {lang} for tree-sitter, like `vim.treesitter.language.add`.
 Call it before `get_parser` or `query.parse` for a Wasm language.
 
-Without `path`, a compiled-in language or one already added is ready at
-once. Otherwise it loads the first `parser/{lang}.wasm` or
-`parser/{lang}.wasm.zst` it finds, searching enabled built-in plugins
-first and then packages, in load order. A package grammar needs `run` in
-that package.
+Without `path`, it loads the first `parser/{lang}.wasm` or
+`parser/{lang}.wasm.zst` found in enabled built-in plugins, then in
+packages, in load order. A package grammar needs that package to hold
+`run`. A compiled-in or already added language returns at once.
 
-With `path`, it loads that Wasm grammar under {lang}, and the calling
-plugin needs `run`. Compiled-in names are refused, as are names an enabled
-built-in plugin ships. Disable that plugin to use your own grammar.
+With `path`, it loads that file, and the calling plugin needs `run`. It
+refuses compiled-in names and names an enabled built-in plugin ships.
 
-A name stays bound to its first grammar until `/reload`. A failed add
-binds nothing, so a fixed file can be added again.
+A name keeps its first grammar until `/reload`. Built-in plugins register
+their grammars after `init.lua` runs, so an add by name at the top level
+of `init.lua` returns not found. Call it later, as in a tool handler. An
+add by path there can take a name a built-in plugin ships.
 
-`init.lua` runs before the built-in plugins register their grammars. An
-add by name at its top level returns not found, so call it once plugins
-have loaded, like in a tool handler. An add by path there keeps the name,
-even one a built-in plugin ships.
-
-The first add of a Wasm grammar yields while it compiles, so call it where
-Lua can yield. A grammar is native code, so only add one you trust (see the
+The first add of a Wasm grammar yields while it compiles. A grammar is
+native code, so add only grammars you trust (see the
 [trust model](/docs/language-packs/#permissions-and-trust)).
 
 **Parameters:**
@@ -6868,8 +6858,8 @@ Lua can yield. A grammar is native code, so only add one you trust (see the
 - `{opts?}` (`table?`) Options:
   - `path` (`string?`) the grammar's `.wasm` or `.wasm.zst` file.
   - `symbol_name` (`string?`) the name the grammar was generated with. Default:
-    {lang}, or else the one language the grammar exports. Both names may
-    only use ASCII letters, digits and `_`.
+    {lang}, or the only language the grammar exports. Both names may use
+    only ASCII letters, digits and `_`.
 
 **Returns:** (`boolean?`, `string?`) `true`, or nil and an error. Raises when `path`
   is given and the plugin lacks `run`.
@@ -6999,8 +6989,8 @@ maki.treesitter.query.parse({lang}, {query})
 Compiles a tree-sitter query string for {lang}.
 Throws if the language is unknown or the query has a syntax error.
 
-It yields while the query compiles. Where Lua cannot yield, like in a
-`table.sort` comparator, it blocks instead.
+It yields while the query compiles, or blocks where Lua cannot yield, as
+in a `table.sort` comparator.
 
 **Parameters:**
 
