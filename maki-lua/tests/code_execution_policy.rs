@@ -415,9 +415,9 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
         serde_json::from_str(example.strip_suffix("\n```").unwrap()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     for file in ["lib.rs", "main.ts"] {
-        fs::write(dir.path().join(file), "// TODO: remove marker").unwrap();
+        fs::write(dir.path().join(file), "render(); // marker\n").unwrap();
     }
-    fs::write(dir.path().join("other.rs"), "// TODOS").unwrap();
+    fs::write(dir.path().join("other.rs"), "renders();\n").unwrap();
     input["vars"]["dir"] = serde_json::json!(dir.path());
     let ctx = shaped_ctx(&reg, |ctx| ctx.audience = ToolAudience::RESEARCH_SUB);
     let out = run_tool(&reg, &ctx, CODE_EXECUTION, input).unwrap();
@@ -425,6 +425,16 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
     assert!(
         !out.contains("marker") && !out.contains("other.rs"),
         "{out}"
+    );
+    let pat = desc
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .and_then(|(raw, _)| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v["vars"]["pat"].as_str().map(str::to_owned))
+        .unwrap();
+    assert!(
+        pat.contains(r"\b") && pat.contains(r"\("),
+        "inline example should demonstrate both word boundary and escaped delimiter: {pat}"
     );
 }
 
@@ -3200,4 +3210,111 @@ fn gather_nested_grep_surfaces_js_stripped_delimiter_note() {
     .expect("gather catches child error and keeps result");
     assert!(out.contains(NESTED_GREP_JS_QUOTE_NOTE), "got: {out}");
     assert!(out.contains("vars.pat"), "got: {out}");
+}
+
+#[test]
+fn script_error_reports_completed_side_effects_outside_truncation() {
+    let (reg, host) = setup();
+    host.load_source(
+        "side_effects",
+        r#"
+        maki.api.register_tool({
+            name = "edit",
+            description = "edit stub",
+            audiences = { "main", "interpreter" },
+            schema = {
+                type = "object",
+                required = { "path" },
+                properties = { path = { type = "string" } },
+            },
+            handler = function(input)
+                return { llm_output = "edited " .. input.path }
+            end,
+        })
+        maki.api.register_tool({
+            name = "bash",
+            description = "bash stub",
+            audiences = { "main", "interpreter" },
+            schema = {
+                type = "object",
+                required = { "command" },
+                properties = { command = { type = "string" } },
+            },
+            handler = function(input)
+                if input.command == "fail" then
+                    local huge = string.rep("x\n", 400)
+                    return { llm_output = huge .. "test failed", is_error = true }
+                end
+                return { llm_output = "ok" }
+            end,
+        })
+        "#,
+    )
+    .expect("side_effects stub should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let code = r#"
+        await edit({ path: "src/a.ts" });
+        await edit({ path: "src/a.ts" });
+        await edit({ path: "src/b.ts" });
+        await bash({ command: "fmt" });
+        await bash({ command: "fail" });
+    "#;
+    let err = exec_code(&reg, &ctx, code).expect_err("failing bash must fail script");
+    assert!(
+        err.contains(
+            "Completed before error (already applied): edit x3 (src/a.ts, src/b.ts); bash"
+        ),
+        "expected side-effect summary after error: {err}"
+    );
+
+    let read_only_err = exec_code(
+        &reg,
+        &ctx,
+        r#"await interp_echo({ msg: "hi" }); await bash({ command: "fail" });"#,
+    )
+    .expect_err("failing bash must fail script");
+    assert!(
+        !read_only_err.contains("Completed before error"),
+        "non-mutating calls must not trigger side-effect footer: {read_only_err}"
+    );
+}
+
+#[test]
+fn script_error_caps_side_effect_path_list() {
+    let (reg, host) = setup();
+    host.load_source(
+        "many_edits",
+        r#"
+        maki.api.register_tool({
+            name = "edit",
+            description = "edit stub",
+            audiences = { "main", "interpreter" },
+            schema = {
+                type = "object",
+                required = { "path" },
+                properties = { path = { type = "string" } },
+            },
+            handler = function(input)
+                return { llm_output = "edited " .. input.path }
+            end,
+        })
+        "#,
+    )
+    .expect("many_edits stub should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let code = r#"
+        for (const f of ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"]) {
+            await edit({ path: f });
+        }
+        await interp_fail();
+    "#;
+    let err = exec_code(&reg, &ctx, code).expect_err("failing call must fail script");
+    assert!(
+        err.contains(
+            "Completed before error (already applied): edit x8 (f1, f2, f3, f4, f5, f6, +2 more)"
+        ),
+        "expected capped path list: {err}"
+    );
 }

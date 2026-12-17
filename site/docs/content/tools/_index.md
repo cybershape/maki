@@ -215,7 +215,7 @@ Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and
 |-----------|------|----------|-------------|
 | `code` | string | yes | JavaScript with top-level await. |
 | `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
-| `vars` | object | no | JSON object exposed as `vars` before execution. |
+| `vars` | object | no | JSON object exposed as `vars`; pass regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text here. |
 
 ### `library_help` {#library_help}
 

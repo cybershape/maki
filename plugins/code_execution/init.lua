@@ -40,6 +40,14 @@ local ANNOTATION_SEP = " · "
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
   .. ERROR_PREFIX
   .. "...` for the failed call."
+local SIDE_EFFECT_TOOLS = {
+  edit = true,
+  write = true,
+  bash = true,
+  powershell = true,
+}
+local COMPLETED_ON_ERR_HEADER = "\n\nCompleted before error (already applied): "
+local MAX_SIDE_EFFECT_PATHS = 6
 local JS_DESCRIPTION =
   [[Execute JavaScript in an embedded QuickJS sandbox for dependent calls, filtering or summarizing results. Call a single simple tool directly.
 Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
@@ -53,9 +61,9 @@ local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the li
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
   [[External libraries are globals. Use `await lib.fn({ ... })` without import or require. Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
-local JS_GREP_EXAMPLE = [=[Example: list Rust and TypeScript files with TODOs.
+local JS_GREP_EXAMPLE = [=[Example: list Rust and TypeScript files calling `render(`.
 ```json
-{"vars":{"dir":".","pat":"\\bTODO\\b"},"code":"const hits = await gather(...['*.rs', '*.ts'].map(glob => grep({ pattern: vars.pat, path: vars.dir, glob }))); return hits.flatMap(s => s.split('\\n')).filter(line => line.endsWith('.rs:') || line.endsWith('.ts:') || line.startsWith('[ERROR]'));"}
+{"vars":{"dir":".","pat":"\\brender\\("},"code":"const hits = await gather(...['*.rs', '*.ts'].map(glob => grep({ pattern: vars.pat, path: vars.dir, glob }))); return hits.flatMap(s => s.split('\\n')).filter(line => line.endsWith('.rs:') || line.endsWith('.ts:') || line.startsWith('[ERROR]'));"}
 ```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
@@ -1078,7 +1086,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "JSON object exposed as `vars` before execution.",
+      description = "JSON object exposed as `vars`; pass regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text here.",
     },
     timeout = {
       type = "integer",
@@ -1212,7 +1220,10 @@ local function describe(dctx)
     end
   end
   if callable.grep then
-    table.insert(parts, [[For `grep` (Rust regex), escape literal ()[]{} with `\`.]])
+    table.insert(
+      parts,
+      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` and escape literals with `\`.]]
+    )
     local params = callable.grep.properties or {}
     if params.pattern and params.path and params.glob then
       table.insert(parts, JS_GREP_EXAMPLE)
@@ -1296,6 +1307,46 @@ local function file_access(tools, schemas, ctx)
     return true
   end
   return files
+end
+
+local function completed_side_effects_note(calls)
+  local order, by_tool = {}, {}
+  for _, record in ipairs(calls) do
+    if record.status == CALL_SUCCESS and SIDE_EFFECT_TOOLS[record.tool] then
+      local entry = by_tool[record.tool]
+      if not entry then
+        entry = { count = 0, paths = {}, seen_paths = {}, total_paths = 0 }
+        by_tool[record.tool] = entry
+        order[#order + 1] = record.tool
+      end
+      entry.count = entry.count + 1
+      local p = type(record.params) == "table" and record.params.path or nil
+      if type(p) == "string" and p ~= "" and not entry.seen_paths[p] then
+        entry.seen_paths[p] = true
+        entry.total_paths = entry.total_paths + 1
+        if #entry.paths < MAX_SIDE_EFFECT_PATHS then
+          entry.paths[#entry.paths + 1] = p
+        end
+      end
+    end
+  end
+  if #order == 0 then
+    return ""
+  end
+  local parts = {}
+  for _, tool in ipairs(order) do
+    local entry = by_tool[tool]
+    local label = entry.count == 1 and tool or (tool .. " x" .. entry.count)
+    if #entry.paths > 0 then
+      local path_list = table.concat(entry.paths, ", ")
+      if entry.total_paths > #entry.paths then
+        path_list = path_list .. ", +" .. (entry.total_paths - #entry.paths) .. " more"
+      end
+      label = label .. " (" .. path_list .. ")"
+    end
+    parts[#parts + 1] = label
+  end
+  return COMPLETED_ON_ERR_HEADER .. table.concat(parts, "; ")
 end
 
 local function pick_error_hint(libs, tools, code, err)
@@ -1388,6 +1439,7 @@ local function handler(input, ctx)
   local function cut(reason)
     if not cut_reply then
       cut_reply = partial.cut(view, collected:result(), reason, timeout, started_at)
+      cut_reply.llm_output = cut_reply.llm_output .. completed_side_effects_note(calls)
       cut_reply.state = state
     end
     return cut_reply
@@ -1544,8 +1596,9 @@ local function handler(input, ctx)
     view:append_text(err)
     view:finish()
     local hint = pick_error_hint(libs, tools, input.code, err)
+    local side_effects = completed_side_effects_note(calls)
     return {
-      llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes),
+      llm_output = output_limits.cut_middle(err .. hint, max_lines, max_bytes) .. side_effects,
       is_error = true,
       body = buf,
       state = state,
