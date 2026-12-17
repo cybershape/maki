@@ -355,6 +355,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::testing::default_model;
 
     #[test]
     fn after_instructions_slot_lands_after_instructions() {
@@ -374,7 +375,7 @@ mod tests {
             &vars,
             &format!("\n{INSTR}"),
             &slots,
-            &Model::from_spec("responses/default").unwrap(),
+            &default_model(),
             &RequestTools::default(),
         );
         assert!(prompt.find(INSTR).unwrap() < prompt.find(EXTRA).unwrap());

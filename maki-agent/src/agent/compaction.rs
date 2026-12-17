@@ -1974,6 +1974,7 @@ mod tests {
     use crate::agent::frame::{RunContext, fit_frame};
     use crate::agent::hook::Given;
     use crate::agent::hook::testing::{script, script_compact};
+    use crate::agent::testing::{default_model, text_response};
     use crate::cancel::CancelToken;
     use crate::tools::test_support::mock_tool;
     use crate::tools::{RequestTools, ToolAudience, ToolRegistry, ToolSource};
@@ -2206,10 +2207,6 @@ mod tests {
         }
     }
 
-    fn default_model() -> Model {
-        Model::from_spec("responses/default").unwrap()
-    }
-
     fn small_context_model(context_window: u32) -> Model {
         let mut model = default_model();
         model.context_window = context_window;
@@ -2218,21 +2215,6 @@ mod tests {
 
     fn overflow_error() -> AgentError {
         AgentError::api(OVERFLOW_STATUS, OVERFLOW_MESSAGE)
-    }
-
-    fn text_response(stop_reason: StopReason) -> StreamResponse {
-        StreamResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "response".into(),
-                }],
-                ..Default::default()
-            },
-            usage: TokenUsage::default(),
-            stop_reason: Some(stop_reason),
-            ..Default::default()
-        }
     }
 
     fn test_hooks<'a>(
