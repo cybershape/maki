@@ -116,8 +116,8 @@ fn jobstart(
 
     if let Some(ref opts) = opts {
         #[cfg(unix)]
-        {
-            spec.herdr = plugin.as_ref() == "bash" && opts.opt_bool("herdr").unwrap_or(false);
+        if plugin.as_ref() == "bash" && opts.opt_bool("herdr").unwrap_or(false) {
+            spec.herdr_description = Some(opts.opt("herdr_description")?.unwrap_or_default());
         }
         spec.cwd = opts.opt("cwd").ok().flatten();
         spec.env = opts

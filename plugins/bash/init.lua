@@ -926,6 +926,7 @@ maki.api.register_tool({
     local job, err = maki.fn.jobstart(command, {
       cwd = workdir,
       herdr = via_herdr,
+      herdr_description = via_herdr and reason_of(input) or nil,
       env = {
         GIT_TERMINAL_PROMPT = "0",
         NO_COLOR = "1",

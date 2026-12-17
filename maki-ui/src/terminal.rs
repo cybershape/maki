@@ -367,7 +367,11 @@ pub struct TaskStatusReporter {
 impl TaskStatusReporter {
     pub fn new(name: &str, description: &str) -> Self {
         let mut status = Self {
-            title: format!("{name}: {description}"),
+            title: if description.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}: {description}")
+            },
             reporter: ProgramStatusReporter::new(),
         };
         status.permission_pending(false);

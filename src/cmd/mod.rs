@@ -6,11 +6,15 @@ mod subcmd;
 mod tui;
 
 use std::env;
+#[cfg(unix)]
+use std::process;
 use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+#[cfg(unix)]
+use maki_agent::herdr::bash;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
 use maki_config::{
@@ -18,6 +22,8 @@ use maki_config::{
 };
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
+#[cfg(unix)]
+use maki_ui::TaskStatusReporter;
 
 use crate::cli::{AuthAction, Cli, Command, McpAction, MigrateAction, SessionAction, TrustAction};
 use crate::project_trust;
@@ -220,8 +226,12 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
     cli.check_run_path_flags()?;
     #[cfg(unix)]
     if let Some(socket) = cli.herdr_bash.take() {
-        let code = maki_agent::herdr::bash::worker(&socket).await?;
-        std::process::exit(code);
+        let code = bash::worker(&socket, |description| {
+            let status = TaskStatusReporter::new("Bash", description);
+            move |end| status.finish(end)
+        })
+        .await?;
+        process::exit(code);
     }
     if let Some(base) = cli.herdr_task.take() {
         return herdr_task::run(&base).await;

@@ -25,7 +25,7 @@ use maki_agent::tools::{
 };
 use maki_agent::{
     AgentEvent, AgentSeed, CallScope, CancelToken, CancelTrigger, Envelope, EventSender,
-    SessionMailbox, SharedBuf,
+    SessionMailbox, SharedBuf, TaskEnd,
 };
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::test_support::runtime;
@@ -563,11 +563,15 @@ fn a_bash_in_a_moved_batch_logs_the_output_it_prints_after_the_move() {
 fn herdr_runs_background_bash_with_the_original_output_contract() {
     const SCRIPT: &str = "printf 'out:%s:%s\\n' \"$NO_COLOR\" \"$GIT_TERMINAL_PROMPT\"; printf 'stderr-line\\n' >&2; exit 17";
     const EXPECTED: &str = "out:1:0";
+    const REASON: &str = "后台等待 brew upgrade 进程结束";
     const EXIT: &str = "Exit code: 17";
     if let Some(case) = env::var_os(HERDR_FIXTURE) {
         let tool = case.to_str().unwrap();
         let gate = Gate::closed();
-        let input = json!({"command": gate.command(READY_COMMAND, SCRIPT), "background": true});
+        let mut input = json!({"command": gate.command(READY_COMMAND, SCRIPT), "background": true});
+        if tool == BASH_TOOL {
+            input["toolcall_reason"] = json!(REASON);
+        }
         let input = if tool == BATCH_TOOL {
             json!({"tool_calls": [{"tool": BASH_TOOL, "parameters": input}]})
         } else {
@@ -616,7 +620,20 @@ fn herdr_runs_background_bash_with_the_original_output_contract() {
                     assert_eq!(params["env"], json!({}));
                     assert!(!line.contains("stderr-line"));
                     let path = Path::new(params["argv"][2].as_str().unwrap());
-                    done.send(runtime().block_on(bash::worker(path))).unwrap();
+                    assert!(!line.contains(REASON));
+                    let code = runtime().block_on(bash::worker(path, |reason| {
+                        assert_eq!(reason, if tool == BASH_TOOL { REASON } else { "" });
+                        |end| assert_eq!(end, TaskEnd::Failed)
+                    }));
+                    done.send(code).unwrap();
+                    let name = params["name"].as_str().unwrap();
+                    assert!((1..=32).contains(&name.len()), "{name}");
+                    assert!(
+                        name.bytes().all(|b| b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'-' | b'_')),
+                        "{name}"
+                    );
                 }
             }
         });

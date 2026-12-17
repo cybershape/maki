@@ -18,9 +18,9 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
 use super::{Core, LaunchConfig, RPC_TIMEOUT};
-use crate::CancelToken;
 use crate::child_guard::ChildGuard;
 use crate::parent_mode::private_dir;
+use crate::{CancelToken, TaskEnd};
 
 const WORKER_FLAG: &str = "--herdr-bash";
 const SOCKET: &str = "bash.sock";
@@ -35,11 +35,12 @@ const TERMINAL_VARS: &[&str] = &["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"];
 #[derive(Serialize, Deserialize)]
 struct Request {
     script: String,
+    description: String,
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Request {
-    fn new(script: String, command: &Command) -> Self {
+    fn new(script: String, description: String, command: &Command) -> Self {
         let mut env: BTreeMap<_, _> = env::vars_os().collect();
         for (key, value) in command.get_envs() {
             if let Some(value) = value {
@@ -50,6 +51,7 @@ impl Request {
         }
         Self {
             script,
+            description,
             env: env
                 .into_iter()
                 .map(|(k, v)| (k.into_vec(), v.into_vec()))
@@ -61,6 +63,7 @@ impl Request {
 pub async fn run(
     command: Command,
     script: String,
+    description: String,
     out: impl AsyncWrite + Unpin,
     err: impl AsyncWrite + Unpin,
     cancel: CancelToken,
@@ -68,8 +71,10 @@ pub async fn run(
     let dir = private_dir()?;
     let socket = dir.path().join(SOCKET);
     let listener = UnixListener::bind(&socket)?;
+    let mut name = format!("bash-{}", MakiId::generate());
+    name.make_ascii_lowercase();
     let launch = LaunchConfig {
-        name: Some(format!("bash-{}", MakiId::generate())),
+        name: Some(name),
         args: vec![
             WORKER_FLAG.into(),
             socket
@@ -80,7 +85,7 @@ pub async fn run(
         cwd: command.get_current_dir().map(absolute).transpose()?,
         ..LaunchConfig::default()
     };
-    let request = Request::new(script, &command);
+    let request = Request::new(script, description, &command);
     let core = Core::discover();
     let serve = async {
         core.launch_terminal(launch, false)
@@ -140,7 +145,10 @@ async fn receive(
     }
 }
 
-pub async fn worker(path: &Path) -> io::Result<i32> {
+pub async fn worker<F: FnOnce(TaskEnd)>(
+    path: &Path,
+    on_start: impl FnOnce(&str) -> F,
+) -> io::Result<i32> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("invalid Herdr Bash socket"))?;
@@ -163,11 +171,18 @@ pub async fn worker(path: &Path) -> io::Result<i32> {
         }
         let mut data = vec![0; len];
         stream.read_exact(&mut data).await?;
-        Ok::<_, io::Error>((stream, serde_json::from_slice(&data)?))
+        Ok::<_, io::Error>((stream, serde_json::from_slice::<Request>(&data)?))
     })
     .await??;
-    let code = match execute(&mut stream, request, stdout(), stderr()).await {
-        Ok(code) => code,
+    let finish = on_start(&request.description);
+    let result = execute(&mut stream, request, stdout(), stderr()).await;
+    finish(match result {
+        Ok(Some(0)) => TaskEnd::Finished,
+        Ok(None) => TaskEnd::Cancelled,
+        _ => TaskEnd::Failed,
+    });
+    let code = match result {
+        Ok(code) => code.unwrap_or(-1),
         Err(error) => {
             let message = format!("Herdr Bash worker: {error}\n");
             let bytes = message.as_bytes();
@@ -198,7 +213,7 @@ async fn execute(
     request: Request,
     mut out: impl AsyncWrite + Unpin,
     mut err: impl AsyncWrite + Unpin,
-) -> io::Result<i32> {
+) -> io::Result<Option<i32>> {
     let mut cmd = AsyncCommand::new("bash");
     cmd.arg("-c")
         .arg(request.script)
@@ -260,14 +275,14 @@ async fn execute(
         Ok::<_, io::Error>(child.status().await?.code().unwrap_or(-1))
     };
     tokio::select! {
-        result = run => return result,
+        result = run => return result.map(Some),
         _ = control.read_u8() => {},
         _ = interrupt.recv() => {},
         _ = hangup.recv() => {},
         _ = terminate.recv() => {},
     }
     child.kill_and_reap().await;
-    Ok(-1)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -287,6 +302,7 @@ mod tests {
         let (mut parent, mut worker) = UnixStream::pair().unwrap();
         let request = Request::new(
             "printf '%s' $$; exec sleep 60".into(),
+            String::new(),
             &Command::new("bash"),
         );
         let task =
@@ -299,7 +315,7 @@ mod tests {
             parent.read_exact(&mut pid).await.unwrap();
             let pid = Pid::from_raw(String::from_utf8(pid).unwrap().parse().unwrap()).unwrap();
             drop(parent);
-            assert_eq!(task.await.unwrap(), -1);
+            assert_eq!(task.await.unwrap(), None);
             assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
         })
         .await
@@ -312,7 +328,7 @@ mod tests {
         let mut command = Command::new("bash");
         command.env("MAKI_BASH_TEST", "no newline");
         command.env_remove("HOME");
-        let request = Request::new(SCRIPT.to_owned(), &command);
+        let request = Request::new(SCRIPT.to_owned(), String::new(), &command);
         assert!(!request.env.iter().any(|(key, _)| key == b"HOME"));
         let (mut parent, mut worker) = UnixStream::pair().unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -320,6 +336,7 @@ mod tests {
         let work = async {
             let code = execute(&mut worker, request, &mut terminal_out, &mut terminal_err)
                 .await
+                .unwrap()
                 .unwrap();
             worker.write_u8(EXIT).await.unwrap();
             worker.write_i32(code).await.unwrap();

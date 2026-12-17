@@ -186,7 +186,7 @@ impl Redirect {
 
 pub(crate) struct JobSpec {
     #[cfg(unix)]
-    pub herdr: bool,
+    pub herdr_description: Option<String>,
     pub owner: JobOwner,
     pub cmd: JobCommand,
     pub name: Option<String>,
@@ -213,7 +213,7 @@ impl JobSpec {
         Self {
             owner,
             #[cfg(unix)]
-            herdr: false,
+            herdr_description: None,
             cmd: cmd.into(),
             name: None,
             cwd: None,
@@ -454,6 +454,7 @@ impl JobStore {
     fn start_herdr(
         command: Command,
         script: String,
+        description: String,
         mut sender: JobEventSender,
         max_line_bytes: u64,
         reaped: Arc<AtomicBool>,
@@ -466,7 +467,7 @@ impl JobStore {
             sender.spawn_reader(stderr, max_line_bytes, JobEvent::Stderr),
         ];
         tokio::spawn(async move {
-            let result = herdr::bash::run(command, script, out, err, cancel).await;
+            let result = herdr::bash::run(command, script, description, out, err, cancel).await;
             for reader in readers {
                 if let Ok(Err(error)) = reader.await {
                     tracing::warn!(%error, "Herdr Bash output reader failed");
@@ -493,7 +494,7 @@ impl JobStore {
         }
         let JobSpec {
             #[cfg(unix)]
-            herdr,
+            herdr_description,
             owner,
             cmd,
             name,
@@ -542,13 +543,14 @@ impl JobStore {
         let (sender, events, queue) = job_queue(self.changed.clone());
         let reaped = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
-        let (pid, herdr_cancel) = if herdr {
+        let (pid, herdr_cancel) = if let Some(description) = herdr_description {
             let JobCommand::Shell(script) = &cmd else {
                 return Err("Herdr Bash requires a shell command".into());
             };
             let cancel = Self::start_herdr(
                 command,
                 script.clone(),
+                description,
                 sender,
                 max_line_bytes,
                 reaped.clone(),
