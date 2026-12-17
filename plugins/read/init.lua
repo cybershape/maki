@@ -22,7 +22,7 @@ local opts = maki.api.register_options(output_limits.extend({
   max_single_line_bytes = {
     default = 8192,
     min = 80,
-    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut.",
+    desc = "Truncate a line read alone (`limit=1`) at this many bytes, so the model can read a long line in full.",
   },
   elision_threshold = { default = 400, min = 50, desc = "File line threshold above which full reads are truncated." },
   elision_lines = { default = 200, min = 20, desc = "Number of lines to return when a large file read is truncated." },

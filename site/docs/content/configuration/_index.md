@@ -67,7 +67,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_fast` | bool | `false` | Start every session with fast mode (models with a fast service tier, ignored elsewhere) |
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task callable inside code_execution) |
 | `always_thinking` | bool \| string | `none` | Pin the thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level |
-| `context_window` | u32 | `none` | Ceiling in tokens for every model that does not set its own window in providers.toml. A provider's context_window replaces it for that provider. Unset means no ceiling |
+| `context_window` | u32 | `none` | Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size) |
 
 ### `ui`
 
@@ -429,7 +429,7 @@ maki.setup({
 | `max_line_bytes` | integer | `500` | 80 | Truncate lines the model sees at this many bytes. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
-| `max_single_line_bytes` | integer | `8192` | 80 | Truncate a line read alone (`limit=1`) at this many bytes, so the model can get a line `max_line_bytes` cut. |
+| `max_single_line_bytes` | integer | `8192` | 80 | Truncate a line read alone (`limit=1`) at this many bytes, so the model can read a long line in full. |
 
 ### `plugins.skill`
 

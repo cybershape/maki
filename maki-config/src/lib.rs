@@ -441,7 +441,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Ceiling in tokens for every model that does not set its own window in providers.toml. A provider's context_window replaces it for that provider. Unset means no ceiling",
+        description: "Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size)",
     },
 ];
 
