@@ -2,19 +2,19 @@
 -- command jobs a plugin left in it, running ones first.
 --
 -- Two modes share one list layout:
--- - Passive mode (`focus = false`): sits above the input while any task or job
+-- - Passive mode (`focus = false`, builtin only): sits above the input while any task or job
 --   is running (or idle), leaving typing and input history untouched, and
 --   auto-hides once all tasks and jobs finish.
 -- - Focused mode (`focus = true`): entered via Ctrl+X (or /tasks) even when the
 --   passive panel is hidden, taking keyboard focus for ↑/↓/j/k selection,
 --   previewing, stopping, and deleting. Ctrl+X, Esc, or Enter exits focus,
---   returning to passive mode if any task or job is still running, or hiding
---   the panel otherwise.
+--   returning to passive mode on builtin if work remains, or hiding the panel.
 
 local ListPicker = require("maki.list_picker")
 local ListNav = require("maki.list_nav")
 local Rows = require("picker_rows")
 
+local PASSIVE_ENABLED = require("runner").backend == "builtin"
 local TITLE = " Tasks "
 local MAX_HEIGHT = 10
 local BORDER_ROWS = 2
@@ -342,7 +342,7 @@ local function sync_passive(gen)
 end
 
 schedule_sync = function()
-  if not (maki.async and maki.async.run) then
+  if not PASSIVE_ENABLED or not (maki.async and maki.async.run) then
     return
   end
   sync_gen = sync_gen + 1
@@ -376,9 +376,6 @@ local function refresh()
 end
 
 local function restore_passive(sid, tasks, jobs)
-  if not (maki.async and maki.async.run) then
-    return
-  end
   local panel = sid and panels[sid]
   if panel and panel.win and panel.win:is_open() then
     if has_activity(tasks, jobs) then

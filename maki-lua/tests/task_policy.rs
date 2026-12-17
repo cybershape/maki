@@ -395,20 +395,11 @@ fn load_task_host_with_opts(
     let source = format!(
         r#"{prelude}
 local builtin_require = require
-local runner
 local function require(name)
   if name == "herdr_parent" then
     return (function()
 {HERDR_PARENT_SRC}
     end)()
-  end
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
   end
   return builtin_require(name)
 end

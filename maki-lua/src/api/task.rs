@@ -768,12 +768,14 @@ mod tests {
         assert_eq!(globals.get::<u32>("focus_calls").unwrap(), 2);
     }
 
-    #[test]
-    fn tasks_panel_dual_mode_auto_shows_passive_and_toggles_focus() {
+    const BUILTIN_RUNNER: &str = "return {backend = 'builtin'}";
+    const HERDR_RUNNER: &str = "return {backend = 'herdr-core'}";
+
+    fn panel_lua(runner: &str, keys: &[&str]) -> Lua {
         let lua = Lua::new();
         load_picker(
             &lua,
-            &[DOWN, CTRL_X, DOWN, CTRL_X],
+            keys,
             r#"
             tasks = {
                 {id = 'main', session = 's1', name = 'chat', focused = true},
@@ -829,17 +831,45 @@ mod tests {
                     end,
                     register_command = function(opts) open_tasks = opts.handler end,
                 },
-                keymap = { set = function() end },
+                keymap = { set = function(_, key, handler) if key == '<C-x>' then ctrl_x = handler end end },
             }
             "#,
-            &[(
-                "picker_rows",
-                include_str!("../../../plugins/task/picker_rows.lua"),
-            )],
+            &[
+                ("runner", runner),
+                (
+                    "picker_rows",
+                    include_str!("../../../plugins/task/picker_rows.lua"),
+                ),
+            ],
             include_str!("../../../plugins/task/picker.lua"),
         );
         real_display_width(&lua);
+        lua
+    }
 
+    #[test]
+    fn herdr_tasks_panel_stays_closed_until_toggled() {
+        let lua = panel_lua(HERDR_RUNNER, &[CTRL_X, CTRL_X]);
+        lua.load(
+            r#"
+            autocmds.TaskStatusChanged()
+            assert(#windows == 0)
+            ctrl_x()
+            assert(#windows == 1 and windows[1].opts.focus and not windows[1].open)
+            jobs = { {id = 1, command = 'cargo test', status = 'running'} }
+            autocmds.JobStart()
+            assert(#windows == 1)
+            open_tasks()
+            assert(#windows == 2 and windows[2].opts.focus and not windows[2].open)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn tasks_panel_dual_mode_auto_shows_passive_and_toggles_focus() {
+        let lua = panel_lua(BUILTIN_RUNNER, &[DOWN, CTRL_X, DOWN, CTRL_X]);
         lua.load(
             r#"
             autocmds.TaskStatusChanged()
@@ -967,10 +997,13 @@ mod tests {
                 keymap = {set = function() end},
             }
         "#,
-            &[(
-                "picker_rows",
-                include_str!("../../../plugins/task/picker_rows.lua"),
-            )],
+            &[
+                ("runner", BUILTIN_RUNNER),
+                (
+                    "picker_rows",
+                    include_str!("../../../plugins/task/picker_rows.lua"),
+                ),
+            ],
             include_str!("../../../plugins/task/picker.lua"),
         );
         real_display_width(&lua);

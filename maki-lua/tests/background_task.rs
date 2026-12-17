@@ -64,7 +64,6 @@ const STEERING_THINKING: ThinkingConfig = ThinkingConfig::Effort(Effort::High);
 const FINISHED_TASK: &str = "finished. See its background result.";
 const CANCELLED_TASK: &str = "was cancelled.";
 const INIT: &str = include_str!("../../plugins/task/init.lua");
-const RUNNER: &str = include_str!("../../plugins/task/runner.lua");
 const BATCH: &str = include_str!("../../plugins/batch/init.lua");
 const BATCH_PLUGIN: &str = "batch";
 const BATCH_TOOL: &str = "batch";
@@ -206,19 +205,6 @@ impl Host {
 fn task_source() -> String {
     format!(
         r#"
-local builtin_require = require
-local runner
-local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
-{RUNNER}
-      end)()
-    end
-    return runner
-  end
-  return builtin_require(name)
-end
 maki.agent.resolve_model = function() return {{}} end
 {INIT}
 "#
