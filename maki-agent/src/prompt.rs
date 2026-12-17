@@ -382,7 +382,7 @@ fn default_tool_usage(prompt: PromptId, enabled: &impl Fn(&str) -> bool) -> Stri
     }
     if prompt == PromptId::System {
         lines.push(
-            "- Give a short `toolcall_reason` explaining the purpose without file names or paths.",
+            "- When the schema includes `toolcall_reason`, explain the purpose briefly without file names or paths.",
         );
     }
     lines.join("\n")

@@ -20,7 +20,7 @@ use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
 
 use super::hook::ToolHook;
 use super::schema::{inject_toolcall_reason, sanitize_tool_input_schema};
-use super::{DescriptionContext, ToolContext};
+use super::{DescriptionContext, TASK_TOOL_NAME, ToolContext};
 use crate::agent::AgentHook;
 
 bitflags! {
@@ -625,7 +625,9 @@ fn definition(
     let description = described.map_or_else(|| entry.tool.description(ctx), Cow::Owned);
     let description = vars.apply(&description).into_owned();
     let mut schema = sanitize_tool_input_schema(schema);
-    inject_toolcall_reason(&mut schema);
+    if entry.name() != TASK_TOOL_NAME {
+        inject_toolcall_reason(&mut schema);
+    }
     let mut def = json!({
         "name": entry.name(),
         "description": description,
@@ -678,11 +680,12 @@ mod tests {
         assert!(matches!(err, RegistryError::NameConflict { .. }));
     }
 
-    #[test]
-    fn definitions_never_send_an_empty_schema() {
+    #[test_case(ANY_TOOL_NAME, true ; "normal_tool")]
+    #[test_case(TASK_TOOL_NAME, false ; "task_uses_description")]
+    fn definitions_normalize_empty_schemas(name: &str, inject_reason: bool) {
         let reg = ToolRegistry::new();
         reg.register(
-            mock_tool_with_schema(ANY_TOOL_NAME, ToolAudience::all(), json!({})),
+            mock_tool_with_schema(name, ToolAudience::all(), json!({})),
             lua_source("p"),
         )
         .unwrap();
@@ -701,13 +704,13 @@ mod tests {
             "{EMPTY_SCHEMA_REJECTED}"
         );
         assert_eq!(defs[0]["input_schema"]["additionalProperties"], true);
-        assert!(
+        assert_eq!(
             defs[0]["input_schema"]["properties"]
                 .as_object()
                 .is_some_and(
                     |props| props.contains_key(crate::tools::schema::TOOLCALL_REASON_FIELD)
                 ),
-            "every schema gains a reason field"
+            inject_reason
         );
     }
 

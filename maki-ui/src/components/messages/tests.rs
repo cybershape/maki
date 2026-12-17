@@ -27,6 +27,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 const UNDECODABLE_IMAGE: &str = "invalid image";
+const INDEX_HEADER: &str = "~/src/agents/maki/README.md (16 lines)";
 const VIEW_WIDTH: u16 = 80;
 const VIEW_HEIGHT: u16 = 24;
 const GROUP_RESIZE_WIDE: u16 = 120;
@@ -4450,10 +4451,15 @@ fn compact_tools_cancel_in_progress_drops_empty_waiting_group() {
     assert_eq!(panel.messages.len(), 0);
 }
 
-#[test]
-fn compact_tools_header_snapshot_updates_group_entry_summary() {
-    const TOOL_ID: &str = "index-1";
-    const HEADER_TEXT: &str = "~/src/agents/maki/README.md (16 lines)";
+#[test_case("index", None, INDEX_HEADER, INDEX_HEADER ; "index_uses_header")]
+#[test_case(TASK_TOOL_NAME, Some(serde_json::json!({"name": "Hawk", "description": "find middleware"})), "Hawk: find middleware", "Hawk · find middleware" ; "task_keeps_compact_title")]
+fn compact_tools_header_snapshot_updates_group_entry_summary(
+    tool: &str,
+    raw_input: Option<serde_json::Value>,
+    header: &str,
+    expected: &str,
+) {
+    const TOOL_ID: &str = "tool-1";
 
     let mut panel = MessagesPanel::new(
         UiConfig {
@@ -4463,18 +4469,14 @@ fn compact_tools_header_snapshot_updates_group_entry_summary() {
         EventHandle::disconnected_for_test(),
     );
     panel.tool_start(ToolStartEvent {
-        summary: "index".into(),
-        ..start(TOOL_ID, "index")
+        raw_input,
+        ..start(TOOL_ID, tool)
     });
     panel.tool_done(done(TOOL_ID));
     panel.seal_open_group();
     panel.rebuild_line_cache();
 
-    panel.tool_header_snapshot(
-        TOOL_ID,
-        BufferSnapshot::plain_text(HEADER_TEXT.into()),
-        Some(1),
-    );
+    panel.tool_header_snapshot(TOOL_ID, BufferSnapshot::plain_text(header.into()), Some(1));
 
     let DisplayRole::ToolGroup(group) = &panel.messages[0].role else {
         panic!("expected ToolGroup");
@@ -4482,11 +4484,11 @@ fn compact_tools_header_snapshot_updates_group_entry_summary() {
     let GroupEntry::Tool(entry) = &group.entries[0] else {
         panic!("expected GroupEntry::Tool");
     };
-    assert_eq!(entry.summary, HEADER_TEXT);
+    assert_eq!(entry.summary, expected);
     assert!(
         panel.cache.segments()[0].lines()[1]
             .to_string()
-            .contains(HEADER_TEXT)
+            .contains(expected)
     );
 }
 

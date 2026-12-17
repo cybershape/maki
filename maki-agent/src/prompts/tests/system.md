@@ -16,7 +16,7 @@ Prioritize technical accuracy. Give direct guidance, avoid empty praise and corr
 - Use **code_execution** to chain calls or process results. Use `gather(...)` for independent calls within a script.
 - Delegate self-contained work with **task**. Launch independent tasks concurrently and use `after` for dependencies. Keep tightly coupled steps in your own context.
 - Read existing files before editing. Match local conventions and imports. Prefer targeted edits, and edit the same file sequentially. Create files only when necessary.
-- Give a short `toolcall_reason` explaining the purpose without file names or paths.
+- When the schema includes `toolcall_reason`, explain the purpose briefly without file names or paths.
 
 
 # Conventions

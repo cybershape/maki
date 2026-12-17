@@ -6,8 +6,8 @@ use unicode_width::UnicodeWidthStr;
 
 use maki_agent::agent::tool_dispatch::MCP_SUMMARY_PREFIX;
 use maki_agent::mcp::{internal_tool_name, is_wire_name};
-use maki_agent::tools::BASH_TOOL_NAME;
 use maki_agent::tools::schema::TOOLCALL_REASON_FIELD;
+use maki_agent::tools::{BASH_TOOL_NAME, TASK_TOOL_NAME};
 use maki_agent::{BufferSnapshot, SpanStyle, ToolOutput};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -179,18 +179,25 @@ pub fn format_compact_summary(
     raw_input: Option<&Value>,
     default_summary: &str,
 ) -> String {
-    let reason = raw_input
-        .and_then(|v| v.get(TOOLCALL_REASON_FIELD))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let Some(reason) = reason else {
+    let Some(input) = raw_input else {
         return default_summary.to_string();
     };
-
-    let Some(input) = raw_input else {
-        return reason.to_string();
+    let field = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if tool_name == TASK_TOOL_NAME {
+        return match (field("name"), field("description")) {
+            (Some(name), Some(description)) => format!("{name}{REASON_SEP}{description}"),
+            (Some(title), None) | (None, Some(title)) => title.to_owned(),
+            (None, None) => default_summary.to_owned(),
+        };
+    }
+    let Some(reason) = field(TOOLCALL_REASON_FIELD) else {
+        return default_summary.to_string();
     };
 
     match tool_name {
@@ -294,12 +301,7 @@ pub fn format_compact_summary(
             }
         }
         "task_message" => {
-            let recipient = input
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(MESSAGE_PARENT_RECIPIENT);
+            let recipient = field("id").unwrap_or(MESSAGE_PARENT_RECIPIENT);
             format!("{MESSAGE_SEND_ARROW}{recipient}{REASON_SEP}{reason}")
         }
         _ => reason.to_string(),
@@ -2177,7 +2179,9 @@ mod tests {
     #[test_case("bash", Some(serde_json::json!({"command": "cargo test", "toolcall_reason": "running tests"})), "fallback", "running tests" ; "bash_reason_only")]
     #[test_case("code_execution", Some(serde_json::json!({"code": "print(1)", "toolcall_reason": "running script"})), "fallback", "running script" ; "code_execution_reason_only")]
     #[test_case("batch", Some(serde_json::json!({"tool_calls": [{}, {}], "toolcall_reason": "running batch"})), "fallback", "running batch · 2 tools" ; "batch_with_tool_calls")]
-    #[test_case("task", Some(serde_json::json!({"description": "subtask", "toolcall_reason": "starting subtask"})), "fallback", "starting subtask" ; "task_reason_only")]
+    #[test_case(TASK_TOOL_NAME, Some(serde_json::json!({"name": "Hawk", "description": "查找中间件"})), "fallback", "Hawk · 查找中间件" ; "task_name_and_description")]
+    #[test_case(TASK_TOOL_NAME, Some(serde_json::json!({"name": "Hawk", "description": "subtask", "toolcall_reason": "starting subtask"})), "fallback", "Hawk · subtask" ; "task_ignores_legacy_reason")]
+    #[test_case(TASK_TOOL_NAME, Some(serde_json::json!({"name": "Hawk", "description": "  "})), "fallback", "Hawk" ; "task_blank_description")]
     #[test_case("websearch", Some(serde_json::json!({"query": "rust tokio", "toolcall_reason": "searching web"})), "fallback", "searching web · rust tokio" ; "websearch_with_query")]
     #[test_case("task_message", Some(serde_json::json!({"id": "Hawk", "message": "wrap up", "toolcall_reason": "steering hawk"})), "fallback", "→ Hawk · steering hawk" ; "task_message_names_the_recipient")]
     #[test_case("task_message", Some(serde_json::json!({"message": "IOC list stale", "toolcall_reason": "reporting risk"})), "fallback", "→ parent · reporting risk" ; "task_message_report_names_the_parent")]

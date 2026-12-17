@@ -48,7 +48,7 @@ use super::scrollbar::{self, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
-use maki_agent::tools::BASH_TOOL_NAME;
+use maki_agent::tools::{BASH_TOOL_NAME, TASK_TOOL_NAME};
 use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -2525,9 +2525,11 @@ impl MessagesPanel {
                     _ => None,
                 })?;
                 if is_header {
-                    let header = snapshot.first_line_text();
-                    if !header.is_empty() {
-                        entry.summary = header;
+                    if entry.name.as_ref() != TASK_TOOL_NAME {
+                        let header = snapshot.first_line_text();
+                        if !header.is_empty() {
+                            entry.summary = header;
+                        }
                     }
                     entry
                         .detail

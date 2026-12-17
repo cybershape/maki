@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 
 pub(crate) const PARAM_PREVIEW_MAX: usize = 120;
 
-/// Injected into every tool schema that does not already declare it, so the
+/// Injected unless the tool is `task` or already declares the field, so the
 /// model states why it is calling the tool. A short sentence, never a
 /// reasoning trace: asking a parameter for step-by-step reasoning draws a
 /// `reasoning_extraction` refusal.
