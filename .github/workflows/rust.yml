@@ -159,7 +159,6 @@ jobs:
       - run: just lint
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
-        continue-on-error: true
         shell: bash
         run: just lint --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
@@ -186,7 +185,6 @@ jobs:
       - run: just test
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
-        continue-on-error: true
         shell: bash
         run: just test --no-run --cargo-message-format json | .github/scripts/stamp-used-artifacts.sh
 
@@ -255,7 +253,6 @@ jobs:
       - run: just gen-docs-check
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
-        continue-on-error: true
         shell: bash
         run: |
           { just build --message-format=json && cargo build -p maki-docgen --message-format=json; } \
@@ -287,7 +284,6 @@ jobs:
       - run: just ${{ matrix.recipe }}
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
-        continue-on-error: true
         shell: bash
         run: just ${{ matrix.recipe }} --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
