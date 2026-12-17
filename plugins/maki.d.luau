@@ -11,6 +11,7 @@ declare maki: {
   NIL: any,
   agent: {
     resolve_model: @checked (ctx: any, opts: any) -> (any, string?),
+    infer: @checked (ctx: any, opts: any) -> (string?, string?),
     system_prompt: @checked (ctx: any, opts: any) -> (string?, string?),
     tools: @checked (ctx: any, opts: any) -> (any, string?),
     delegation: @checked (ctx: any, opts: any) -> (any, string?),

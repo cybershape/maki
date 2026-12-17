@@ -476,7 +476,12 @@ pub(crate) async fn stream_with_retry(
 }
 
 #[cfg(feature = "otel")]
-fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, took: Duration) {
+pub(super) fn emit_api_request(
+    model: &Model,
+    r: &StreamResponse,
+    opts: RequestOptions,
+    took: Duration,
+) {
     if !maki_otel::enabled() {
         return;
     }
@@ -495,7 +500,7 @@ fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, too
 }
 
 #[cfg(feature = "otel")]
-fn emit_api_error(model: &Model, error: &AgentError, attempt: u32, took: Duration) {
+pub(super) fn emit_api_error(model: &Model, error: &AgentError, attempt: u32, took: Duration) {
     if !maki_otel::enabled() {
         return;
     }

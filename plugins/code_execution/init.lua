@@ -97,6 +97,12 @@ local BROWSE_DEAD_TAB_PATTERNS = {
 local BROWSE_UNCLOSED_STR_SUBSTR = "unexpected end of string"
 local BROWSE_EXECUTE_STACK_SUBSTR = "execute.js:"
 local GREP_TOOL_NAME = "grep"
+local INFER_TOOL_NAME = "infer"
+local INFER_WRAPPER = [[globalThis.infer = (raw => async input => {
+  const value = await raw(input);
+  return input.output_schema ? JSON.parse(value) : value;
+})(globalThis.infer);
+]]
 local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
 local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"
@@ -1158,7 +1164,8 @@ local function signature(bind, shown)
     params[#params + 1] = required[pname] and (pname .. ": " .. ptype) or (pname .. "?: " .. ptype)
   end
   local arg_sig = #params > 0 and ("{ " .. table.concat(params, ", ") .. " }") or ""
-  return "- " .. bind .. "(" .. arg_sig .. ") -> Promise<string>"
+  local result = bind == INFER_TOOL_NAME and "Promise<string | object> (object with output_schema)" or "Promise<string>"
+  return "- " .. bind .. "(" .. arg_sig .. ") -> " .. result
 end
 
 -- Keep cheap: runs on every request build. get_tools skips descriptions
@@ -1473,7 +1480,7 @@ local function handler(input, ctx)
         end
         local record = {
           tool = name,
-          params = type(tool_input) == "table" and tool_input or nil,
+          params = name ~= INFER_TOOL_NAME and type(tool_input) == "table" and tool_input or nil,
           status = CALL_RUNNING,
         }
         calls[#calls + 1] = record
@@ -1526,6 +1533,9 @@ local function handler(input, ctx)
   end
 
   local preamble_parts = {}
+  if tools[INFER_TOOL_NAME] then
+    table.insert(preamble_parts, INFER_WRAPPER)
+  end
   if input.vars ~= nil then
     if type(input.vars) ~= "table" then
       return { llm_output = "error: vars must be an object", is_error = true }

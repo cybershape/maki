@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::future::join_all;
-use maki_agent::agent::{LoadedInstructions, tool_dispatch};
+use maki_agent::agent::{LoadedInstructions, inference, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::interpreter_bridge;
@@ -562,6 +562,34 @@ fn unattended_answer(event: &AgentEvent) -> Option<String> {
         AgentEvent::AuthRequired => Some(String::new()),
         _ => None,
     }
+}
+
+/// Run one tool-free request on the calling model. Only the task and optional context are sent as user messages.
+/// @param ctx LuaCtx Tool handler context.
+/// @param opts table Required `task` string. Optional `context`, `output_schema`, `thinking` and `max_output_tokens`. Thinking defaults to one supported level below the caller.
+/// @return (string?, string?) Text or a validated JSON object encoded as text, or `(nil, err)` on failure.
+#[lua_fn]
+async fn infer(
+    lua: Lua,
+    #[ctx] perms: PluginPermissions,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Table,
+) -> LuaResult<Pair<String>> {
+    require(&lua, &perms, Permission::Agent)?;
+    let agent = try_pair!(dispatch_ctx(&ctx, "infer"));
+    let thinking = try_pair!(parse_session_thinking(opts.opt("thinking")?)?);
+    let schema = opts
+        .opt::<LuaValue>("output_schema")?
+        .map(|v| lua_to_json(&lua, &v))
+        .transpose()?;
+    let request = inference::InferenceRequest {
+        task: opts.get::<String>("task")?,
+        context: opts.opt("context")?,
+        thinking,
+        output_schema: schema,
+        max_output_tokens: opts.opt("max_output_tokens")?,
+    };
+    Ok(pair(inference::infer(agent, request).await))
 }
 
 /// Look up the model a subtask should run on. With no `spec`, a session on a
@@ -1725,7 +1753,7 @@ lua_table! {
     /// })
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        resolve_model, system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool,
+        resolve_model, infer(perms), system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool,
         session(plugin, perms), list, close_scope_tasks,
     ]
 }

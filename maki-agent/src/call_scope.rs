@@ -8,6 +8,7 @@ use maki_storage::id::MakiId;
 use thiserror::Error;
 use tokio::sync::SetOnce;
 
+use crate::agent::inference::InferenceBudget;
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::session_control::SessionControl;
 use crate::types::SubagentInfo;
@@ -50,6 +51,7 @@ pub struct CallScope {
     trigger: Mutex<Option<CancelTrigger>>,
     home: SetOnce<TaskHome>,
     sessions: Mutex<Vec<SessionStub>>,
+    pub(crate) inference: OnceLock<InferenceBudget>,
 }
 
 impl CallScope {
@@ -64,6 +66,7 @@ impl CallScope {
             trigger: Mutex::new(Some(trigger)),
             home: SetOnce::new(),
             sessions: Mutex::new(Vec::new()),
+            inference: OnceLock::new(),
         }
     }
 

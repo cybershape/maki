@@ -3,6 +3,7 @@ mod display_order;
 mod frame;
 mod history;
 pub mod hook;
+pub mod inference;
 mod instructions;
 mod run;
 pub mod spine;

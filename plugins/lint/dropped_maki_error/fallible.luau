@@ -4,6 +4,7 @@ return {
   ["maki.agent.call_tool"] = true,
   ["maki.agent.callable_tools"] = true,
   ["maki.agent.delegation"] = true,
+  ["maki.agent.infer"] = true,
   ["maki.agent.list"] = true,
   ["maki.agent.mcp_libraries"] = true,
   ["maki.agent.resolve_model"] = true,

@@ -53,6 +53,7 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
     (
         "Agent & Knowledge",
         &[
+            "infer",
             "task",
             "task_stop",
             "task_message",

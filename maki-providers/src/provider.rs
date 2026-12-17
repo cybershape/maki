@@ -30,6 +30,12 @@ const DISCOVERY_WAIT: Duration = Duration::from_secs(10);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Clone, Default)]
+pub struct StreamOptions<'a> {
+    pub reasoning_frame: Option<&'a ReasoningFrame>,
+    pub max_output_tokens: Option<u32>,
+}
+
 pub trait Provider: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn stream_message<'a>(
@@ -57,7 +63,34 @@ pub trait Provider: Send + Sync {
         event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
-        _reasoning_frame: Option<&'a ReasoningFrame>,
+        reasoning_frame: Option<&'a ReasoningFrame>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.stream_request(
+            model,
+            messages,
+            system,
+            tools,
+            event_tx,
+            opts,
+            session_id,
+            StreamOptions {
+                reasoning_frame,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_request<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
+        opts: RequestOptions,
+        session_id: Option<&'a SessionRef>,
+        _options: StreamOptions<'a>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         self.stream_message(model, messages, system, tools, event_tx, opts, session_id)
     }
