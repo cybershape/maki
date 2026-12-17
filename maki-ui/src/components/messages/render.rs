@@ -9,7 +9,7 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
-use crate::terminal_image::InlineImage;
+use crate::terminal_image::{IMAGE_TOP_PADDING, InlineImage};
 use crate::theme;
 use crate::wrap;
 
@@ -91,7 +91,14 @@ impl RenderCursor {
             );
             return;
         };
-        let visible_rows = height
+        self.y += IMAGE_TOP_PADDING.saturating_sub(self.skip);
+        self.skip = self.skip.saturating_sub(IMAGE_TOP_PADDING);
+        if self.past_bottom() {
+            return;
+        }
+        let visible_rows = protocol
+            .size()
+            .height
             .saturating_sub(self.skip)
             .min(self.bottom.saturating_sub(self.y));
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
@@ -340,7 +347,7 @@ mod tests {
             STANDARD.encode(png.into_inner()).into(),
         );
         let mut image = InlineImage::new_prepared(source, &picker, AREA.width)?;
-        assert_eq!(image.height(), rows);
+        assert_eq!(image.height(), rows + 1);
         let mut terminal = Terminal::new(TestBackend::new(AREA.width, AREA.height))?;
         let reply = Segment::with_lines(vec![Line::from(REPLY)], None);
         let spacer = Segment::framed_spacer(reply.frame);
@@ -350,11 +357,16 @@ mod tests {
             cursor.render_segment(&spacer, None, false, frame);
             cursor.render_segment(&reply, None, false, frame);
         })?;
-        let first = frame.buffer[(0, 0)].symbol();
+        let top = u16::from(skip == 0);
+        if skip == 0 {
+            assert_eq!(frame.buffer[(0, 0)].symbol(), " ");
+        }
+        let bottom = rows + 1 - skip;
+        let first = frame.buffer[(0, top)].symbol();
         if protocol == ProtocolType::Kitty {
             assert!(first.contains(&format!(",c={cols},r={rows},")));
         } else {
-            for y in 0..rows {
+            for y in top..bottom {
                 assert!(
                     frame.buffer[(0, y)]
                         .symbol()
@@ -362,7 +374,6 @@ mod tests {
                 );
             }
         }
-        let bottom = rows - skip;
         assert_eq!(frame.buffer[(0, bottom)].symbol(), " ");
         assert_eq!(frame.buffer[(0, bottom + 1)].symbol(), &REPLY[..1]);
         Ok(())
@@ -383,12 +394,12 @@ mod tests {
             STANDARD.encode(png.into_inner()).into(),
         );
         let mut image = InlineImage::new_prepared(source, &picker, VIEWPORT.width)?;
-        assert_eq!(image.height(), IMAGE_HEIGHT);
-        let mut terminal = Terminal::new(TestBackend::new(8, 8))?;
+        assert_eq!(image.height(), IMAGE_HEIGHT + 1);
         let full_viewport = Rect {
-            height: IMAGE_HEIGHT,
+            height: image.height(),
             ..VIEWPORT
         };
+        let mut terminal = Terminal::new(TestBackend::new(8, full_viewport.bottom()))?;
         let full = terminal
             .draw(|frame| {
                 RenderCursor::new(0, full_viewport).render_image(

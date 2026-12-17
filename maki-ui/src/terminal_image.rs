@@ -22,6 +22,7 @@ use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 use crate::repaint::Dirty;
 use crate::{terminal, tty_probe};
 
+pub(crate) const IMAGE_TOP_PADDING: u16 = 1;
 const MAX_IMAGE_ROWS: u16 = 20;
 const FALLBACK_CELL: Size = Size::new(10, 20);
 const CELL_QUERY: &[u8] = b"\x1b[16t";
@@ -158,12 +159,14 @@ impl InlineImage {
     }
 
     pub fn height(&self) -> u16 {
-        let pixels = match &self.state {
-            ImageState::Ready { protocol, .. } => protocol.size().height,
+        let rows = match &self.state {
+            ImageState::Ready { protocol, .. } => {
+                protocol.size().height.saturating_add(IMAGE_TOP_PADDING)
+            }
             ImageState::Pending { height, .. } | ImageState::Idle { height } => *height,
             ImageState::Failed => 0,
         };
-        pixels.max(u16::from(self.fallback.is_some()))
+        rows.max(u16::from(self.fallback.is_some()))
     }
 
     pub fn release(&mut self) {
@@ -368,13 +371,13 @@ mod tests {
             assert!(image.protocol(IMAGE_WIDTH).is_none());
             return Ok(());
         }
-        assert_eq!(image.height(), IMAGE_HEIGHT);
+        assert_eq!(image.height(), IMAGE_HEIGHT + 1);
         assert_eq!(
             image.protocol(IMAGE_WIDTH).map(|protocol| protocol.size()),
             Some(Size::new(IMAGE_WIDTH, IMAGE_HEIGHT))
         );
         image.release();
-        assert_eq!(image.height(), IMAGE_HEIGHT, "{HEIGHT_KEPT}");
+        assert_eq!(image.height(), IMAGE_HEIGHT + 1, "{HEIGHT_KEPT}");
         assert!(image.protocol(IMAGE_WIDTH).is_none());
         image.prepare(&picker, IMAGE_WIDTH);
         assert!(
