@@ -79,6 +79,7 @@ pub enum LineKind {
     Heading,
     ListItem,
     Code,
+    Diagram,
     Math,
     TableBorder,
     TableRow,
@@ -223,9 +224,6 @@ impl RenderState<'_> {
         if !self.incremental {
             return maki_highlight::highlight_block(lang, code).as_ref().clone();
         }
-        if self.code_idx >= self.highlighters.len() {
-            self.highlighters.push(CodeHighlighter::new(lang));
-        }
         self.highlighters[self.code_idx].update(code).to_vec()
     }
 }
@@ -265,30 +263,43 @@ fn render_block(
                 render_line_block(lb, lines, ctx);
             }
         }
-        Block::Code { lang, code } => {
+        Block::Code { lang, code, closed } => {
             ensure_blank_line(lines);
-            let segments = state.code_segments(lang, code);
-            let start = lines.len();
-            for segs in segments {
-                let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
-                for seg in segs {
-                    spans.push(Span::new(
-                        seg.text,
-                        StyleToken::Highlight {
-                            fg: seg.fg,
-                            bold: seg.bold,
-                            italic: seg.italic,
-                            underline: seg.underline,
-                        },
-                    ));
-                }
-                coalesce_adjacent_spans(&mut spans);
-                lines.push(Line {
-                    kind: LineKind::Code,
-                    spans,
-                });
+            if state.incremental && state.code_idx == state.highlighters.len() {
+                state.highlighters.push(CodeHighlighter::new(lang));
             }
-            wrap_code_lines(lines, start, ctx.width);
+            if *closed
+                && lang.eq_ignore_ascii_case("mermaid")
+                && let Some(diagram) = crate::mermaid::render(code, ctx.width)
+            {
+                lines.extend(diagram.lines().map(|row| Line {
+                    kind: LineKind::Diagram,
+                    spans: vec![Span::new(row, StyleToken::Text)],
+                }));
+            } else {
+                let segments = state.code_segments(lang, code);
+                let start = lines.len();
+                for segs in segments {
+                    let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
+                    for seg in segs {
+                        spans.push(Span::new(
+                            seg.text,
+                            StyleToken::Highlight {
+                                fg: seg.fg,
+                                bold: seg.bold,
+                                italic: seg.italic,
+                                underline: seg.underline,
+                            },
+                        ));
+                    }
+                    coalesce_adjacent_spans(&mut spans);
+                    lines.push(Line {
+                        kind: LineKind::Code,
+                        spans,
+                    });
+                }
+                wrap_code_lines(lines, start, ctx.width);
+            }
             ensure_blank_line(lines);
             state.code_idx += 1;
         }
@@ -878,7 +889,9 @@ mod tests {
     const SHORT_RUST_BLOCK: &str = "```rust\nlet c = 3;\n```";
     const STREAMED_CODE: &str = "```rust\nfn main() {\n    let x = 1;\n}\n```";
 
+    const MERMAID: &str = "```mermaid\nflowchart LR\nA[客户] --> B[服务] --> C[Outbox]\n```";
     const AGREEMENT_CORPUS: &[&str] = &[
+        MERMAID,
         "hello world\n# heading\n\npara",
         "| H1 | H2 |\n| --- | --- |\n| a | b |\n| c | d |",
         "## title with `code`\n\n- one\n- two\n- three\n\n```py\nx=1\ny=2\n```\nend",
@@ -982,6 +995,53 @@ mod tests {
         assert_eq!(lines[0].spans[0].text, "• ");
         assert_eq!(lines[0].spans[0].style, StyleToken::ListMarker);
         assert_eq!(lines[0].spans[1].text, "item");
+    }
+
+    #[test_case("graph TD\nA[客户] -->|发送| B[服务]", "发送" ; "flowchart")]
+    #[test_case("sequenceDiagram\nAlice->>Bob: 你好", "你好" ; "sequence")]
+    #[test_case("stateDiagram-v2\n[*] --> Ready", "Ready" ; "state")]
+    #[test_case("classDiagram\nCar --> Wheel", "Wheel" ; "class")]
+    #[test_case("erDiagram\nUSER ||--o{ POST : writes", "writes" ; "er")]
+    fn mermaid_diagram_preserves_labels_and_surrounding_text(source: &str, label: &str) {
+        let input = format!("before\n```Mermaid\n{source}\n```\nafter");
+        let lines = render(&input, TEST_WIDTH);
+        let text = lines_text(&lines);
+        assert_eq!(text.first().unwrap(), "before");
+        assert_eq!(text.last().unwrap(), "after");
+        assert!(lines.iter().any(|line| line.kind == LineKind::Diagram
+            && line.spans.iter().any(|span| span.text.contains(label))));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.kind != LineKind::Code && line.width() <= TEST_WIDTH.into())
+        );
+    }
+
+    #[test_case("```mermaid\ngraph TD\nA --> B", "A --> B" ; "streaming")]
+    #[test_case("```mermaid\nflowchart TD\nA --> [\n```", "A --> [" ; "broken")]
+    #[test_case("```mermaid\nunknownDiagram\nA --> B\n```", "unknownDiagram" ; "unsupported")]
+    #[test_case("```text\ngraph TD\nA --> B\n```", "A --> B" ; "other_language")]
+    fn mermaid_fallback_retains_source(input: &str, source: &str) {
+        let lines = render(input, TEST_WIDTH);
+        assert!(lines.iter().any(|line| line.kind == LineKind::Code));
+        assert!(lines_text(&lines).contains(&format!("{CODE_BAR}{source}")));
+    }
+
+    #[test]
+    fn mermaid_resize_preserves_following_syntax_highlighting() {
+        let _theme = exclusive_theme();
+        use_colored_theme();
+        let input = format!("{MERMAID}\n{STREAMED_CODE}");
+        let mut renderer = Renderer::streaming();
+        renderer.render(MERMAID.trim_end_matches('`'), TEST_WIDTH);
+        for width in [TEST_WIDTH, NARROW_WIDTH, TEST_WIDTH] {
+            let lines = renderer.render(&input, width);
+            assert_eq!(
+                lines.iter().any(|line| line.kind == LineKind::Diagram),
+                width == TEST_WIDTH
+            );
+            assert_eq!(lines, Renderer::unwrapped().render(&input, width));
+        }
     }
 
     #[test]

@@ -359,6 +359,26 @@ mod tests {
         assert_eq!(lines[0].spans[0].style.fg, heading_fg);
     }
 
+    #[test_case("```mermaid\nflowchart TD\nA[开始] --> B[结束]\n```" ; "chinese_flowchart")]
+    fn mermaid_uses_message_style_and_aligns_wide_labels(input: &str) {
+        let style = Style::default().add_modifier(Modifier::BOLD);
+        let lines = text_to_lines(input, "", style, Style::default(), TEST_WIDTH);
+        let text = lines_text(&lines);
+        assert!(text.iter().any(|row| row == "│ 开始 │"));
+        assert!(text.iter().any(|row| row == "│ 结束 │"));
+        let border = lines
+            .iter()
+            .find(|line| line.to_string().starts_with('┌'))
+            .unwrap();
+        for line in lines
+            .iter()
+            .filter(|line| line.to_string().starts_with('│'))
+        {
+            assert_eq!(line.width(), border.width());
+            assert_eq!(line.spans[0].style, style);
+        }
+    }
+
     #[test]
     fn code_block_emits_code_bar_with_theme_color() {
         let style = Style::default();

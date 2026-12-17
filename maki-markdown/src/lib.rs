@@ -5,6 +5,7 @@
 //! bold+italic, and code inside bold keeps both.
 
 pub mod math;
+mod mermaid;
 pub mod render;
 
 const BULLET: &str = "• ";
@@ -129,6 +130,7 @@ pub enum Block {
     Code {
         lang: String,
         code: String,
+        closed: bool,
     },
     Table {
         rows: Vec<Vec<String>>,
@@ -155,6 +157,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             blocks.push(Block::Code {
                 lang: fence.lang.to_owned(),
                 code: fence.code.to_owned(),
+                closed: fence.closed,
             });
         }
     }
@@ -545,6 +548,7 @@ struct CodeFence<'a> {
     before_end: usize,
     lang: &'a str,
     code: &'a str,
+    closed: bool,
     block_end: usize,
 }
 
@@ -611,6 +615,7 @@ fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
             before_end: abs,
             lang,
             code,
+            closed: close.is_some(),
             block_end,
         });
     }
@@ -1092,7 +1097,7 @@ mod tests {
     fn parse_fenced_code_block_emits_code_block() {
         let blocks = parse("```rust\nfn x() {}\nlet y;\n```");
         assert_eq!(blocks.len(), 1);
-        let Block::Code { lang, code } = &blocks[0] else {
+        let Block::Code { lang, code, .. } = &blocks[0] else {
             panic!("expected Code")
         };
         assert_eq!(lang, "rust");
@@ -1273,7 +1278,7 @@ mod tests {
     #[test]
     fn four_backtick_fence_wraps_inner_three_backtick_block() {
         let blocks = parse(FOUR_BACKTICK_FENCE);
-        let Block::Code { lang, code } = &blocks[0] else {
+        let Block::Code { lang, code, .. } = &blocks[0] else {
             panic!("expected Code")
         };
         assert_eq!(lang, "");
@@ -1315,7 +1320,7 @@ mod tests {
     #[test]
     fn code_fence_language_is_optional() {
         let blocks = parse("```\ncode\n```");
-        let Block::Code { lang, code } = &blocks[0] else {
+        let Block::Code { lang, code, .. } = &blocks[0] else {
             panic!("expected Code")
         };
         assert_eq!(lang, "");
