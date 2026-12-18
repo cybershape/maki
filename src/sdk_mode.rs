@@ -1949,11 +1949,11 @@ mod tests {
                 message: Message::user(COMPACTION_SUMMARY.into()),
                 usage: TokenUsage::default(),
                 model: TEST_MODEL_SPEC.into(),
-                provider: Default::default(),
                 cost: None,
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                timing: Default::default(),
             })),
             ending,
         ] {

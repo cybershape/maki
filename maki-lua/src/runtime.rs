@@ -6699,7 +6699,6 @@ mod tests {
         PendingLoad,
         Waiting,
         HighlightWait,
-        Painter,
         CompactState,
     }
 
@@ -6727,7 +6726,6 @@ mod tests {
     #[test_case(LuaOwned::PendingLoad ; "pending_load")]
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
-    #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();

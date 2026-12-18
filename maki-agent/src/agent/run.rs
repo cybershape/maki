@@ -28,7 +28,9 @@ use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
 use super::spine::SpineState;
-use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_retry};
+use super::streaming::{
+    OutputBudget, StreamError, StreamRequest, StreamedResponse, stream_with_retry,
+};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::McpSession;
@@ -846,7 +848,9 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let StreamedResponse { response, timing } = match stream_with_retry(
+        let StreamedResponse {
+            response, timing, ..
+        } = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -871,7 +875,7 @@ impl<'h> Agent<'h> {
                 accept_sent_images(&self.model, &compiled);
                 self.history
                     .note_sent(self.opts, answered.output_budget, answered.sent_at);
-                answered.response
+                answered
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();

@@ -39,8 +39,8 @@ use crate::tools::hook::Verdict;
 use crate::tools::registry::BoxFuture;
 use crate::tools::{ToolRegistry, truncate_bytes};
 use crate::{
-    AgentError, AgentEvent, CompactRequest, DoneReason, EventSender, RunLedger, SessionMailbox,
-    SteerKind, TurnCompleteEvent,
+    AgentError, AgentEvent, CompactRequest, DoneReason, EventSender, RunLedger, SteerKind,
+    TurnCompleteEvent,
 };
 
 const ACTIVE_TASKS_HEADER: &str = "Active or unsettled sub-tasks and background tasks at the time of compaction (MUST be listed in the summary with each task's assignment and current progress):";
@@ -155,7 +155,7 @@ impl CompactTrigger {
     }
 
     /// The asker's own words, merged after the configured ones.
-    pub(super) fn instructions(&self) -> Option<&str> {
+    pub fn instructions(&self) -> Option<&str> {
         match self {
             Self::Manual(instructions) => instructions.as_deref(),
             Self::Requested(request) => request.instructions.as_deref(),
@@ -2091,7 +2091,7 @@ mod tests {
     #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)], ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
     fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
         let carried = [Message::user(CARRIED.into())];
-        let (rebuilt, lead) = rebuild_history(result, &carried, 0, None, None);
+        let (rebuilt, lead) = rebuild_history(result, &carried, 0, None, 0, None);
 
         let head_end = &rebuilt[lead - 1];
         assert_eq!(head_end.compaction.as_ref().map(|m| m.len), Some(lead));
@@ -3716,7 +3716,7 @@ mod tests {
     const LIVE_TOOL: &str = "live_tool";
     const THOUGHT: &str = "thinking it over";
     const SIGNATURE: &str = "signed";
-    const OTHER_SPEC: &str = "anthropic/claude-opus-5";
+    const OTHER_SPEC: &str = "responses/other";
     const THINKING_BUDGET: u32 = 4_096;
     /// Above the thinking room and below the model's cap, so a request asks
     /// for exactly this, and not [`SUMMARY_OUTPUT_BUDGET`].
@@ -3730,7 +3730,7 @@ mod tests {
                     thinking: THOUGHT.into(),
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
-                    progress_update: false,
+                    duration_ms: None,
                 },
                 ContentBlock::Text { text: text.into() },
             ],
@@ -4697,18 +4697,6 @@ mod tests {
     }
 
     #[test]
-    fn compaction_prompts_require_subtask_and_background_task_summaries() {
-        for prompt in [crate::prompt::COMPACTION_SYSTEM, COMPACTION_USER] {
-            assert!(prompt.contains("sub-tasks"));
-            assert!(prompt.contains("background"));
-            assert!(prompt.contains("subagent"));
-            assert!(prompt.contains("bash"));
-            assert!(prompt.contains("progress"));
-        }
-        assert!(COMPACTION_USER.contains("## Sub-tasks / Background tasks"));
-    }
-
-    #[test]
     fn active_background_tasks_note_none_when_empty_or_all_settled() {
         assert!(active_background_tasks_note(&[], 0, None).is_none());
 
@@ -4941,7 +4929,7 @@ mod tests {
         assert_eq!(collapsed_receipt, TOOL_RESULT_PLACEHOLDER);
 
         let prompt = summary_request.last().unwrap().user_text().unwrap();
-        assert!(prompt.starts_with(COMPACTION_USER));
+        assert!(prompt.starts_with(FALLBACK_PROMPT));
         assert!(prompt.contains("[unsettled] bash (id: bg-bash)"));
         assert!(prompt.contains(ACTIVE_BASH_CMD));
         assert!(prompt.contains("Moved to the background by the user"));

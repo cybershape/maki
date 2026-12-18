@@ -24,9 +24,7 @@ use maki_agent::{
 };
 use maki_config::{ProjectConfig, ToolOutputLines};
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
-use maki_lua::{
-    MoveOutcome, Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction,
-};
+use maki_lua::{Permission, PluginHost, PluginPermissions, RestoreItem, RestoreReason, UiAction};
 use maki_providers::{ContentBlock, Effort, Model, ThinkingConfig};
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
@@ -888,7 +886,7 @@ fn a_subagents_message_reports_to_the_parent_chat(audience: ToolAudience) {
         .move_to(TaskHome {
             chat: chat.id,
             id: CALL_ID.to_owned(),
-            plugin: Arc::from(PLUGIN),
+            plugin: Arc::from(TASK_PLUGIN),
         })
         .unwrap();
     ctx.background_for = BackgroundFor::Call(owner);
@@ -1003,7 +1001,7 @@ fn a_report_header_names_the_parent() {
         .move_to(TaskHome {
             chat: chat.id,
             id: CALL_ID.to_owned(),
-            plugin: Arc::from(PLUGIN),
+            plugin: Arc::from(TASK_PLUGIN),
         })
         .unwrap();
     ctx.background_for = BackgroundFor::Call(owner);

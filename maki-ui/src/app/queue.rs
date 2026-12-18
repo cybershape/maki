@@ -282,9 +282,14 @@ impl App {
             QueueItem::Message(queued) | QueueItem::Steer(queued) => {
                 (queued.text, queued.input.images)
             }
-            QueueItem::Compact(compaction) => {
-                (compaction.instructions.unwrap_or_default(), Vec::new())
-            }
+            QueueItem::Compact(compaction) => (
+                compaction
+                    .trigger
+                    .instructions()
+                    .map(str::to_owned)
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
         };
         self.input_box.set_input(&text);
         for img in images {

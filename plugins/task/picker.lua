@@ -173,7 +173,7 @@ local function render_state(state, is_focused)
     local fixed = dispw(indent) + dispw(icon) + dispw(hint)
     local avail = state.width - fixed
     local reserved = task
-      and Rows.trailer(task, state.drawn_at, avail - MIN_NAME_WIDTH, maki.ui.humantime, columns, dispw)
+        and Rows.trailer(task, state.drawn_at, avail - MIN_NAME_WIDTH, maki.ui.humantime, columns, dispw)
       or ""
     local reserve = reserved ~= "" and (dispw(reserved) + 1) or 0
     local spans = label_spans(task, name, base)

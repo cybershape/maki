@@ -330,9 +330,7 @@ impl AgentError {
             Self::Timeout { .. } => Some(RetryKind::Timeout),
             // A stream that never delivered a byte is not a dropped connection.
             // Retrying it spends the same wait again and the turn never ends.
-            Self::NoData { .. }
-            | Self::ToolReceiveTimeout(_)
-            | Self::RepetitionLoop { .. } => None,
+            Self::NoData { .. } | Self::ToolReceiveTimeout(_) | Self::RepetitionLoop { .. } => None,
             Self::Api { .. }
             | Self::Config { .. }
             | Self::Tool { .. }

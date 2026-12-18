@@ -172,7 +172,10 @@ mod tests {
             assert!(!watch.observe(LOOP_TIGHT, start + Duration::from_secs(1)));
         }
         // A stray single-token mutation mid-loop creates fewer than MIN_NOVEL_PER_BATCH hashes.
-        assert!(!watch.observe("for(const y of results)console.log(y);` }));", start + Duration::from_secs(30)));
+        assert!(!watch.observe(
+            "for(const y of results)console.log(y);` }));",
+            start + Duration::from_secs(30)
+        ));
         for _ in 0..6 {
             assert!(!watch.observe(LOOP_TIGHT, start + Duration::from_secs(31)));
         }

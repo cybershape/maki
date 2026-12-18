@@ -22,7 +22,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
-const HERDR_PARENT_SRC: &str = include_str!("../../plugins/task/herdr_parent.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";

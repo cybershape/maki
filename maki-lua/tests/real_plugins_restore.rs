@@ -836,7 +836,8 @@ const SCOPE_GOAL: &str = "investigate failure";
 const SCOPE_OUTCOME: &str = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
 const SCOPE_OUTCOME_HEAD: &str = "line 1\nline 2\nline 3\nline 4";
 const SCOPE_CLOSE_PREFIX: &str = "Closed work scope.";
-const SCOPE_NEXT_PREFIX: &str = "Closed previous work scope and opened next scope: investigate failure.";
+const SCOPE_NEXT_PREFIX: &str =
+    "Closed previous work scope and opened next scope: investigate failure.";
 
 #[test]
 fn scope_open_succeeds() {

@@ -2416,10 +2416,7 @@ mod tests {
         let id = handle.session_id.id();
         let mailbox = SessionMailbox::open(id).unwrap();
         mailbox.track(TASK_ID);
-        handle
-            .input_tx
-            .send(prompt_in(AgentMode::Build).into())
-            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         assert_eq!(next_done(&mut events).await, DoneReason::MaxTurns);
         mailbox.settle(
             TASK_ID,

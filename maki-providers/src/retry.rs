@@ -414,6 +414,7 @@ mod tests {
                 max_delay: MAX,
                 max_retries: RETRIES,
                 max_timeout_retries: RETRIES,
+                patient: true,
             },
             ONE_KEY,
         );

@@ -52,7 +52,6 @@ const HERDR_CHILD_SOURCE: &str = concat!(
     "\nend)()\n",
     include_str!("../../plugins/task/herdr_child.lua")
 );
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long teardown waits on Lua handlers and the Lua thread, so a hung
 /// handler cannot keep maki from exiting.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);

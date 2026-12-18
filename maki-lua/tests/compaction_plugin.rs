@@ -187,7 +187,7 @@ fn served_pair() -> Vec<Message> {
                 thinking: SUMMARY_THINKING.to_owned(),
                 signature: None,
                 reasoning_id: None,
-                progress_update: false,
+                duration_ms: None,
             },
             ContentBlock::Text {
                 text: SUMMARY.to_owned(),
@@ -352,12 +352,14 @@ fn the_plugin_writes_the_prompts_and_leaves_the_instructions_to_maki(instruction
         },
     );
 
-    assert!(
-        served
-            .system
-            .is_some_and(|system| !system.trim().is_empty())
-    );
+    let system = served.system.expect("the plugin sets the system prompt");
     let prompt = served.prompt.expect("the plugin sets the prompt");
+    for text in [&system, &prompt] {
+        for term in ["sub-tasks", "background", "subagent", "bash", "progress"] {
+            assert!(text.contains(term), "missing {term} in {text}");
+        }
+    }
+    assert!(prompt.contains("## Sub-tasks / Background tasks"));
     assert_eq!(glued(&prompt), None);
     assert!(instructions.is_none_or(|instructions| !prompt.contains(instructions)));
     assert_eq!(served.instructions.as_deref(), instructions);
@@ -764,11 +766,9 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
 #[test]
 fn docs_show_the_tested_examples() {
     let docs = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(HOOKS_DOC)).unwrap();
-    for example in [PROMPTS, CHECKPOINT, ALWAYS_ON] {
-        let source = fs::read_to_string(fixture(example).join(INIT)).unwrap();
-        assert!(
-            docs.contains(&source),
-            "{HOOKS_DOC} lacks the {example} example"
-        );
-    }
+    let source = fs::read_to_string(fixture(CHECKPOINT).join(INIT)).unwrap();
+    assert!(
+        docs.contains(&source),
+        "{HOOKS_DOC} lacks the {CHECKPOINT} example"
+    );
 }

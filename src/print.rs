@@ -292,8 +292,8 @@ impl Printer<'_> {
             AgentEvent::RunStarted { .. }
             | AgentEvent::TextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ProgressUpdate { .. }
             | AgentEvent::ToolPending { .. }
+            | AgentEvent::ToolArgsDelta { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::ToolOutput { .. }
             | AgentEvent::ToolDone(_)
@@ -745,11 +745,11 @@ mod tests {
             message: Message::user(COMPACTION_SUMMARY.into()),
             usage: TokenUsage::default(),
             model: String::new(),
-            provider: Default::default(),
             cost: None,
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            timing: Default::default(),
         };
         print_run(
             &mut printer,

@@ -27,7 +27,7 @@ Type `/` in the input box to open the command palette.
 | `/btw` | Ask a quick question (no tools, no history pollution) |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) |
 | `/fast` | Toggle fast mode (models with a fast service tier) |
-| `/context` | Show or set the context window: a token count caps this session, model sets the provider/model row (default lifts either) |
+| `/context` | Show or cap the context window (N: this session, model N: this model, default: clear) |
 | `/exit` | Exit the application |
 | `/reload` | Reload plugins and config (! stops background tasks) |
 | `/trust` | Trust this folder: load its project config and save project answers |

@@ -69,10 +69,6 @@ local EXT_TO_LANG = {
   json = "json",
 }
 
-local FILENAME_TO_LANG = {
-  ["go.mod"] = "gomod",
-}
-
 -- JavaScript goes through the TSX grammar because that grammar is a superset
 -- of JavaScript and handles JSX. The one thing it gives up is the `<T>expr`
 -- type assertion, and that is TypeScript only, so a .js file never has one.

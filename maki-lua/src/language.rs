@@ -114,7 +114,6 @@ impl Language {
     pub fn name(&self) -> &str {
         &self.name
     }
-    }
 
     pub fn ts(&self) -> &TsLanguage {
         &self.ts
@@ -434,10 +433,16 @@ mod tests {
 
     #[test_case("tsx", JSX_SOURCE)]
     #[test_case("typescript", TYPE_ASSERTION_SOURCE)]
-    #[test_case("vue", "<template><div>{{ msg }}</div></template>\n<script setup lang=\"ts\">\nconst msg = 'hello';\n</script>")]
+    #[test_case(
+        "vue",
+        "<template><div>{{ msg }}</div></template>\n<script setup lang=\"ts\">\nconst msg = 'hello';\n</script>"
+    )]
     #[test_case("fsharp", "module M\nlet x = 42\n")]
     #[test_case("fsharp_signature", "module M\nval x : int\n")]
-    #[test_case("gomod", "module example.com/my/module\n\ngo 1.22.0\n\ntoolchain go1.22.2\n\nrequire (\n    github.com/gin-gonic/gin v1.9.1\n    golang.org/x/sync v0.6.0 // indirect\n)\n\nreplace example.com/foo => ../foo\nexclude example.com/bad v1.0.0\nretract v1.0.1\n")]
+    #[test_case(
+        "gomod",
+        "module example.com/my/module\n\ngo 1.22.0\n\ntoolchain go1.22.2\n\nrequire (\n    github.com/gin-gonic/gin v1.9.1\n    golang.org/x/sync v0.6.0 // indirect\n)\n\nreplace example.com/foo => ../foo\nexclude example.com/bad v1.0.0\nretract v1.0.1\n"
+    )]
     fn named_grammar_parses_cleanly(name: &str, source: &str) {
         let lang = Language::built_in(name).unwrap();
         let tree = lang

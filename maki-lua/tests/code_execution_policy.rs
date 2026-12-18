@@ -1929,9 +1929,16 @@ fn engine_option_is_unknown(engine: &str) {
     let host = PluginHost::new(reg).unwrap();
     let mut opts = serde_json::Map::new();
     opts.insert("engine".into(), serde_json::json!(engine));
-    let err = host
-        .load_source_with_opts("code_execution", CODE_EXECUTION_SRC, opts)
-        .expect_err("an engine option must fail plugin load");
+    let err = load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        CODE_EXECUTION_SRC,
+        BundledLoad {
+            opts,
+            ..BundledLoad::default()
+        },
+    )
+    .expect_err("an engine option must fail plugin load");
     assert!(err.to_string().contains(UNKNOWN_OPTION_ERR), "got: {err}");
 }
 
@@ -2071,8 +2078,13 @@ fn mcp_output_schema_module_returns_object() {
 fn fs_routes_through_file_tools_and_respects_hooks() {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", CODE_EXECUTION_SRC)
-        .unwrap();
+    load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        CODE_EXECUTION_SRC,
+        BundledLoad::default(),
+    )
+    .unwrap();
     host.load_source("read", include_str!("../../plugins/read/init.lua"))
         .unwrap();
     host.load_source("write", include_str!("../../plugins/write/init.lua"))

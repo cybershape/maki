@@ -96,6 +96,7 @@ Sources rank by how sure they are to describe the exact model you asked for:
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
 A `context_window` in `providers.toml` beats all of these. See [window size](/docs/context/#window-size).
+
 ## providers.toml
 
 `providers.toml` lives in the config directory (`~/.config/maki/providers.toml` on Linux/macOS, `%APPDATA%\maki\providers.toml` on Windows). Use it to:

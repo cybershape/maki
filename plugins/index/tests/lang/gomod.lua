@@ -136,9 +136,10 @@ end)
 
 case("gomod_filename_and_ext_mapping", function()
   local indexer = require("indexer")
-  local eq = th.eq
-  eq(indexer.FILENAME_TO_LANG["go.mod"], "gomod")
-  eq(indexer.EXT_TO_LANG["mod"], "gomod")
+  for _, path in ipairs({ "go.mod", "tools/alternate.mod" }) do
+    local specs = assert(indexer.resolve(indexer.default_languages, path))
+    th.eq(specs[1].parser, "gomod")
+  end
 end)
 
 case("gomod_syntax_error", function()

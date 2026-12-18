@@ -47,6 +47,47 @@ fn canonicalize_tool_names(message: &mut Message) {
     }
 }
 
+/// What the forwarder saw: the text the cancel path replays, plus the timing
+/// a per-turn stats line reads. `ttft` starts at the request, so it includes
+/// prompt processing; `thinking` sums every thinking span, which is what an
+/// interleaved-thinking dialect needs.
+struct ForwardedEvents {
+    streamed: String,
+    ttft: Option<Duration>,
+    thinking: Duration,
+    /// One entry per thinking span, in the order the blocks were streamed.
+    /// The response carries the text but not how long it took, so this is
+    /// what gets written onto each block before it is stored.
+    spans: Vec<Duration>,
+}
+
+/// Writes each measured span onto the thinking block it belongs to.
+///
+/// Spans and blocks are counted in the same order: a span ends when text or
+/// a tool call starts, which is also where the provider closes the block.
+/// A block past the spans keeps `None`, the same as one loaded from a
+/// session written before the field existed.
+fn stamp_thinking(message: &mut Message, spans: &[Duration]) {
+    let mut spans = spans.iter();
+    for block in &mut message.content {
+        if let ContentBlock::Thinking { duration_ms, .. } = block {
+            *duration_ms = spans.next().map(|span| span.as_millis() as u64);
+        }
+    }
+}
+
+fn end_thinking_span(
+    span: &mut Option<Instant>,
+    thinking: &mut Duration,
+    spans: &mut Vec<Duration>,
+) {
+    if let Some(start) = span.take() {
+        let took = start.elapsed();
+        *thinking += took;
+        spans.push(took);
+    }
+}
+
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
@@ -1019,7 +1060,7 @@ mod tests {
         );
         assert_eq!(
             u64::from(gauge.size()),
-            response.response.usage.input,
+            answered.response.usage.input,
             "the session keeps the server's count, not the estimate under it"
         );
     }
@@ -1294,7 +1335,14 @@ mod tests {
             max_delay: Duration::from_millis(5),
             ..RetryPolicy::default()
         };
-        let (result, events) = send(&server, &strict_model(STRICT_WINDOW), None, policy).await;
+        let (result, events) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            policy,
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
         result.expect("retries after system sleep and succeeds");
         let retries = retries_of(&events);
         assert_eq!(retries.len(), 1);

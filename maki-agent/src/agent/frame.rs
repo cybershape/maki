@@ -567,7 +567,7 @@ mod tests {
                     thinking: REPLY.into(),
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
-                    progress_update: false,
+                    duration_ms: None,
                 },
                 ContentBlock::Text { text: REPLY.into() },
             ],
@@ -577,7 +577,7 @@ mod tests {
 
     fn late_tools(history: &mut History) -> &'static str {
         let late = stub_session(&[("stub.alpha", "late tool")]);
-        history.append_late_tools(&late, ToolDeferral::for_model(&model(NATIVE_MODEL)));
+        history.append_late_tools(&late);
         NATIVE_MODEL
     }
 
@@ -604,7 +604,8 @@ mod tests {
     /// model and epoch it went out with, so no edit has to forget it.
     #[test_case(|_: &mut History| NATIVE_MODEL, true ; "untouched")]
     #[test_case(|h: &mut History| { h.push(Message::user(REPLY.into())); NATIVE_MODEL }, true ; "appended")]
-    #[test_case(late_tools, false ; "late_tools")]
+    // Fork keeps MCP tools out of wire tool definitions, so late tools leave sent_prefix valid.
+    #[test_case(late_tools, true ; "late_tools")]
     #[test_case(model_switch, false ; "model_switch")]
     #[test_case(|h: &mut History| { h.strip_thinking(); NATIVE_MODEL }, false ; "strip_thinking")]
     #[test_case(|h: &mut History| { h.truncate(1); NATIVE_MODEL }, false ; "truncate")]

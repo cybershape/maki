@@ -135,8 +135,8 @@ mod tests {
         let first_row = row_text(&buffer, 1, WIDTH);
         assert!(first_row.starts_with(REPORT_INDICATOR), "{first_row:?}");
         let expected_prefix = format!("{REPORT_INDICATOR}{LABEL}");
-        let fits = &expected_prefix
-            [..expected_prefix.floor_char_boundary(content_width - ELLIPSIS.len())];
+        let fits =
+            &expected_prefix[..expected_prefix.floor_char_boundary(content_width - ELLIPSIS.len())];
         assert!(first_row.contains(fits), "{first_row:?}");
         let overflow_row = row_text(&buffer, MAX_ROWS as u16 + 1, WIDTH);
         assert_eq!(overflow_row, "+2 more");

@@ -2625,7 +2625,7 @@ fn rich_transcript() -> Vec<Message> {
                     thinking: THINKING.into(),
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
-                    progress_update: false,
+                    duration_ms: None,
                 },
                 ContentBlock::tool_use(TOOL_ID, "bash", serde_json::json!({ "n": BIG_INPUT })),
             ],

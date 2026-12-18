@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::CompatibilityConfig;
+use maki_lua::PluginHost;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
-use maki_lua::{PluginHost, PluginPermissions};
 use test_case::test_case;
 
 const LANGUAGES_PLUGIN: &str = "languages";
@@ -110,7 +110,7 @@ end
         claude_enabled = all && claude,
         opencode_enabled = all && opencode
     );
-    host.load_source("skill_spec", &harness).unwrap();
+    load_source_as_bundled(&host, "skill", &harness, BundledLoad::default()).unwrap();
 }
 
 #[test_case(true ; "enabled_host")]

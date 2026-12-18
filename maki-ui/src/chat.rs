@@ -3107,6 +3107,7 @@ mod tests {
             summary: COMPACTION_SUMMARY.into(),
             duration_ms: 500,
             has_open_scope,
+            plugin: None,
         });
 
         assert_eq!(chat.active_scope(), expected_goal);

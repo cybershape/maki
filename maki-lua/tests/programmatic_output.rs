@@ -20,13 +20,13 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolContext, ToolRegistry};
 use maki_agent::{AgentEvent, AgentMode, EventSender};
 use maki_config::{
-    Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig, ProjectConfig,
-    ToolKey, DEFAULT_BUILTINS,
+    DEFAULT_BUILTINS, Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig,
+    ProjectConfig, ToolKey,
 };
 use maki_lua::test_support::runtime;
-use maki_lua::{set_allowed_private_hosts, PluginHost};
+use maki_lua::{PluginHost, set_allowed_private_hosts};
 use maki_storage::id::SessionRef;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 const TOOLS: &[&str] = &[
@@ -411,13 +411,15 @@ fn script_glob_preserves_all_results_beyond_compact_limit() {
         dir.path().to_str().unwrap()
     );
     assert_eq!(script(&ctx, &code).unwrap().trim(), count.to_string());
-    assert!(run(
-        &ctx,
-        "glob",
-        json!({ "pattern": "*.txt", "path": dir.path() })
-    )
-    .unwrap()
-    .contains("[truncated"));
+    assert!(
+        run(
+            &ctx,
+            "glob",
+            json!({ "pattern": "*.txt", "path": dir.path() })
+        )
+        .unwrap()
+        .contains("[truncated")
+    );
     ctx.config.max_output_lines = count;
     ctx.config.max_output_bytes = count * MODEL_BYTES;
     let compact = run(

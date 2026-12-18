@@ -10,16 +10,25 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `09dccb2de0959a91f252fac6b45133c42520196f`
-  - **Commit date**: `Mon Dec 7 02:34:21 2026 +0100`
-  - **Commit author**: `Luca Barbato <lu_zero@gentoo.org>`
-  - **Commit message**: `feat: cap a model's context window from config or per session`
+  - **Commit SHA**: `fb9969ae9d2214f92b01afb2b0e40c80c3e0a186`
+  - **Commit date**: `Fri Dec 18 00:51:37 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `update to 0.8.0`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `09dccb2d`.
+> `upstream/main` has been synchronized through commit `fb9969ae` (`v0.8.0`).
+>
+> Nineteen of the 20 commits after `09dccb2d` were cherry-picked (`24c6741a..f05d1f4e`), followed by post-sync compatibility and generated-doc fixes:
+>
+> - **Skipped**: `da182ede` (`fix(providers): fall back to summarized when a gateway rejects the updates beta`) targets deleted `maki-providers/src/providers/anthropic/mod.rs` and the previously skipped `thinking_display = "updates"` feature.
+> - **Wasm `languages` & `index` (`62dd41c2`, `cd04468e`, `90e903e5`, `a6defef4`, `28859c81`)**: kept `.github/workflows/release.yml` fork build targets, kept `maki_agent::herdr`, kept `"infer"`, `"library_help"`, `"list_dir"`, `"powershell"`, and `"scope"` in `DEFAULT_BUILTINS` / `NON_TOOL_BUILTINS`, kept `tree-sitter-gomod-orchard`, `tree-sitter-fsharp`, and `tree-sitter-vue-next` compiled-in (`maki-lua/src/language.rs`, `plugins/index/indexer.lua`, `plugins/index/lang/vue.lua`, `plugins/index/tests/spec.lua`), verified `go.mod` and alternate `.mod` files through `indexer.resolve`, kept `output_limits` in `plugins/index/init.lua`, kept `rquickjs` & `notify` versions without re-adding `monty`, kept `SetCompatibility` in `maki-lua/src/runtime.rs`, updated `maki-lua/tests/{background_task,code_execution_policy,spec,task_policy}.rs` to use `load_source_as_bundled` (including `skill_discovery_respects_compatibility` so it can `require("skill_helpers")`) while preserving herdr tests and omitting skipped live-card tests.
+> - **`agent.compact` & fork mode (`f62063ed`, `14df77bd`, `b2c94534`, `b646657c`)**: migrated fork task/background-task compaction prompt text into `plugins/compaction/compaction_prompts.lua` and checked both prompts in `maki-lua/tests/compaction_plugin.rs`, preserved `active_background_tasks_note`, `SpineState`, `active_scope_note`, `has_open_scope` on `CompactionDone`, `LoadedInstructions` `instruction_budget`/`OMITTED_INSTRUCTIONS` in `rebuild_history`, `strip_reasoning_effort`, and `timing` in `StreamedResponse`/`TurnCompleteEvent`. Kept `anthropic/*` and `openai/platform.rs` deleted (`maki-providers/src/providers/codec.rs` retained), added `prompt_cache_ttl()` (`5 * 60` secs) to `ResponsesProvider`, preserved true-queue `InterruptSource::poll` in `maki-ui/src/agent/shared_queue.rs`, preserved project model persistence & `TurnStart` in `maki-ui/src/app/queue.rs`, kept `headless.rs` `task_name: None`, `acp/server.rs` `usage`/`unstarted_tools`, `print.rs` OSC 7501 `program_status`, and `maki-lua/src/loader.rs` `HERDR_CHILD_PLUGIN`. Updated `compaction.rs` fork test `OTHER_SPEC` to `responses/other`, `frame.rs` `sent_prefix_needs_no_reset` (`late_tools` expects `true` since fork keeps MCP tools out of wire definitions), `retry.rs` `wake_grace_spares_connect_budget` (`patient: true`), and `compaction_plugin.rs` `docs_show_the_tested_examples` to check `CHECKPOINT` after upstream `ed94619b` dropped `PROMPTS` from `site/docs/content/hooks/_index.md`.
+> - Regenerated `site/docs/content/{commands,providers}/_index.md` via `just gen-docs` and updated `Cargo.lock` for `wasmtime`/`wasmparser`.
+>
+> Previously, `upstream/main` was synchronized through commit `09dccb2d`:
 >
 > The single commit after `8df1519f` (`09dccb2d`: `feat: cap a model's context window from config or per session`) was cherry-picked (`bf5c4181`). Conflicts were resolved to preserve fork behavior: `maki-providers/src/providers/aperture.rs` stayed deleted (with `aperture` branching omitted from `stated_model_window`), `ModelTier` remained removed in `maki-config/src/providers.rs`, `maki-docgen/src/gen_providers.rs`, `maki-lua/src/api/model.rs`, `maki-agent/src/agent/run.rs`, and `site/docs/content/providers/_index.md`, `/workflow` stayed removed in `maki-ui/src/app/commands.rs`, `maki-ui/src/components/command.rs`, and `site/docs/content/commands/_index.md`, `maki-storage/src/sessions.rs` kept `usage_by_model` (`add_model_usage`), `maki-providers/src/providers/custom.rs` kept fast-pricing/fast-capability/name preservation before calling `apply_configured_context()`, `maki-config/src/providers.rs` separated `is_local_server` (`ollama`, `llama-cpp`) from `is_local_endpoint` so `responses` supports `context_window` overrides via `/context model` (targeting `provider/id` for combos too) and `[[responses.models]]` without ignored-field warnings, and unit tests in `maki-providers/src/model.rs`, `maki-config/src/providers.rs`, `maki-lua/src/api/model.rs`, `maki-ui/src/event_loop.rs`, and `maki-ui/src/app/tests.rs` were updated for `responses/` specs and the fork's `200_000` test model window.
 >
