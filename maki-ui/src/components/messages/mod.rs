@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::scrollbar::{self, render_vertical_scrollbar};
+use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::{STREAMING_MAX_LINE_BYTES, StreamingContent};
 use super::thinking;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
@@ -2256,6 +2256,7 @@ impl MessagesPanel {
                 render_vertical_scrollbar(
                     frame,
                     area,
+                    ScrollOwner::Messages,
                     total_rows,
                     top.saturating_add(u32::from(self.scroll.row)),
                 );
