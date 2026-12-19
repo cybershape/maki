@@ -60,7 +60,7 @@ local JS_NO_BATCH = "Use `await gather(...)` for independent calls."
 local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the listed workflow tools. Await each call."
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
-  [[External libraries are globals. Use `await lib.fn({ ... })` without import or require. Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
+  [[External libraries are pre-bound globals. Call `await <library>.<fn>({ ... })` directly (no `import`, `require`, or `lib.` prefix). Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
 local JS_GREP_EXAMPLE = [=[Example: find Rust definitions and callers of `render(`.
 ```json
 {"vars":{"dir":".","def_pat":"fn render\\(","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: vars.def_pat, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
@@ -151,10 +151,19 @@ local SIMPLE_JS_ESCAPES = {
 local READ_CALL_ERR_PREFIX = "Error: read:"
 local PATH_NOT_FOUND_SUBSTR = "path not found:"
 local JS_PROMISE_ALL = "Promise.all("
+local OOM_SUBSTR = "memory limit exceeded"
+local JS_OOM_HINT =
+  "\n\nHint: Sandbox memory limit exceeded (%d MB). Do not load large or many files via `fs.readFileSync`; slice with `read({ offset, limit })`, narrow with `grep`, or stream large datasets via `%s`."
+local MAX_SYNC_READ_MB = 10
+local MAX_SYNC_READ_BYTES = MAX_SYNC_READ_MB * 1024 * 1024
+local SYNC_READ_TOO_LARGE_ERR =
+  "fs.readFileSync refused %s (%d bytes exceeds the %d MB limit); use read({ offset, limit }) or process it via %s"
 local JS_MISSING_GLOBAL_NOTES = {
   URL = "Parse URLs with string operations",
   URLSearchParams = "Parse query strings with string operations",
   Buffer = "Use UTF-8 strings instead of Buffer",
+  TextEncoder = "Use UTF-8 strings directly (no byte-array encoding)",
+  TextDecoder = "Use UTF-8 strings directly",
   fetch = "Fetch URLs with the `webfetch` tool",
   setTimeout = "Use `await sleep(ms)` instead",
   setInterval = "Use a loop with `await sleep(ms)` instead",
@@ -979,6 +988,19 @@ local function mcp_library_hint(libs, code, err)
     end
   end
 
+  if err:find("ReferenceError:%s*'?lib'?%s+is not defined") then
+    for _, lib in ipairs(libs) do
+      local lib_name = lib.js_name
+      if code:match("%f[%w_$]lib%." .. lib_name .. "%f[^%w_$]") then
+        return string.format(
+          "\n\nHint: External libraries are bound directly as globals without a `lib.` prefix. Call `await %s.<function>({ ... })` instead of `lib.%s.<function>(...)`.",
+          lib_name,
+          lib_name
+        )
+      end
+    end
+  end
+
   if err:find("^parse error:") or err:find("SyntaxError", 1, true) or err:find("ReferenceError:", 1, true) then
     return ""
   end
@@ -1310,7 +1332,13 @@ local function file_access(tools, schemas, ctx)
       if err then
         return nil, err
       end
-      return maki.fs.read(maki.fs.abspath(path))
+      local abs = maki.fs.abspath(path)
+      local meta = maki.fs.metadata(abs)
+      if meta and meta.is_file and meta.size and meta.size > MAX_SYNC_READ_BYTES then
+        local shell = shell_hint(tools, "bash", "powershell")
+        return nil, string.format(SYNC_READ_TOO_LARGE_ERR, path, meta.size, MAX_SYNC_READ_MB, shell)
+      end
+      return maki.fs.read(abs)
     end
   end
   if tools.write then
@@ -1379,6 +1407,9 @@ local function completed_side_effects_note(calls)
 end
 
 local function pick_error_hint(libs, tools, code, err)
+  if err:find(OOM_SUBSTR, 1, true) then
+    return string.format(JS_OOM_HINT, opts.max_memory_mb, shell_hint(tools, "bash", "powershell"))
+  end
   local mcp_hint = mcp_library_hint(libs, code, err)
   if mcp_hint ~= "" then
     return mcp_hint

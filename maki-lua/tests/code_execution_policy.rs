@@ -2322,6 +2322,8 @@ fn non_mcp_errors_do_not_emit_mcp_hint(code: &str, expected_err: &str) {
 #[test_case::test_case("new URL('https://example.com');", "`URL`" ; "url")]
 #[test_case::test_case("new URLSearchParams('a=1');", "`URLSearchParams`" ; "url_search_params")]
 #[test_case::test_case("Buffer.from('hi');", "`Buffer`" ; "buffer")]
+#[test_case::test_case("new TextEncoder().encode('hi');", "`TextEncoder`" ; "text_encoder")]
+#[test_case::test_case("new TextDecoder().decode(new Uint8Array([65]));", "`TextDecoder`" ; "text_decoder")]
 #[test_case::test_case("await fetch('https://example.com');", "`fetch`" ; "fetch")]
 #[test_case::test_case("setTimeout(() => {}, 10);", "`setTimeout`" ; "set_timeout")]
 fn missing_web_global_emits_quickjs_hint(code: &str, expected_global: &str) {
@@ -3449,4 +3451,85 @@ fn gather_non_escape_grep_error_omits_escape_footer(bad_grep: &str) {
         !out.contains("JS/JSON string escaping"),
         "non-escape grep error must not append escaping footer: {out}"
     );
+}
+
+#[test]
+fn lib_prefix_reference_error_points_at_global_mcp_library() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, with_mcp(MCP_TOOL_QUALIFIED));
+
+    let err = exec_code(&reg, &ctx, "await lib.srv.fetch_issue({});")
+        .expect_err("lib. prefix must raise ReferenceError");
+    assert!(
+        err.contains("ReferenceError: lib is not defined"),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("without a `lib.` prefix") && err.contains("await srv.<function>"),
+        "expected global MCP guidance, got: {err}"
+    );
+}
+
+#[test]
+fn oom_emits_sandbox_memory_limit_hint() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(
+        &reg,
+        &ctx,
+        "const chunks = []; for (let i = 0; i < 80; i++) chunks.push('a'.repeat(1024 * 1024)); return chunks.length;",
+    )
+    .expect_err("excessive allocation must hit OOM");
+    assert!(err.contains("memory limit exceeded"), "got: {err}");
+    assert!(
+        err.contains("Sandbox memory limit exceeded (50 MB)"),
+        "expected OOM recovery hint, got: {err}"
+    );
+}
+
+#[test]
+fn sync_read_refuses_files_over_limit_with_hint() {
+    let (reg, host) = setup();
+    host.load_source(
+        "read_stub",
+        r#"
+        maki.api.register_tool({
+            name = "read",
+            description = "read stub",
+            audiences = { "main", "interpreter" },
+            schema = {
+                type = "object",
+                required = { "path" },
+                properties = {
+                    path = { type = "string" },
+                    offset = { type = "integer" },
+                    limit = { type = "integer" },
+                },
+            },
+            handler = function()
+                return { llm_output = "ok" }
+            end,
+        })
+        "#,
+    )
+    .expect("read stub should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    let huge = dir.path().join("huge.jsonl");
+    let f = fs::File::create(&huge).unwrap();
+    f.set_len(10 * 1024 * 1024 + 1).unwrap();
+
+    let err = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "path": huge.to_string_lossy() },
+            "code": "return fs.readFileSync(vars.path, 'utf8');",
+        }),
+    )
+    .expect_err("oversized fs.readFileSync must fail fast");
+    assert!(err.contains("10 MB limit"), "got: {err}");
+    assert!(err.contains("read({ offset, limit })"), "got: {err}");
 }
