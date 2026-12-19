@@ -98,11 +98,19 @@ const JS_BOOTSTRAP: &str = r#"
     if (calls.length === 1 && Array.isArray(calls[0])) {
       calls = calls[0];
     }
+    let badIndex = -1;
     for (let i = 0; i < calls.length; i++) {
-      const call = calls[i];
-      if (call == null || typeof call.then !== "function") {
-        throw new TypeError("gather() argument " + i + " is not a call");
+      if (typeof calls[i] === "function") {
+        badIndex = i;
+        break;
       }
+    }
+    if (badIndex !== -1) {
+      const pending = calls.filter((c) => c != null && typeof c.then === "function");
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+      }
+      throw new TypeError("gather() argument " + badIndex + " is a function; call it instead");
     }
     const settled = await Promise.allSettled(calls);
     return settled.map((entry) => {
@@ -1235,11 +1243,54 @@ mod tests {
     }
 
     #[test]
-    fn gather_rejects_a_value_that_is_not_a_call() {
-        let err = run_simple("await gather('not a call')").expect_err("a non-call must raise");
+    fn gather_passes_through_sync_values_alongside_calls() {
+        let caller: JsToolFn = Arc::new(|_| Box::pin(async { Ok(Value::String("ok".into())) }));
+        let res = run(
+            r#"await gather(probe({}), "sync-text", [true, false])"#,
+            JsRunConfig {
+                tool_names: vec!["probe".to_owned()],
+                call_tool: caller,
+                ..default_config()
+            },
+        )
+        .expect("gather should accept sync values alongside promises");
+        assert_eq!(res.output, Some(json!(["ok", "sync-text", [true, false]])));
+    }
+
+    #[test]
+    fn gather_rejects_uncalled_function_after_settling_pending() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let finished_cb = Arc::clone(&finished);
+        let caller: JsToolFn = Arc::new(move |_| {
+            let finished = Arc::clone(&finished_cb);
+            Box::pin(async move {
+                let (tx, rx) = futures_oneshot::channel();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = tx.send(());
+                });
+                let _ = rx.await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok(Value::String("done".into()))
+            })
+        });
+        let err = run(
+            r#"await gather(probe({}), probe)"#,
+            JsRunConfig {
+                tool_names: vec!["probe".to_owned()],
+                call_tool: caller,
+                ..default_config()
+            },
+        )
+        .expect_err("an uncalled function must raise");
         let msg = err.to_string();
-        assert!(msg.contains("is not a call"), "got: {msg}");
+        assert!(msg.contains("is a function"), "got: {msg}");
         assert!(!msg.contains("[ERROR]"), "got: {msg}");
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "pending sibling call must settle before throwing"
+        );
     }
 
     #[test]

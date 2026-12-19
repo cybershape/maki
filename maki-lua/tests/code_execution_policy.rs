@@ -714,13 +714,21 @@ fn fs_mkdir_follows_the_write_tool(shape: fn(&mut ToolContext), made: bool) {
     assert!(out.contains(&format!("return: {made}")), "got: {out}");
 }
 
-/// Only a failed tool call belongs in the results. The script's own mistake
-/// must stop the run instead of hiding as an `[ERROR]` entry.
+/// Only a failed tool call belongs in the results. Passing an uncalled
+/// function still stops the run instead of hiding as an `[ERROR]` entry, while
+/// synchronous values (such as `fs.existsSync` results) pass through like
+/// `Promise.allSettled`.
 #[test]
 fn gather_lets_script_errors_through() {
-    let err = run_code("await gather(interp_echo({ msg: 'hi' }), 'not a call')")
-        .expect_err("awaiting a non-call must raise");
+    let err = run_code("await gather(interp_echo({ msg: 'hi' }), interp_echo)")
+        .expect_err("passing an uncalled function must raise");
+    assert!(err.contains("is a function"), "got: {err}");
     assert!(!err.contains(ERROR_PREFIX), "got: {err}");
+
+    let out =
+        run_code("return await gather(interp_echo({ msg: 'hi' }), ['a', 'b'].map(() => true))")
+            .expect("sync values alongside tool calls should pass through");
+    assert!(out.contains(r#"["echo:hi",[true,true]]"#), "got: {out}");
 }
 
 /// `Promise.all` fails the whole script, so its error is the one place worth
