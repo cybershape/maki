@@ -667,7 +667,7 @@ impl TerminalGuard {
         ))
     }
 
-    pub(crate) fn init_for_task(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
+    pub(crate) fn init_for_task(max_log_bytes: u64) -> Result<(Self, Tui)> {
         let (mut guard, terminal) = Self::init(max_log_bytes)?;
         // The worker reports its outcome after leaving the UI and clears its own record.
         guard.clear_status_on_drop = false;

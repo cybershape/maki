@@ -10,16 +10,28 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `850810e6e70edec7bd6433c0eaa49c7a3adbe208`
-  - **Commit date**: `Sat Dec 19 00:28:25 2026 +0200`
+  - **Commit SHA**: `c9191d472e2b42f001b2ab1695d681a1fed8f871`
+  - **Commit date**: `Sun Dec 20 00:58:12 2026 +0200`
   - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `feat(task): redesign the live subagent card to read like the chat's tool rows`
+  - **Commit message**: `feat(task): show the newest steps of a subagent in order, 3 by default`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `850810e6`:
+> `upstream/main` has been synchronized through commit `c9191d47`:
+>
+> Two of the 11 commits after `850810e6` were cherry-picked (`3ec45b74`, `2c51cb76`) and three more (`ec45f09a`, `606a2c16`, `04504769`) were selectively applied for fork-compatible changes:
+>
+> - **Skipped**:
+>   - `8fc74934`, `15314d38`, `023dc257`, `fc79fe2e`, `3783bcf1`: Catalog and OpenCode provider refactorings (`maki-providers/src/providers/catalog.rs` and `opencode.rs` stay removed under this fork's Responses-only provider consolidation).
+>   - `606a2c16` (live card, `plugins/task`, `plugins/batch`, `Model::subagent_label`), `04504769` (live card parts), `c9191d47`: Live subagent card redesign and upstream `batch`/`task` status-board rewrites (`maki-lua/src/api/card.rs` stays skipped; this fork keeps forced-background codename `plugins/task/`, `after` dependency gating, custom `plugins/batch/`, and full `subagent.model` row annotations).
+> - **Conflict & selective resolutions**:
+>   - `3ec45b74` & `2c51cb76`: VS16 emoji `Vs16SafeBackend` workaround (`maki-ui/src/backend.rs`, `terminal.rs`, `present.rs`, `event_loop.rs`, `lib.rs`), keeping fork's `crate::terminal_image::resume()`, Windows `supports_kitty_keyboard()`, and `TerminalGuard::init_for_task` returning `Tui`.
+>   - `ec45f09a`: applied only the `ResolvedAuth::access_token` case-insensitive `Bearer` check and test in `maki-providers/src/providers/mod.rs` (keeping `#[allow(dead_code)]`; `xai/platform.rs` stays removed).
+>   - `606a2c16` & `04504769`: applied the `FRAME_BUDGET` (60 fps) event-paint cap in `maki-ui/src/event_loop.rs` and `maki-ui/src/repaint.rs` alongside the fork's resize debounce, and applied `Indicator::Moved(Option<(Instant, u64)>)`, `still_mark`, and `Cadence::SPINNER` for moved-row `spinner_lines` in `maki-ui/src/components/tool_display.rs` and `maki-ui/src/components/messages/mod.rs`.
+>
+> Previously, `upstream/main` was synchronized through commit `850810e6`:
 >
 > Fifteen of the 25 commits after `fb9969ae` were cherry-picked (`d2d839a9..aa016432`), followed by fork-compatibility test fixes:
 >

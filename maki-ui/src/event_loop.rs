@@ -92,7 +92,7 @@ use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
-use crate::repaint::{Dirty, IDLE_POLL};
+use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
@@ -1194,6 +1194,12 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        // Every streamed token of every subagent is an event, so painting per
+        // event would scale with how many of them stream. A frame owed sooner
+        // than `FRAME_BUDGET` after the last one waits out the rest, and the
+        // events meanwhile land in it. A keypress never waits.
+        let mut last_paint: Option<Instant> = None;
+        let mut input_owed = false;
         let result = loop {
             dirty |= self.tick();
             dirty |= self.check_resize_debounce();
@@ -1205,13 +1211,17 @@ impl<'t> EventLoop<'t> {
             for rt in &self.sessions {
                 rt.handles.publish_chat_settings(&rt.app);
             }
-            let should_paint = if self.is_resizing() {
-                false
-            } else {
-                dirty.take()
-            };
-            if should_paint && let Err(e) = self.paint() {
-                break Err(e);
+            let paint_in = last_paint.map_or(Duration::ZERO, |at| {
+                FRAME_BUDGET.saturating_sub(at.elapsed())
+            });
+            let should_paint =
+                !self.is_resizing() && (input_owed || paint_in.is_zero()) && dirty.take();
+            if should_paint {
+                if let Err(e) = self.paint() {
+                    break Err(e);
+                }
+                last_paint = Some(Instant::now());
+                input_owed = false;
             }
 
             if let Some(i) = self.sessions.iter().position(|rt| {
@@ -1238,16 +1248,22 @@ impl<'t> EventLoop<'t> {
             // makes a spinner cost 12 paints a second instead of 62.
             let cadence = self.sessions[self.focused].app.cadence();
             let mut timeout = cadence.frame().unwrap_or(IDLE_POLL);
+            if !self.is_resizing() && dirty != Dirty::NO {
+                timeout = timeout.min(paint_in);
+            }
             if let Some(ref debounce) = self.resize_debounce {
                 timeout = timeout.min(debounce.deadline.saturating_duration_since(Instant::now()));
             }
             match self.next_wake(timeout).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
-                Some(wake) => match self.handle_wake(wake) {
-                    Ok(d) => dirty |= d,
-                    Err(e) => break Err(e),
-                },
+                Some(wake) => {
+                    input_owed |= matches!(wake, Wake::Input(_));
+                    match self.handle_wake(wake) {
+                        Ok(d) => dirty |= d,
+                        Err(e) => break Err(e),
+                    }
+                }
                 // Only the clock moved, so motion alone owes the frame. The
                 // cadence is the one from before the sleep, so motion that
                 // just stopped still gets a last paint to clear itself off

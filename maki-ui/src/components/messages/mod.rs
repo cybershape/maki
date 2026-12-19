@@ -1987,11 +1987,19 @@ impl MessagesPanel {
                 .last()
                 .is_some_and(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if !g.sealed));
         let has_open_scope = self.has_open_scope();
+        let moved_spinner = self
+            .cache
+            .segments()
+            .iter()
+            .any(|seg| !seg.spinner_lines.is_empty());
         Cadence::any([
-            // A running tool draws a spinner. Its output arriving is data, and
-            // `tick` reports that separately.
+            // A running tool draws a spinner, and so may a moved row. Its
+            // output arriving is data, and `tick` reports that separately.
             Cadence::when(
-                self.in_progress_count() > 0 || compact_animating || has_open_scope,
+                self.in_progress_count() > 0
+                    || compact_animating
+                    || has_open_scope
+                    || moved_spinner,
                 Cadence::SPINNER,
             ),
             // A moved row's elapsed time only changes once a second, and it
