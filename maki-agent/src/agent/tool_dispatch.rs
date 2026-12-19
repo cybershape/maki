@@ -3193,15 +3193,9 @@ mod tests {
             ));
             Vec::new()
         });
-        process_tool_calls(
-            turn,
-            &mut RecentCalls::new(&[]),
-            &mut history,
-            &events,
-            &ctx,
-        )
-        .await
-        .unwrap();
+        process_tool_calls(turn, &mut RecentCalls::new(&[]), &mut history, &ctx)
+            .await
+            .unwrap();
         let results = &history.as_slice().last().unwrap().content;
         for id in [PROBE_TOOL, TASK_TOOL] {
             assert!(
@@ -3234,7 +3228,6 @@ mod tests {
             probe_turn(&["first", "second"]),
             &mut RecentCalls::new(&[]),
             &mut history,
-            &events,
             &ctx,
         )
         .await

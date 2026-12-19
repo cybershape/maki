@@ -10,16 +10,30 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `fb9969ae9d2214f92b01afb2b0e40c80c3e0a186`
-  - **Commit date**: `Fri Dec 18 00:51:37 2026 +0200`
+  - **Commit SHA**: `850810e6e70edec7bd6433c0eaa49c7a3adbe208`
+  - **Commit date**: `Sat Dec 19 00:28:25 2026 +0200`
   - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `update to 0.8.0`
+  - **Commit message**: `feat(task): redesign the live subagent card to read like the chat's tool rows`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `fb9969ae` (`v0.8.0`).
+> `upstream/main` has been synchronized through commit `850810e6`:
+>
+> Fifteen of the 25 commits after `fb9969ae` were cherry-picked (`d2d839a9..aa016432`), followed by fork-compatibility test fixes:
+>
+> - **Skipped**:
+>   - `acba3479`, `4d553fea`, `39b5bc15`, `a45ba2ad`, `ecbc636c`, `1e806e43`: Mistral provider updates (`plugins/mistral/` and its goldens stay removed under this fork's Responses-only provider consolidation).
+>   - `668bfe45`, `db0b7346`, `629d3c82`: Task checkpoint & resume (`plugins/task/` in this fork forces background execution without a `background` input, requires unique `name` codenames and `after` dependency gating, and supports `herdr-core` out-of-process subagents).
+>   - `850810e6`: Live subagent card redesign (`maki-lua/src/api/card.rs` and live subagent cards were previously skipped in `5c88ff34..4abb1592` and `b4dde114..0ea7d7bb`).
+> - **Conflict & fork-compatibility resolutions**:
+>   - `0229de93` (`a742dceb`): updated `docs_show_the_tested_examples` in `maki-lua/tests/compaction_plugin.rs` to check `[CHECKPOINT, ALWAYS_ON]`.
+>   - `7f7ebe1d` (`903416d6`): kept `Upstream::TaskTerminal` in `maki-lua/src/api/agent.rs`, adapted `maki-lua/tests/background_task.rs` headless tests to fork's `PluginHost::start`, codename `name`, and forced background (without `allow_background`/`background: false`), and kept `timing` instead of `provider` in `src/sdk_mode.rs` `TurnCompleteEvent` test.
+>   - `c857d627` (`bf28db71`) & `b54d0866` (`8541c33d`): kept `responses/default` with pricing in `testing::default_model()`, omitted `tool_search_model`, kept 5-arg `build_system_prompt` in `maki-agent/src/agent/instructions.rs`, preserved `for message in crate::types::tool_results(all_results)` and `closed_scope` cleanup in `maki-agent/src/agent/tool_dispatch.rs` while moving `event_tx` onto `ctx.event_tx`, and updated fork's `work_scope_rejects_direct_and_nested_tasks` and `directory_instructions_survive_scope_folding_and_restore` calls.
+>   - `aa016432` (`529abb74`): kept fork `Cargo.lock` and ran `cargo update -p wasmtime --precise 48.0.12`.
+>
+> Previously, `upstream/main` was synchronized through commit `fb9969ae` (`v0.8.0`):
 >
 > Nineteen of the 20 commits after `09dccb2d` were cherry-picked (`24c6741a..f05d1f4e`), followed by post-sync compatibility and generated-doc fixes:
 >

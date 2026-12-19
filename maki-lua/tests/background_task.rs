@@ -19,8 +19,8 @@ use maki_agent::tools::{
     BackgroundFor, DescriptionContext, ToolAudience, ToolFilter, ToolRegistry,
 };
 use maki_agent::{
-    AgentEvent, CallScope, CancelToken, Cutter, EndReason, Envelope, EventSender, PermissionsConfig,
-    SessionMailbox, TaskHome, ToolDoneEvent,
+    AgentEvent, CallScope, CancelToken, Cutter, EndReason, Envelope, EventSender,
+    PermissionsConfig, SessionMailbox, TaskHome, ToolDoneEvent,
 };
 use maki_config::{ProjectConfig, ToolOutputLines};
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime, wait_next};
@@ -783,7 +783,6 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     );
 }
 
-<<<<<<< HEAD
 const REPORT: &str = "the IOC list is stale, need a fresh source";
 const REPORT_QUEUED: &str = "Report queued for the parent agent.";
 const NO_PARENT_SESSION: &str = "no parent session to report to";

@@ -2483,7 +2483,7 @@ mod tests {
                 message: Message::user("task".into()),
                 usage: TokenUsage::default(),
                 model: String::new(),
-                provider: Default::default(),
+                timing: Default::default(),
                 cost: None,
                 subsidised_list_cost: None,
                 context_size: None,
