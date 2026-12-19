@@ -53,7 +53,7 @@ local JS_DESCRIPTION =
 Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
 Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
 `await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
-Always pass regexes with escapes or metacharacters, shell commands with quotes or variables, multiline text and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash. JSON decodes `\b` and `\t` before JS, even with String.raw.
+REQUIRED: pass regexes via `vars` (default `{}`) or `/regex/` literals (flags: `i`, `m`, `s`), and pass shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars`. In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
 Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.]]
 local JS_BATCH = "Prefer `batch` for independent calls when you need all results in full."
 local JS_NO_BATCH = "Use `await gather(...)` for independent calls."
@@ -61,9 +61,9 @@ local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the li
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
   [[External libraries are globals. Use `await lib.fn({ ... })` without import or require. Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
-local JS_GREP_EXAMPLE = [=[Example: list Rust and TypeScript files calling `render(`.
+local JS_GREP_EXAMPLE = [=[Example: find Rust definitions and callers of `render(`.
 ```json
-{"vars":{"dir":".","pat":"\\brender\\("},"code":"const hits = await gather(...['*.rs', '*.ts'].map(glob => grep({ pattern: vars.pat, path: vars.dir, glob }))); return hits.flatMap(s => s.split('\\n')).filter(line => line.endsWith('.rs:') || line.endsWith('.ts:') || line.startsWith('[ERROR]'));"}
+{"vars":{"dir":".","def_pat":"fn render\\(","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: vars.def_pat, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
 ```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
@@ -97,6 +97,28 @@ local BROWSE_DEAD_TAB_PATTERNS = {
 local BROWSE_UNCLOSED_STR_SUBSTR = "unexpected end of string"
 local BROWSE_EXECUTE_STACK_SUBSTR = "execute.js:"
 local GREP_TOOL_NAME = "grep"
+local GREP_WRAPPER = [[globalThis.grep = (raw => input => {
+  if (!input || typeof input !== "object") return raw(input);
+  let next = null;
+  for (const key of ["pattern", "exclude_lines"]) {
+    const val = input[key];
+    if (!(val instanceof RegExp)) continue;
+    let rustFlags = "";
+    for (const ch of val.flags) {
+      if (ch === "i" || ch === "m" || ch === "s") {
+        rustFlags += ch;
+      } else {
+        return Promise.reject(new Error("grep: unsupported RegExp flag '" + ch + "' (supported: i, m, s)"));
+      }
+    }
+    if (!next) next = Object.assign({}, input);
+    next[key] = (rustFlags ? "(?" + rustFlags + ")" : "") + val.source;
+  }
+  return raw(next || input);
+})(globalThis.grep);
+]]
+local GREP_ESCAPE_FOOTER =
+  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns via `vars` (JSON `\\\\`) or JS `/regex/` literals (flags: i, m, s) instead of inline JS strings."
 local INFER_TOOL_NAME = "infer"
 local INFER_WRAPPER = [[globalThis.infer = (raw => async input => {
   const value = await raw(input);
@@ -1092,7 +1114,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "JSON object exposed as `vars`; pass regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text here.",
+      description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
     },
     timeout = {
       type = "integer",
@@ -1229,7 +1251,7 @@ local function describe(dctx)
   if callable.grep then
     table.insert(
       parts,
-      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` and escape literals with `\`.]]
+      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` or JS `/regex/` literals (flags: `i`, `m`, `s`), and escape literal `()[]{}` with `\`.]]
     )
     local params = callable.grep.properties or {}
     if params.pattern and params.path and params.glob then
@@ -1467,6 +1489,7 @@ local function handler(input, ctx)
   end
 
   local tools, schemas = {}, {}
+  local grep_escape_error = false
   for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
     if t.source == "mcp" or bind:match(JS_IDENTIFIER) then
@@ -1525,7 +1548,11 @@ local function handler(input, ctx)
           settle(call_err ~= nil)
         end
         if call_err and name == GREP_TOOL_NAME then
-          call_err = call_err .. js_grep_quote_escape_hint(input.code, tool_input, call_err)
+          local quote_hint = js_grep_quote_escape_hint(input.code, tool_input, call_err)
+          if quote_hint ~= "" or call_err:find(GREP_CTRL_CHAR_SUBSTR, 1, true) then
+            grep_escape_error = true
+          end
+          call_err = call_err .. quote_hint
         end
         return out, call_err
       end
@@ -1533,6 +1560,9 @@ local function handler(input, ctx)
   end
 
   local preamble_parts = {}
+  if tools[GREP_TOOL_NAME] then
+    table.insert(preamble_parts, GREP_WRAPPER)
+  end
   if tools[INFER_TOOL_NAME] then
     table.insert(preamble_parts, INFER_WRAPPER)
   end
@@ -1647,6 +1677,9 @@ local function handler(input, ctx)
     end
   end
   view:finish()
+  if grep_escape_error then
+    llm_output = llm_output .. GREP_ESCAPE_FOOTER
+  end
 
   return { llm_output = llm_output, is_error = over_full_limit, body = buf, state = state }
 end

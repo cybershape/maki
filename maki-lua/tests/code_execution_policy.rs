@@ -425,26 +425,32 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
         serde_json::from_str(example.strip_suffix("\n```").unwrap()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     for file in ["lib.rs", "main.ts"] {
-        fs::write(dir.path().join(file), "render(); // marker\n").unwrap();
+        fs::write(
+            dir.path().join(file),
+            "fn render() {}\nrender(); // marker\n",
+        )
+        .unwrap();
     }
     fs::write(dir.path().join("other.rs"), "renders();\n").unwrap();
     input["vars"]["dir"] = serde_json::json!(dir.path());
     let ctx = shaped_ctx(&reg, |ctx| ctx.audience = ToolAudience::RESEARCH_SUB);
     let out = run_tool(&reg, &ctx, CODE_EXECUTION, input).unwrap();
-    assert!(out.contains("lib.rs") && out.contains("main.ts"), "{out}");
+    assert!(out.contains("lib.rs") && !out.contains("main.ts"), "{out}");
     assert!(
-        !out.contains("marker") && !out.contains("other.rs"),
+        out.contains("fn render()") && !out.contains("other.rs"),
         "{out}"
     );
-    let pat = desc
+    let vars = desc
         .split_once("```json\n")
         .and_then(|(_, rest)| rest.split_once("\n```"))
         .and_then(|(raw, _)| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .and_then(|v| v["vars"]["pat"].as_str().map(str::to_owned))
+        .map(|v| v["vars"].clone())
         .unwrap();
+    let def_pat = vars["def_pat"].as_str().unwrap();
+    let caller_pat = vars["caller_pat"].as_str().unwrap();
     assert!(
-        pat.contains(r"\b") && pat.contains(r"\("),
-        "inline example should demonstrate both word boundary and escaped delimiter: {pat}"
+        def_pat.contains(r"\(") && caller_pat.contains(r"\b") && caller_pat.contains(r"\("),
+        "inline example should demonstrate both word boundary and escaped delimiter: {vars}"
     );
 }
 
@@ -3338,5 +3344,101 @@ fn script_error_caps_side_effect_path_list() {
             "Completed before error (already applied): edit x8 (f1, f2, f3, f4, f5, f6, +2 more)"
         ),
         "expected capped path list: {err}"
+    );
+}
+
+#[test]
+fn grep_accepts_js_regexp_literals_and_supported_flags() {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("sample.rs"),
+        "fn render(x: i32) {}\nRENDER(1);\n// test(skip)\nsrc/main\n",
+    )
+    .unwrap();
+    let dir_json = serde_json::to_string(&dir.path().to_string_lossy()).unwrap();
+
+    let code = format!(
+        "const [defs, ci, slash, filtered] = await gather(\
+            grep({{ pattern: /\\bfn render\\(/, path: {dir_json} }}),\
+            grep({{ pattern: /render\\(/i, path: {dir_json} }}),\
+            grep({{ pattern: /src\\/main/, path: {dir_json} }}),\
+            grep({{ pattern: /\\(/, exclude_lines: /test\\(/, path: {dir_json} }})\
+        );\
+        return {{ defs, ci, slash, filtered }};"
+    );
+    let out = exec_code(&reg, &ctx, &code).expect("RegExp literals should work in grep");
+    assert!(out.contains("fn render(x: i32)"), "defs: {out}");
+    assert!(out.contains("RENDER(1);"), "case-insensitive flag: {out}");
+    assert!(out.contains("src/main"), "escaped slash: {out}");
+    assert!(!out.contains("test(skip)"), "exclude_lines RegExp: {out}");
+
+    let bad = exec_code(
+        &reg,
+        &ctx,
+        &format!("return await grep({{ pattern: /render/g, path: {dir_json} }});"),
+    )
+    .expect_err("unsupported RegExp flag must fail explicitly");
+    assert!(
+        bad.contains("unsupported RegExp flag 'g'"),
+        "expected unsupported flag error, got: {bad}"
+    );
+}
+
+#[test_case::test_case(r#"grep({ pattern: 'fn render\(', path: vars.dir })"# ; "stripped_paren")]
+#[test_case::test_case(r#"grep({ pattern: '\brender\b', path: vars.dir })"# ; "decoded_backspace")]
+fn gather_swallowed_grep_escape_error_appends_footer_even_when_filtered(bad_grep: &str) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ok.rs"), "fn render() {}\n").unwrap();
+
+    let out = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "dir": dir.path().to_string_lossy() },
+            "code": format!(
+                "await gather({bad_grep}, interp_echo({{ msg: 'ok' }})); return 'filtered';"
+            ),
+        }),
+    )
+    .expect("gather catches child error");
+    assert!(out.contains("filtered"), "got: {out}");
+    assert!(
+        out.contains("Note: A nested `grep` failed due to JS/JSON string escaping."),
+        "expected escape footer even when script hides [ERROR]: {out}"
+    );
+}
+
+#[test_case::test_case(r#"grep({ path: vars.dir })"# ; "missing_required_pattern")]
+#[test_case::test_case(r#"grep({ pattern: 'foo(', path: vars.dir })"# ; "plain_unbalanced_paren")]
+fn gather_non_escape_grep_error_omits_escape_footer(bad_grep: &str) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "dir": dir.path().to_string_lossy() },
+            "code": format!("const [res] = await gather({bad_grep}); return res;"),
+        }),
+    )
+    .expect("gather catches child error");
+    assert!(out.contains("[ERROR]"), "got: {out}");
+    assert!(
+        !out.contains("JS/JSON string escaping"),
+        "non-escape grep error must not append escaping footer: {out}"
     );
 }
