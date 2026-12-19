@@ -606,6 +606,8 @@ fn run_on_file(
 #[test_case::test_case("const text = fs.readFileSync(path);\nfs.writeFileSync(path, text.toUpperCase());", "HELLO\n" ; "read_then_write")]
 #[test_case::test_case("fs.appendFileSync(path, 'world\\n');\nfs.appendFileSync(path, '!');", "hello\nworld\n!" ; "append")]
 #[test_case::test_case("const text = fs.readFileSync(path, 'utf-8');\nfs.writeFileSync(path, text.toUpperCase(), 'UTF-8');", "HELLO\n" ; "utf8_encoding_spellings")]
+#[test_case::test_case("fs.writeFileSync(path, 'x');", "x" ; "write_is_exact")]
+#[test_case::test_case("await write({path, content: 'x'});", "x" ; "write_tool_call_is_exact")]
 fn fs_reads_and_writes_through_the_file_tools(code: &str, expected: &str) {
     let (out, content) = run_on_file(code, NO_POLICY, |_| {}, &[]);
     out.expect("fs must be served");
