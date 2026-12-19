@@ -1246,11 +1246,15 @@ impl<'t> EventLoop<'t> {
 
             // Sleeping a whole frame instead of a fraction of one is what
             // makes a spinner cost 12 paints a second instead of 62.
+            // A frame owed but held back sleeps until it may paint. Waking for
+            // the cadence first only spins: a stale clock asks for zero until
+            // a paint redraws it.
             let cadence = self.sessions[self.focused].app.cadence();
-            let mut timeout = cadence.frame().unwrap_or(IDLE_POLL);
-            if !self.is_resizing() && dirty != Dirty::NO {
-                timeout = timeout.min(paint_in);
-            }
+            let mut timeout = if !self.is_resizing() && dirty != Dirty::NO {
+                paint_in
+            } else {
+                cadence.frame().unwrap_or(IDLE_POLL)
+            };
             if let Some(ref debounce) = self.resize_debounce {
                 timeout = timeout.min(debounce.deadline.saturating_duration_since(Instant::now()));
             }
