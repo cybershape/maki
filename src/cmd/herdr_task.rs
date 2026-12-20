@@ -18,6 +18,7 @@ use maki_config::ProjectConfig;
 use maki_config::project::ProjectGrant;
 use maki_lua::herdr::{self, Core};
 use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
+use maki_providers::models_cache::cached_model_specs;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, Timeouts, provider};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredThinking;
@@ -151,6 +152,7 @@ async fn execute(
         .with_parent_permissions(delegation.parent_permissions),
     );
     let policy = Arc::new(config.provider.model_policy.clone());
+    let _ = cached_model_specs(&policy);
     let timeouts = Timeouts::from(&config.provider);
     let mut model = Model::from_spec_with_policy(&model_spec, &policy).await?;
     let provider = provider::from_model_async(&mut model, timeouts).await?;
