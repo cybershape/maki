@@ -10132,3 +10132,18 @@ fn index_normalizes_relative_and_tilde_paths_via_abspath() {
         "index should report expanded path from abspath, got: {tilde_err}"
     );
 }
+
+/// Timers wait for the UI, and a headless host never gets one.
+#[test]
+fn a_timer_fires_on_a_headless_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let fired = dir.path().join("fired");
+    let host = PluginHost::start(fresh_registry(), Interaction::None, true).unwrap();
+    host.load_source(
+        "headless_timer",
+        &format!(r#"maki.defer_fn(function() maki.fs.write({fired:?}, "") end, 0)"#),
+    )
+    .unwrap();
+
+    poll_until("the timer never fired", || fired.exists().then_some(()));
+}
