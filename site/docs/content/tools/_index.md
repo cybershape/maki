@@ -18,7 +18,7 @@ Maki ships with 29 built-in tools in this reference (28 on by default, 1 opt-in 
 Run a bash command in the session directory by default.
 - Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
 - Use dedicated file tools. Do not use shell output to communicate with the user.
-- Output beyond 2000 lines or 50KB is saved to the indicated log. Interactive prompts fail immediately.
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs with the read tool, not bash. Interactive prompts fail immediately.
 
 **Permission:** `run`
 

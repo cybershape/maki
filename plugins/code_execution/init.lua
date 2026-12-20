@@ -61,9 +61,9 @@ local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the li
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
   [[External libraries are pre-bound globals. Call `await <library>.<fn>({ ... })` directly (no `import`, `require`, or `lib.` prefix). Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
-local JS_GREP_EXAMPLE = [=[Example: find Rust definitions and callers of `render(`.
+local JS_GREP_EXAMPLE = [=[Example (`grep` with `/regex/` literal or `vars`):
 ```json
-{"vars":{"dir":".","def_pat":"fn render\\(","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: vars.def_pat, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
+{"vars":{"dir":".","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: /fn render\\(/, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
 ```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
@@ -774,11 +774,11 @@ local function js_grep_quote_escape_hint(code, tool_input, call_err)
     if stripped and decoded == target then
       if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
         matched_note =
-          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) instead."
+          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) or a `/regex/` literal instead."
       else
         local q = string.char(quote_b)
         matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) instead.',
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) or a `/regex/` literal instead.',
           q,
           raw,
           q,
@@ -1240,6 +1240,16 @@ local function describe(dctx)
     end
   end
   local parts = { JS_DESCRIPTION, offered.batch and JS_BATCH or JS_NO_BATCH, fs_description(callable) }
+  if callable.grep then
+    table.insert(
+      parts,
+      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via JS `/regex/` literals (flags: `i`, `m`, `s`) or `vars`, and escape literal `()[]{}` with `\`.]]
+    )
+    local params = callable.grep.properties or {}
+    if params.pattern and params.path and params.glob then
+      table.insert(parts, JS_GREP_EXAMPLE)
+    end
+  end
   if #signatures > 0 then
     table.insert(parts, "Available tools:")
     table.insert(parts, table.concat(signatures, "\n"))
@@ -1268,16 +1278,6 @@ local function describe(dctx)
     end
     if offered.library_help then
       table.insert(parts, "Always inspect unfamiliar functions with `library_help` before calling them.")
-    end
-  end
-  if callable.grep then
-    table.insert(
-      parts,
-      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` or JS `/regex/` literals (flags: `i`, `m`, `s`), and escape literal `()[]{}` with `\`.]]
-    )
-    local params = callable.grep.properties or {}
-    if params.pattern and params.path and params.glob then
-      table.insert(parts, JS_GREP_EXAMPLE)
     end
   end
   return table.concat(parts, "\n")

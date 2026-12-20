@@ -39,6 +39,7 @@ local FULL_OUTPUT_LINE = "Full output: %s"
 -- The lines the reply dropped sit in the log with their original numbering,
 -- so one `read` from this offset recovers them.
 local READ_GAP = "Lines %d-%d were cut. Read them with the read tool: offset=%d."
+local READ_LOG_HINT = "Inspect the log with the read tool, not bash."
 local EXPIRE_BACKGROUND = { expire = "background" }
 local HEADER_LINES = 1
 -- A shell command a file tool does the same job as: only with these flags,
@@ -280,7 +281,7 @@ local function receipt(tail, path, max_bytes)
   local text, count = bash_log.tail_text(tail, RECEIPT_TAIL_LINES)
   local progress = FULL_OUTPUT_LINE:format(path)
   if count == 0 then
-    return "Running in the background. No output yet.\n" .. progress
+    return "Running in the background. No output yet. Wait for completion or inspect with the read tool.\n" .. progress
   end
   local heading = count == 1 and "Last line:" or ("Last %d lines:"):format(count)
   local shown = output_limits.cut_middle(text, RECEIPT_TAIL_LINES, max_bytes)
@@ -552,7 +553,7 @@ end
 local description = [[Run a bash command in the session directory by default.
 - Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
 - Use dedicated file tools. Do not use shell output to communicate with the user.
-- Output beyond 2000 lines or 50KB is saved to the indicated log. Interactive prompts fail immediately.]]
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs with the read tool, not bash. Interactive prompts fail immediately.]]
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
@@ -828,13 +829,22 @@ maki.api.register_tool({
     -- The view ends on the log line the reply ends on: the UI repeats an
     -- error reply under a view that lacks the reply's last line.
     local function reply_text(llm_output)
+      local had_gap = false
       if log and collected and not log.broken and not log.rotated_path then
         local first, last = collected:gap()
         if first then
           llm_output = llm_output .. "\n" .. READ_GAP:format(first, last, first)
+          had_gap = true
         end
       end
       if log then
+        if
+          not had_gap
+          and not collected
+          and (bash_log.tail_dropped(tail) > 0 or llm_output:find("[truncated ", 1, true))
+        then
+          llm_output = llm_output .. "\n" .. READ_LOG_HINT
+        end
         local log_line = FULL_OUTPUT_LINE:format(log.path)
         view:append({ { log_line, "dim" } })
         llm_output = llm_output .. "\n" .. log_line

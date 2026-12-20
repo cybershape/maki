@@ -65,6 +65,7 @@ const DESCRIPTION: &str = "Check the build";
 const FINISHED_LATE: &str = "finished-late";
 // Mirrors of the runtime's wording.
 const MOVED_AS_ASKED: &str = "Started in the background as asked";
+const READ_LOG_HINT: &str = "Inspect the log with the read tool, not bash.";
 const EARLIER_IN_LOG: &str = "earlier lines are in the full output log";
 const EARLIER_DROPPED: &str = "earlier lines dropped]";
 const TRUNCATED: &str = "[truncated ";
@@ -372,6 +373,7 @@ fn memory_stays_bounded_while_the_log_keeps_everything() {
     let total_lines = EARLY_LINES + 1 + LATE_LINES;
     let marker = format!("[{} {EARLIER_IN_LOG}]", total_lines - TAIL_LINES);
     assert!(notice.contains(&marker), "{notice}");
+    assert!(notice.contains(READ_LOG_HINT), "{notice}");
     let log = run.log();
     assert_eq!(log.lines().count(), total_lines);
     assert!(log.starts_with("early-1\n") && log.ends_with("late-300\n"));

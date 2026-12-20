@@ -420,9 +420,12 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
     assert!(desc.contains("Prefer `batch`"), "{desc}");
     assert!(desc.contains("- grep({"), "{desc}");
     assert_eq!(desc.matches("```json").count(), 1, "{desc}");
-    let (_, example) = desc.split_once("```json\n").unwrap();
-    let mut input: serde_json::Value =
-        serde_json::from_str(example.strip_suffix("\n```").unwrap()).unwrap();
+    let example = desc
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map(|(raw, _)| raw)
+        .unwrap();
+    let mut input: serde_json::Value = serde_json::from_str(example).unwrap();
     let dir = tempfile::tempdir().unwrap();
     for file in ["lib.rs", "main.ts"] {
         fs::write(
@@ -434,23 +437,17 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
     fs::write(dir.path().join("other.rs"), "renders();\n").unwrap();
     input["vars"]["dir"] = serde_json::json!(dir.path());
     let ctx = shaped_ctx(&reg, |ctx| ctx.audience = ToolAudience::RESEARCH_SUB);
-    let out = run_tool(&reg, &ctx, CODE_EXECUTION, input).unwrap();
+    let out = run_tool(&reg, &ctx, CODE_EXECUTION, input.clone()).unwrap();
     assert!(out.contains("lib.rs") && !out.contains("main.ts"), "{out}");
     assert!(
         out.contains("fn render()") && !out.contains("other.rs"),
         "{out}"
     );
-    let vars = desc
-        .split_once("```json\n")
-        .and_then(|(_, rest)| rest.split_once("\n```"))
-        .and_then(|(raw, _)| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .map(|v| v["vars"].clone())
-        .unwrap();
-    let def_pat = vars["def_pat"].as_str().unwrap();
-    let caller_pat = vars["caller_pat"].as_str().unwrap();
+    let code = input["code"].as_str().unwrap();
+    let caller_pat = input["vars"]["caller_pat"].as_str().unwrap();
     assert!(
-        def_pat.contains(r"\(") && caller_pat.contains(r"\b") && caller_pat.contains(r"\("),
-        "inline example should demonstrate both word boundary and escaped delimiter: {vars}"
+        code.contains(r"/fn render\(/") && caller_pat.contains(r"\b") && caller_pat.contains(r"\("),
+        "inline example should demonstrate both /regex/ literal and vars with word boundary and escaped delimiter: {input}"
     );
 }
 
