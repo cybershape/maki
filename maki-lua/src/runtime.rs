@@ -229,8 +229,9 @@ const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
 const STOP_TOOL: &str = "task_stop";
-const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
-     continue other work or end your turn. Stop it with task_stop if no longer needed.";
+const RECEIPT_TAIL: &str = "Its result arrives as a message in a later turn, so ending your \
+     turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. \
+     Stop it with task_stop if no longer needed.";
 const RECEIPT_WITHOUT_STOP: &str = "Its result arrives as a message that wakes you. Do not \
      poll or sleep for it: continue other work or end your turn.";
 
