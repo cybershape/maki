@@ -36,6 +36,7 @@ use maki_storage::sessions::Effort;
 
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
+const CONTENT_FILTER_REASON: &str = "content_filter";
 const PREVIOUS_RESPONSE_ID: &str = "previous_response_id";
 const PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
@@ -1572,7 +1573,7 @@ async fn parse_response(
                             StopReason::ToolUse
                         }
                     }
-                    "incomplete" => StopReason::MaxTokens,
+                    "incomplete" => incomplete_reason(&parsed),
                     _ => StopReason::EndTurn,
                 });
                 break;
@@ -1582,7 +1583,7 @@ async fn parse_response(
                 if let Some(parsed_usage) = parse_usage(&parsed) {
                     usage = parsed_usage;
                 }
-                stop_reason = Some(StopReason::MaxTokens);
+                stop_reason = Some(incomplete_reason(&parsed));
                 break;
             }
 
@@ -1639,6 +1640,13 @@ async fn parse_response(
         },
         completed_id,
     ))
+}
+
+fn incomplete_reason(event: &Value) -> StopReason {
+    match event["response"]["incomplete_details"]["reason"].as_str() {
+        Some(CONTENT_FILTER_REASON) => StopReason::Refusal,
+        _ => StopReason::MaxTokens,
+    }
 }
 
 /// The usage a `response.completed` or `response.incomplete` event carries.
@@ -1747,6 +1755,20 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let result = parse_sse(sse_body(sse.as_bytes()), &tx).await;
         (result, iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    #[tokio::test]
+    async fn parse_sse_content_filter_is_a_refusal() {
+        let sse = sse_event(
+            "response.incomplete",
+            &json!({"response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": CONTENT_FILTER_REASON},
+            }}),
+        );
+
+        let (resp, _) = run_sse(&sse).await;
+        assert_eq!(resp.unwrap().stop_reason, Some(StopReason::Refusal));
     }
 
     const COPILOT_NANO_AIU: u64 = 375_000;

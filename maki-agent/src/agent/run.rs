@@ -57,9 +57,6 @@ const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty r
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
-/// A reply that never arrived leaves no trace the model can see, so it is told
-/// once and asked to send it again. A second miss is the provider, not the
-/// model, and asking again only repeats the wait.
 const MAX_UNDELIVERED: u32 = 1;
 const UNDELIVERED_NOTE: &str =
     "The previous reply never arrived. Asking the model to send it again.";
@@ -69,6 +66,7 @@ const SPLIT_TOOL_PROMPT: &str = "No tool calls from this reply ran. Continue fro
 const REPETITION_NOTE: &str =
     "The previous reply entered a repetition loop. Asking the model to retry concisely.";
 const REPETITION_PROMPT: &str = "Your previous reply degenerated into a repetition loop and was interrupted; nothing from it was kept or executed. Continue from the last completed step concisely without repeating yourself.";
+const REFUSAL_NOTICE: &str = "The model declined to answer. It will likely decline again while that message is in the conversation: rewind to before it (Esc Esc) or switch models.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
@@ -858,7 +856,9 @@ impl<'h> Agent<'h> {
             return Err(no_frame());
         };
         let StreamedResponse {
-            response, timing, ..
+            mut response,
+            timing,
+            ..
         } = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
@@ -924,12 +924,18 @@ impl<'h> Agent<'h> {
         self.num_turns += 1;
         self.note_input_transformations(&response.input_transformations);
 
+        let stop_reason = response.stop_reason;
+        let refused = stop_reason == Some(StopReason::Refusal);
+        if refused {
+            // What came before the refusal is void, and a tool call in it
+            // must not run.
+            response.message.content.clear();
+        }
         let has_tools = response.message.has_tool_calls();
         let has_text = response.message.first_text_content().is_some();
         if has_tools || has_text {
             self.undelivered = 0;
         }
-        let stop_reason = response.stop_reason;
         info!(
             input_tokens = response.usage.input,
             output_tokens = response.usage.output,
@@ -969,7 +975,13 @@ impl<'h> Agent<'h> {
                     .append(&self.history.as_slice()[history_len_before..]);
             }
         } else {
-            if has_text {
+            if refused {
+                warn!(model = %self.model.id, self.num_turns, "model refused to answer");
+                self.history.push(Message::empty_marker());
+                self.event_tx.send(AgentEvent::Notice {
+                    text: REFUSAL_NOTICE.into(),
+                })?;
+            } else if has_text {
                 self.history.push(response.message);
             } else if self.recover_stalled_turn()? {
                 return Ok(TurnOutcome::Continue);
@@ -1008,7 +1020,8 @@ impl<'h> Agent<'h> {
             return Ok(TurnOutcome::Continue);
         }
         let reason = stop_reason.into();
-        if self.keep_going(reason).await? {
+        // Asking again only buys the same refusal at full prompt price.
+        if !refused && self.keep_going(reason).await? {
             return Ok(TurnOutcome::Continue);
         }
         Ok(TurnOutcome::Done(reason))
@@ -5887,6 +5900,50 @@ mod tests {
         assert_eq!(notice.first_text_content(), Some(NOTICE_BODY));
     }
 
+    #[test_case(empty_response()                   ; "empty")]
+    #[test_case(text_response(StopReason::EndTurn) ; "partial_text")]
+    #[test_case(tool_call_response("glob", "t2")   ; "tool_call")]
+    #[tokio::test]
+    async fn refusal_after_tools_ends_the_run_and_drops_the_reply(partial: StreamResponse) {
+        let refusal = StreamResponse {
+            stop_reason: Some(StopReason::Refusal),
+            ..partial
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![tool_call_response("glob", "t1"), refusal]),
+            &mut history,
+        );
+        let _ = agent.run(default_input()).await;
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        assert!(!has_event(&events, |e| matches!(e, AgentEvent::Nudge)));
+        assert!(!has_event(
+            &events,
+            |e| matches!(e, AgentEvent::ToolDone(done) if done.id == "t2")
+        ));
+        assert!(has_event(
+            &events,
+            |e| matches!(e, AgentEvent::Notice { text } if text == REFUSAL_NOTICE)
+        ));
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::Done {
+                num_turns: 2,
+                reason: DoneReason::EndTurn,
+                ..
+            }
+        )));
+        assert_eq!(
+            history.as_slice().last().unwrap().content,
+            Message::empty_marker().content
+        );
+    }
+
+    /// Pins the regression where a stale nudge counter made a follow-up
+    /// "continue" end instantly: the budget lives in the history tail, and
+    /// the new user message breaks the streak.
     #[tokio::test]
     async fn nudge_budget_resets_on_new_run() {
         let responses = [tool_call_response("glob", "t1")]
