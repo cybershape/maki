@@ -10,16 +10,29 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `c9191d472e2b42f001b2ab1695d681a1fed8f871`
-  - **Commit date**: `Sun Dec 20 00:58:12 2026 +0200`
+  - **Commit SHA**: `942eb56e125e01dc3874febb4b5ee8beb671770d`
+  - **Commit date**: `Mon Dec 21 00:37:17 2026 +0200`
   - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `feat(task): show the newest steps of a subagent in order, 3 by default`
+  - **Commit message**: `fix(task): wrap a grapheme wider than a card row instead of looping forever`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `c9191d47`:
+> `upstream/main` has been synchronized through commit `942eb56e`:
+>
+> Five of the 11 commits after `c9191d47` were cherry-picked (`5befed4e`, `324b1095`, `e44e2381`, `d9624d15`, `fec6d977`) and one (`b4925ec0`) was selectively applied for fork-compatible changes:
+>
+> - **Skipped**:
+>   - `e1616856`, `38799192`, `a75cadb2`: Upstream `plugins/task/init.lua` and `maki-lua/tests/task_policy.rs` checkpoint/resume fixes (this fork forces background execution on `task` without checkpoint/resume and uses its own `result_body` restore).
+>   - `b8cb9a43`: Upstream folding `plugins/batch/init.lua` child `open` state persistence (this fork keeps its own `plugins/batch/init.lua` without child folding/open state).
+>   - `b4925ec0` (live card parts, `card_header`, `reveal:` typewriter spans, `sess:click_view`, `plugins/task`, `plugins/batch` child rules) and `942eb56e` (`maki-lua/src/api/card.rs`): Live subagent card clickable log and wide-grapheme wrap fix (`maki-lua/src/api/card.rs` stays skipped).
+> - **Conflict & selective resolutions**:
+>   - `5befed4e` & `324b1095` (`maki-ui/src/event_loop.rs`): kept the fork's `is_resizing()` / `resize_debounce` check alongside the `paint_in` wait and `dirty |= self.handle_wake(wake)?` inside `drain_channels`.
+>   - `fec6d977` (`maki-lua/src/runtime.rs`): updated `RECEIPT_TAIL` while keeping `STOP_TOOL` and `RECEIPT_WITHOUT_STOP`.
+>   - `b4925ec0`: selectively applied the non-card tool annotations (`EXIT_ANNOTATION` in `plugins/bash/init.lua`, `diff_stat` and `fuzzy_replace.replace` match count in `plugins/edit/edit_helpers.lua`, `plugins/edit/init.lua`, and `plugins/lib/maki/fuzzy_replace.lua`, file count annotation in `plugins/glob/init.lua`, and `TIMED_OUT_ANNOTATION` in `plugins/lib/maki/partial.lua`), plus `ToolView` `footer` support in `plugins/lib/maki/tool_view.lua` and `plugins/lib/tests/spec.lua`, and regenerated `site/docs/content/{lua-api,plugins}/_index.md` via `just gen-docs`.
+>
+> Previously, `upstream/main` was synchronized through commit `c9191d47`:
 >
 > Two of the 11 commits after `850810e6` were cherry-picked (`3ec45b74`, `2c51cb76`) and three more (`ec45f09a`, `606a2c16`, `04504769`) were selectively applied for fork-compatible changes:
 >

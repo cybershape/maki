@@ -41,6 +41,7 @@ local FULL_OUTPUT_LINE = "Full output: %s"
 local READ_GAP = "Lines %d-%d were cut. Read them with the read tool: offset=%d."
 local READ_LOG_HINT = "Inspect the log with the read tool, not bash."
 local EXPIRE_BACKGROUND = { expire = "background" }
+local EXIT_ANNOTATION = "exit %d"
 local HEADER_LINES = 1
 -- A shell command a file tool does the same job as: only with these flags,
 -- never past `reject`, and only with `require` when it has one. Anything
@@ -904,7 +905,12 @@ maki.api.register_tool({
       local reply = reply_text(llm_output)
       view:finish()
 
-      ctx:finish({ llm_output = reply, is_error = is_error, body = buf })
+      ctx:finish({
+        llm_output = reply,
+        is_error = is_error,
+        body = buf,
+        annotation = exit_code ~= 0 and EXIT_ANNOTATION:format(exit_code) or nil,
+      })
     end
 
     view:append({ { "Waiting for output...", "dim" } })

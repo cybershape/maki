@@ -9820,7 +9820,8 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- one of the error constants above. The third result is true when the
 -- replaced span was matched by `context_aware`, the only fallback that
 -- forgives differing lines, so callers can warn about an edit made
--- against a file the model no longer saw correctly.
+-- against a file the model no longer saw correctly. The fourth is how many
+-- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
@@ -10237,9 +10238,10 @@ function ToolView.line_nr_fmt(max_line_nr: number): string
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
 -- max_line_bytes (optional) per-line byte cap, max_header_lines (optional)
--- header line cap while collapsed; a click expands the header too. Lines are
--- stored already cut, so a run of huge lines costs no more than short ones
--- while kept for expansion.
+-- header line cap while collapsed; a click expands the header too, footer
+-- (optional) lines shown last, folded or not. Lines are stored already cut,
+-- so a run of huge lines costs no more than short ones while kept for
+-- expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
