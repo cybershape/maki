@@ -2616,7 +2616,67 @@ fn output_past_the_budget_names_the_log_and_the_read_offset() {
 
 const GATHER_BRACKET_HINT_SUBSTR: &str =
     "`gather(...)` takes comma-separated arguments closed with `)`, not `])`";
+const GATHER_UNCLOSED_HINT_SUBSTR: &str =
+    "`gather(...)` is missing a closing `)` before the end of the script.";
+const REGEX_FLAGS_HINT_SUBSTR: &str =
+    "Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early.";
 const OBJECT_KEY_HINT_SUBSTR: &str = "Never pass bare positional values inside `{ ... }`.";
+
+#[test_case::test_case(
+    "return await gather(interp_echo({ msg: 'a' }), interp_echo({ msg: 'b' })",
+    true
+    ; "single_line_return_gather_unclosed"
+)]
+#[test_case::test_case(
+    "return await gather(\n  interp_echo({ msg: 'a' }),\n  interp_echo({ msg: 'b' })\n",
+    true
+    ; "multiline_return_gather_unclosed"
+)]
+#[test_case::test_case(
+    "return { msg: 'a' ",
+    false
+    ; "unclosed_object_is_not_misattributed_to_gather"
+)]
+#[test_case::test_case(
+    "return await gather(interp_echo({ msg: 'a' }), interp_echo({ msg: 'b' }))",
+    false
+    ; "closed_return_gather_succeeds"
+)]
+fn gather_unclosed_paren_syntax_hint(code: &str, expect_hint: bool) {
+    let res = run_code(code);
+    if !expect_hint && res.is_ok() {
+        return;
+    }
+    let err = res.expect_err("broken syntax must fail");
+    assert_eq!(
+        err.contains(GATHER_UNCLOSED_HINT_SUBSTR),
+        expect_hint,
+        "unexpected unclosed gather hint state for {code:?}: {err}"
+    );
+}
+
+#[test_case::test_case(
+    "const p = /ACP session/load/;\nreturn String(p);",
+    true
+    ; "unescaped_slash_in_regex_literal"
+)]
+#[test_case::test_case(
+    r"const p = /ACP session\/load/; return String(p);",
+    false
+    ; "escaped_slash_in_regex_literal_succeeds"
+)]
+fn invalid_regex_flags_syntax_hint(code: &str, expect_hint: bool) {
+    let res = run_code(code);
+    if !expect_hint && res.is_ok() {
+        return;
+    }
+    let err = res.expect_err("invalid regex flags must fail");
+    assert_eq!(
+        err.contains(REGEX_FLAGS_HINT_SUBSTR),
+        expect_hint,
+        "unexpected regex flags hint state for {code:?}: {err}"
+    );
+}
 
 #[test_case::test_case(
     "const out = await gather(interp_echo({ msg: 'a' }), interp_echo({ msg: 'b' })]);",

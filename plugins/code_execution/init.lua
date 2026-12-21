@@ -72,6 +72,10 @@ local JS_OBJECT_KEY_HINT =
   '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
 local JS_GATHER_BRACKET_HINT =
   "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
+local JS_GATHER_UNCLOSED_HINT =
+  "\n\nHint: `gather(...)` is missing a closing `)` before the end of the script."
+local JS_REGEX_FLAGS_HINT =
+  "\n\nHint: Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Escape literal slashes as `\\/` (e.g. `/foo\\/bar/`), or pass the pattern via `vars`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_TEMPLATE_INTERP_HINT =
@@ -240,9 +244,19 @@ local function js_error_location(code, err)
     end
   end
   push_line(line_nr)
-  -- Top-level `return` triggers an async IIFE wrapper `(async () => {\n...\n})()`, shifting stack lines by +1.
+  -- Top-level `return` triggers an async IIFE wrapper `(async () => {\n...\n})()`, shifting stack lines by +1
+  -- and placing the closing `})()` at line `#lines + 2`, col 1.
   if line_nr > 1 and code:find("return", 1, true) then
     push_line(line_nr - 1)
+    if line_nr == #lines + 2 and col_nr == 1 then
+      local last = #lines
+      candidates[#candidates + 1] = lines[last]
+      err_locs[#err_locs + 1] = {
+        stop_pos = #code + 1,
+        line_start = line_starts[last],
+        line_end = #code,
+      }
+    end
   end
   if #candidates == 0 then
     return nil
@@ -618,6 +632,9 @@ local function js_syntax_hints(code, err)
   if err:find("Octal escape sequences are not allowed", 1, true) then
     return JS_OCTAL_TEMPLATE_HINT
   end
+  if err:find("invalid regular expression flags", 1, true) then
+    return JS_REGEX_FLAGS_HINT
+  end
   local lexes = js_syntax_lexes(code, err)
   if not lexes then
     return ""
@@ -627,6 +644,14 @@ local function js_syntax_hints(code, err)
     for _, lex in ipairs(lexes) do
       if lex.top and lex.top.kind == "(" and lex.top.is_gather then
         return JS_GATHER_BRACKET_HINT
+      end
+    end
+  end
+
+  if err:find("Unexpected token '}'", 1, true) then
+    for _, lex in ipairs(lexes) do
+      if lex.top and lex.top.kind == "(" and lex.top.is_gather then
+        return JS_GATHER_UNCLOSED_HINT
       end
     end
   end
