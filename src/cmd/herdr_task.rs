@@ -197,6 +197,7 @@ async fn execute(
         host.event_handle(),
     );
     let mailbox = SessionMailbox::register(id.id());
+    let context_window = model.context_window;
     let seed = mailbox.publish_seed(AgentSeed::new(
         id,
         Arc::new(
@@ -244,6 +245,7 @@ async fn execute(
         config.storage.max_log_bytes,
         &config.ui,
         status,
+        context_window,
     );
     let inbox_key = format!("{base}-i");
     let snapshot = core.get(&inbox_key).await.map_err(|e| eyre!(e))?;

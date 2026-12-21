@@ -37,6 +37,34 @@ const CONTEXT_BAR_WIDTH: usize = 10;
 const CONTEXT_BAR_PREFIX: &str = "  [";
 const CONTEXT_BAR_SUFFIX: &str = "]";
 
+pub(crate) fn context_bar_spans(context_size: u32, context_window: u32) -> (f64, Vec<Span<'static>>) {
+    let (ratio, pct) = if context_window > 0 {
+        let r = context_size as f64 / context_window as f64;
+        (r, r * 100.0)
+    } else {
+        (0.0, 0.0)
+    };
+    let filled = ((ratio * CONTEXT_BAR_WIDTH as f64).round() as usize).min(CONTEXT_BAR_WIDTH);
+    let unfilled = CONTEXT_BAR_WIDTH.saturating_sub(filled);
+    let dim_style = theme::current().status_dim;
+    let mut spans = Vec::with_capacity(4);
+    spans.push(Span::styled(CONTEXT_BAR_PREFIX, dim_style));
+    if filled > 0 {
+        spans.push(Span::styled(
+            CONTEXT_BAR_FILLED.repeat(filled),
+            theme::current().progress_bar,
+        ));
+    }
+    if unfilled > 0 {
+        spans.push(Span::styled(
+            CONTEXT_BAR_UNFILLED.repeat(unfilled),
+            dim_style,
+        ));
+    }
+    spans.push(Span::styled(CONTEXT_BAR_SUFFIX, dim_style));
+    (pct, spans)
+}
+
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
     /// subagents make the two differ.
@@ -296,15 +324,8 @@ impl StatusBar {
                 right_spans.extend(yolo_span);
             }
             _ => {
-                let (ratio, pct) = if ctx.stats.context_window > 0 {
-                    let r = ctx.stats.context_size as f64 / ctx.stats.context_window as f64;
-                    (r, r * 100.0)
-                } else {
-                    (0.0, 0.0)
-                };
-                let filled =
-                    ((ratio * CONTEXT_BAR_WIDTH as f64).round() as usize).min(CONTEXT_BAR_WIDTH);
-                let unfilled = CONTEXT_BAR_WIDTH.saturating_sub(filled);
+                let (pct, bar_spans) =
+                    context_bar_spans(ctx.stats.context_size, ctx.stats.context_window);
 
                 let mut rest_spans = Vec::new();
 
@@ -334,20 +355,7 @@ impl StatusBar {
 
                 let dim_style = theme::current().status_dim;
                 let fg_style = Style::new().fg(theme::current().foreground);
-                rest_spans.push(Span::styled(CONTEXT_BAR_PREFIX, dim_style));
-                if filled > 0 {
-                    rest_spans.push(Span::styled(
-                        CONTEXT_BAR_FILLED.repeat(filled),
-                        theme::current().progress_bar,
-                    ));
-                }
-                if unfilled > 0 {
-                    rest_spans.push(Span::styled(
-                        CONTEXT_BAR_UNFILLED.repeat(unfilled),
-                        dim_style,
-                    ));
-                }
-                rest_spans.push(Span::styled(CONTEXT_BAR_SUFFIX, dim_style));
+                rest_spans.extend(bar_spans);
 
                 let window = format_tokens(ctx.stats.context_window).to_uppercase();
                 rest_spans.push(Span::styled(format!(" {pct:.1}%/{window}"), dim_style));

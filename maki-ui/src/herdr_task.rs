@@ -13,14 +13,15 @@ use maki_agent::{
 };
 use maki_config::UiConfig;
 use maki_lua::InputMode;
-use maki_providers::RequestOptions;
+use maki_providers::{RequestOptions, format_tokens};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::sleep;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::FLASH_CANCEL;
 use crate::chat::{Chat, ChatEventResult};
@@ -32,7 +33,7 @@ use crate::components::permission_prompt::{PermissionPrompt, ProjectAnswers};
 use crate::components::{
     Overlay,
     queue_panel::{self, QueueEntry},
-    scrollbar,
+    scrollbar, status_bar, truncate_to_width,
 };
 use crate::repaint::{Dirty, IDLE_POLL};
 use crate::terminal::TerminalGuard;
@@ -54,12 +55,14 @@ struct Pane {
     replies: VecDeque<UnboundedSender<String>>,
     detail: CompactDetailModal,
     session: Option<(Arc<SessionControl>, RequestOptions, AgentMode)>,
+    context_size: u32,
+    context_window: u32,
     last_esc: Option<Instant>,
     flash_duration: Duration,
 }
 
 impl Pane {
-    fn new(mut chat: Chat, prompt: &str, config: &UiConfig) -> Self {
+    fn new(mut chat: Chat, prompt: &str, config: &UiConfig, context_window: u32) -> Self {
         chat.name = sanitize(&chat.name).replace('\n', " ");
         chat.show_user_message(prompt, Vec::new());
         Self {
@@ -69,9 +72,55 @@ impl Pane {
             replies: VecDeque::new(),
             detail: CompactDetailModal::new(),
             session: None,
+            context_size: 0,
+            context_window,
             last_esc: None,
             flash_duration: config.flash_duration(),
         }
+    }
+
+    fn update_context(&mut self, size: u32, window: u32) {
+        self.context_size = size;
+        if window > 0 {
+            self.context_window = window;
+        }
+    }
+
+    fn render_title(&self, frame: &mut Frame, area: Rect) {
+        let t = theme::current();
+        if self.context_window == 0 {
+            frame.render_widget(Line::styled(self.chat.name.as_str(), t.panel_title), area);
+            return;
+        }
+        let (pct, mut full_spans) =
+            status_bar::context_bar_spans(self.context_size, self.context_window);
+        let size = format_tokens(self.context_size).to_uppercase();
+        let window = format_tokens(self.context_window).to_uppercase();
+        let label = format!(" {size}/{window} ({pct:.1}%)");
+        full_spans.push(Span::styled(label.as_str(), t.status_dim));
+        let full_width = full_spans
+            .iter()
+            .map(|span| span.content.width())
+            .sum::<usize>();
+        let compact = format!(" {size}/{window} ({pct:.1}%)");
+        let compact_width = compact.width();
+        let avail = usize::from(area.width);
+        let (meter_spans, meter_width) = if full_width <= avail {
+            (full_spans, full_width)
+        } else if compact_width <= avail {
+            (vec![Span::styled(compact, t.status_dim)], compact_width)
+        } else {
+            frame.render_widget(Line::styled(self.chat.name.as_str(), t.panel_title), area);
+            return;
+        };
+        let [title_area, meter_area] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(meter_width as u16),
+        ])
+        .areas(area);
+        let title_text = truncate_to_width(self.chat.name.as_str(), usize::from(title_area.width));
+        frame.render_widget(Line::styled(title_text, t.panel_title), title_area);
+        frame.render_widget(Line::from(meter_spans), meter_area);
     }
 
     fn is_esc_armed(&self) -> bool {
@@ -135,6 +184,24 @@ impl Pane {
                 self.chat.handle_event(AgentEvent::Notice { text: message });
             }
             event => {
+                match &event {
+                    AgentEvent::TurnComplete(tc) => {
+                        let size = tc.context_size.unwrap_or_else(|| {
+                            tc.usage.context_tokens().min(u32::MAX as u64) as u32
+                        });
+                        self.update_context(size, tc.context_window);
+                    }
+                    AgentEvent::AutoCompacting {
+                        context_size,
+                        context_window,
+                    } => self.update_context(*context_size, *context_window),
+                    AgentEvent::CompactionDone {
+                        context_size_after,
+                        context_window,
+                        ..
+                    } => self.update_context(*context_size_after, *context_window),
+                    _ => {}
+                }
                 if let ChatEventResult::Error(message) = self.chat.handle_event(event) {
                     self.chat.fail_in_progress_with_message(message.clone());
                     self.chat.handle_event(AgentEvent::Notice { text: message });
@@ -232,7 +299,7 @@ impl Pane {
         .areas(area);
         let t = theme::current();
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), area);
-        frame.render_widget(Line::styled(self.chat.name.as_str(), t.panel_title), title);
+        self.render_title(frame, title);
         self.chat.view(
             frame,
             log,
@@ -345,6 +412,7 @@ pub async fn interact_with_task(
     max_log_bytes: u64,
     ui_config: &UiConfig,
     status: &mut TaskStatusReporter,
+    context_window: u32,
 ) -> Result<()> {
     let (_guard, mut terminal) = TerminalGuard::init_for_task(max_log_bytes)?;
     color_compat::init();
@@ -357,7 +425,7 @@ pub async fn interact_with_task(
     }
     scrollbar::set_enabled(ui_config.scrollbar);
     let mut keys = EventStream::new();
-    let mut pane = Pane::new(chat, prompt, ui_config);
+    let mut pane = Pane::new(chat, prompt, ui_config, context_window);
     let lines = i32::try_from(ui_config.mouse_scroll_lines).unwrap_or(i32::MAX);
     let mut areas = [Rect::default(); 2];
     let mut dirty = Dirty::YES;
@@ -406,9 +474,10 @@ mod tests {
     use crate::repaint::Dirty;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::{
-        AgentEvent, AgentMode, EndReason, Envelope,
+        AgentEvent, AgentMode, EndReason, Envelope, TurnCompleteEvent, TurnTiming,
         permissions::{PermissionAnswer, TaggedAnswer},
     };
+    use maki_providers::{Message, TokenUsage};
     use maki_config::{ToolKey, UiConfig};
     use maki_lua::EventHandle;
     use maki_storage::id::MakiId;
@@ -429,7 +498,7 @@ mod tests {
             config.clone(),
             EventHandle::disconnected_for_test(),
         );
-        (Pane::new(chat, "initial task", &config), config)
+        (Pane::new(chat, "initial task", &config, 0), config)
     }
 
     fn render_text(pane: &mut Pane, config: &UiConfig) -> String {
@@ -466,7 +535,7 @@ mod tests {
             config.clone(),
             EventHandle::disconnected_for_test(),
         );
-        let mut pane = Pane::new(chat, "initial task", &config);
+        let mut pane = Pane::new(chat, "initial task", &config, 0);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         pane.input.set_input(GUIDANCE);
         assert!(!pane.key(key(KeyCode::Enter)));
@@ -548,5 +617,74 @@ mod tests {
         pane.last_esc = Instant::now().checked_sub(pane.flash_duration + Duration::from_secs(1));
         assert!(!pane.key(esc));
         assert!(pane.is_esc_armed());
+    }
+
+    fn render_width(pane: &mut Pane, config: &UiConfig, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                pane.view(frame, config);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.width)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn title_shows_context_usage_and_updates_on_turn_and_compaction() {
+        const INITIAL_WINDOW: u32 = 450_000;
+        const TURN_SIZE: u32 = 225_000;
+        const COMPACTED_SIZE: u32 = 45_000;
+        const SERVED_WINDOW: u32 = 1_000_000;
+        let (mut pane, config) = test_pane();
+        pane.context_window = INITIAL_WINDOW;
+
+        let initial = render_width(&mut pane, &config, 100);
+        assert!(initial.contains("[░░░░░░░░░░] 0/450.0K (0.0%)"), "{initial:?}");
+
+        pane.event(TaskTerminalEvent::Agent(Box::new(Envelope {
+            run_id: 1,
+            subagent: None,
+            event: AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message::user(String::new()),
+                usage: TokenUsage::default(),
+                model: "proxy/group/gpt-astra".into(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: Some(TURN_SIZE),
+                context_window: INITIAL_WINDOW,
+                timing: TurnTiming::default(),
+            })),
+        })));
+        let after_turn = render_width(&mut pane, &config, 100);
+        assert!(
+            after_turn.contains("[█████░░░░░] 225.0K/450.0K (50.0%)"),
+            "{after_turn:?}"
+        );
+
+        let narrow = render_width(&mut pane, &config, 28);
+        assert!(narrow.contains("225.0K/450.0K (50.0%)"), "{narrow:?}");
+        assert!(!narrow.contains('█'), "{narrow:?}");
+
+        pane.event(TaskTerminalEvent::Agent(Box::new(Envelope {
+            run_id: 1,
+            subagent: None,
+            event: AgentEvent::CompactionDone {
+                context_size_before: TURN_SIZE,
+                context_size_after: COMPACTED_SIZE,
+                context_window: SERVED_WINDOW,
+                summary: "summary".into(),
+                duration_ms: 100,
+                has_open_scope: false,
+                plugin: None,
+            },
+        })));
+        let after_compact = render_width(&mut pane, &config, 100);
+        assert!(
+            after_compact.contains("45.0K/1.0M (4.5%)"),
+            "{after_compact:?}"
+        );
     }
 }
