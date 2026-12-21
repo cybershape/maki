@@ -10,16 +10,29 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `942eb56e125e01dc3874febb4b5ee8beb671770d`
-  - **Commit date**: `Mon Dec 21 00:37:17 2026 +0200`
-  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `fix(task): wrap a grapheme wider than a card row instead of looping forever`
+  - **Commit SHA**: `d3c5768e39814b7beed979c8be975ce3d24041e0`
+  - **Commit date**: `Sun Dec 20 17:24:24 2026 +0200`
+  - **Commit author**: `Yonatan Ofek <yonatan@vega.io>`
+  - **Commit message**: `fix(providers): reject tool input that is valid JSON but not an object`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `942eb56e`:
+> `upstream/main` has been synchronized through commit `d3c5768e`:
+>
+> Five of the 15 commits after `942eb56e` were cherry-picked (`20fbc82a`, `683ef519`, `697b25e4`, `603d9dd5`, `2ae704de`) and one (`d3c5768e`) was selectively applied for fork-compatible changes:
+>
+> - **Skipped**:
+>   - `74b75b69`, `534a5438`: Upstream `update to 0.8.1` and its revert (superseded by `683ef519`).
+>   - `31081524`, `f706e887`, `bd9bdf61`: Live card click/progress refactors touching `maki-lua/src/api/card.rs` (live subagent cards remain skipped in this fork).
+>   - `20d4f9c3`, `cf7f45af`, `b4ad6a69`, `8bcfed50`: GPT-6.3 Astra 1M plan window changes in deleted `maki-providers/src/providers/openai/platform.rs` (this fork keeps Responses-only provider consolidation).
+> - **Conflict & selective resolutions**:
+>   - `20fbc82a`: preserved the fork's concise wording in `maki-agent/src/prompts/system_conventions.md`, `maki-agent/src/prompts/tests/system.md`, and `maki-lua/tests/snapshots/plugin_host__builtin_plugins_prompt_system.snap` while scoping the force-push ban to the default branch, allowing user override, and requiring `--force-with-lease --force-if-includes`.
+>   - `683ef519`: bumped `[workspace.package].version` to `0.8.1` in `Cargo.toml` and updated only the 16 workspace crate versions in `Cargo.lock`.
+>   - `d3c5768e`: applied `maki-providers/src/providers/mod.rs` (`parse_tool_input` rejects non-object JSON such as `null`/`[]`/strings, also protecting `ResponsesProvider`); deleted `maki-providers/src/providers/anthropic/mod.rs` stayed removed.
+>
+> Previously, `upstream/main` was synchronized through commit `942eb56e`:
 >
 > Five of the 11 commits after `c9191d47` were cherry-picked (`5befed4e`, `324b1095`, `e44e2381`, `d9624d15`, `fec6d977`) and one (`b4925ec0`) was selectively applied for fork-compatible changes:
 >
