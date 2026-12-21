@@ -31,6 +31,8 @@ const CHUNK: usize = 8192;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const INVALID_FRAME: &str = "invalid Herdr Bash frame";
 const TERMINAL_VARS: &[&str] = &["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"];
+const COMMAND_PREFIX: &str = "$ ";
+const COMMAND_SEPARATOR: &str = "\n\n";
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -175,7 +177,9 @@ pub async fn worker<F: FnOnce(TaskEnd)>(
     })
     .await??;
     let finish = on_start(&request.description);
-    let result = execute(&mut stream, request, stdout(), stderr()).await;
+    let mut out = stdout();
+    let _ = write_command_header(&mut out, &request.script).await;
+    let result = execute(&mut stream, request, out, stderr()).await;
     finish(match result {
         Ok(Some(0)) => TaskEnd::Finished,
         Ok(None) => TaskEnd::Cancelled,
@@ -196,6 +200,20 @@ pub async fn worker<F: FnOnce(TaskEnd)>(
     stream.write_u8(EXIT).await?;
     stream.write_i32(code).await?;
     Ok(code)
+}
+
+async fn write_command_header(
+    out: &mut (impl AsyncWrite + Unpin),
+    script: &str,
+) -> io::Result<()> {
+    let body = script.trim_end_matches(['\r', '\n']);
+    if body.is_empty() {
+        return Ok(());
+    }
+    out.write_all(COMMAND_PREFIX.as_bytes()).await?;
+    out.write_all(body.as_bytes()).await?;
+    out.write_all(COMMAND_SEPARATOR.as_bytes()).await?;
+    out.flush().await
 }
 
 async fn send_output(
@@ -291,11 +309,22 @@ mod tests {
 
     use rustix::io::Errno;
     use rustix::process::{Pid, test_kill_process};
+    use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, sink};
     use tokio::net::UnixStream;
     use tokio::time::timeout;
 
-    use super::{EXIT, RPC_TIMEOUT, Request, STDOUT, execute, receive};
+    use super::{EXIT, RPC_TIMEOUT, Request, STDOUT, execute, receive, write_command_header};
+
+    #[test_case("cargo test", "$ cargo test\n\n" ; "single_line")]
+    #[test_case("set -e\necho hi\n\r\n", "$ set -e\necho hi\n\n" ; "multiline_trims_trailing_newlines")]
+    #[test_case("", "" ; "empty_script_writes_nothing")]
+    #[tokio::test]
+    async fn writes_command_header_to_terminal(script: &str, expected: &str) {
+        let mut out = Vec::new();
+        write_command_header(&mut out, script).await.unwrap();
+        assert_eq!(out, expected.as_bytes());
+    }
 
     #[tokio::test]
     async fn disconnect_stops_a_silent_bash_job() {
