@@ -142,7 +142,6 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "glob",
     "grep",
     "index",
-    "infer",
     "languages",
     "library_help",
     "list_dir",

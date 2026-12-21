@@ -18,7 +18,7 @@ use crate::error::{
 };
 use crate::model::{Model, ModelInfo};
 use crate::model_registry;
-use crate::provider::{BoxFuture, Provider, StreamOptions};
+use crate::provider::{BoxFuture, Provider};
 use crate::providers::repetition::RepetitionWatch;
 use crate::providers::{ResolvedAuth, SseBody, Timeouts, ok_sse, sse_error_status};
 use crate::types::{EffortDialect, ThinkingFields};
@@ -29,6 +29,7 @@ use crate::{
 
 use maki_config::DEFAULT_STREAM_TIMEOUT_SECS;
 use maki_config::providers::ProvidersConfig;
+use maki_storage::frame::ReasoningFrame;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::Effort;
 
@@ -795,7 +796,7 @@ impl Provider for ResponsesProvider {
         Some(effort)
     }
 
-    fn stream_request<'a>(
+    fn stream_message_with_reasoning_frame<'a>(
         &'a self,
         model: &'a Model,
         messages: &'a [Message],
@@ -804,12 +805,8 @@ impl Provider for ResponsesProvider {
         event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
-        options: StreamOptions<'a>,
+        reasoning_frame: Option<&'a ReasoningFrame>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        let StreamOptions {
-            reasoning_frame,
-            max_output_tokens,
-        } = options;
         let frame_reasoning = reasoning_frame
             .filter(|frame| is_gpt_6_2(&model.id) && frame.model == model.spec())
             .filter(|_| {
@@ -889,13 +886,6 @@ impl Provider for ResponsesProvider {
                 }
             } else if let Some((_, baseline)) = frame_reasoning {
                 body["reasoning"] = baseline;
-            }
-            if let Some(limit) = max_output_tokens {
-                body["max_output_tokens"] = json!(
-                    body["max_output_tokens"]
-                        .as_u64()
-                        .map_or(u64::from(limit), |n| n.min(u64::from(limit)))
-                );
             }
             do_stream(
                 &self.client,
@@ -1439,7 +1429,6 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
 mod tests {
     use super::*;
     use futures::{FutureExt, StreamExt, stream};
-    use maki_storage::frame::ReasoningFrame;
     use serde_json::json;
     use std::io::Cursor;
     use std::iter;
@@ -2246,36 +2235,6 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             Arc::new(Mutex::new(auth)),
             Timeouts::default(),
         )
-    }
-
-    #[tokio::test]
-    async fn inference_output_limit_is_request_local() {
-        const LIMIT: u32 = 512;
-        let (url, requests) = serve(&[COMPLETE, COMPLETE]);
-        let provider = frame_provider(url);
-        let model = Model::from_spec(FRAME_MODEL).unwrap();
-        let (tx, _rx) = unbounded_channel();
-        for max_output_tokens in [Some(LIMIT), None] {
-            provider
-                .stream_request(
-                    &model,
-                    &[],
-                    FRAME_PROMPT,
-                    &json!([]),
-                    &tx,
-                    RequestOptions::default(),
-                    None,
-                    StreamOptions {
-                        max_output_tokens,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        let recorded = requests.lock().unwrap();
-        assert_eq!(recorded[0].json()["max_output_tokens"], LIMIT);
-        assert!(recorded[1].json().get("max_output_tokens").is_none());
     }
 
     fn frame_user(frame: MakiId, effort: Effort) -> Message {

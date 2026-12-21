@@ -406,12 +406,6 @@ maki.setup({
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 
-### `plugins.infer`
-
-| Field | Type | Default | Min | Description |
-|-------|------|---------|-----|-------------|
-| `max_concurrent` | integer | `4` | 1 | Max concurrent infer requests. |
-
 ### `plugins.powershell`
 
 | Field | Type | Default | Min | Description |

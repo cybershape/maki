@@ -1576,23 +1576,6 @@ print(model.spec, model.combo)
 
 ---
 
-### `maki.agent.infer()` {#maki-agent-infer}
-
-```lua
-maki.agent.infer({ctx}, {opts})
-```
-
-Run one tool-free request on the calling model. Only the task and optional context are sent as user messages.
-
-**Parameters:**
-
-- `{ctx}` (`LuaCtx`) Tool handler context.
-- `{opts}` (`table`) Required `task` string. Optional `context`, `output_schema`, `thinking` and `max_output_tokens`. Thinking defaults to one supported level below the caller.
-
-**Returns:** (`string?`, `string?`) Text or a validated JSON object encoded as text, or `(nil, err)` on failure.
-
----
-
 ### `maki.agent.system_prompt()` {#maki-agent-system_prompt}
 
 ```lua

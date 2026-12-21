@@ -24,7 +24,7 @@ use url::{Host, Url};
 
 use crate::model::{Model, ModelEntry, ModelFamily, ModelInfo};
 use crate::pricing::PricingSchedule;
-use crate::provider::{BoxFuture, Provider, StreamOptions};
+use crate::provider::{BoxFuture, Provider};
 use crate::spec::{BASES, ProviderRegistry, ProviderSpec};
 use crate::types::ThinkingFallback;
 use crate::{
@@ -1310,32 +1310,6 @@ impl Provider for PluginProvider {
         session_id: Option<&'a SessionRef>,
         reasoning_frame: Option<&'a ReasoningFrame>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        self.stream_request(
-            model,
-            messages,
-            system,
-            tools,
-            event_tx,
-            opts,
-            session_id,
-            StreamOptions {
-                reasoning_frame,
-                ..Default::default()
-            },
-        )
-    }
-
-    fn stream_request<'a>(
-        &'a self,
-        model: &'a Model,
-        messages: &'a [Message],
-        system: &'a str,
-        tools: &'a Value,
-        event_tx: &'a UnboundedSender<ProviderEvent>,
-        opts: RequestOptions,
-        session_id: Option<&'a SessionRef>,
-        options: StreamOptions<'a>,
-    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let result = async {
                 self.entry.ensure_auth().await?;
@@ -1352,7 +1326,7 @@ impl Provider for PluginProvider {
                     let attempt = async {
                         let result = self
                             .inner
-                            .stream_request(
+                            .stream_message_with_reasoning_frame(
                                 model,
                                 messages,
                                 system,
@@ -1360,7 +1334,7 @@ impl Provider for PluginProvider {
                                 &tx,
                                 opts,
                                 session_id,
-                                options.clone(),
+                                reasoning_frame,
                             )
                             .await;
                         drop(tx);

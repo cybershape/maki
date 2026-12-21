@@ -25,8 +25,6 @@ use tracing::{debug, warn};
 use crate::TokenUsage;
 use crate::image::{Fix, IMAGE_EVICTION_STEP, MAX_IMAGES, fix_for_wire};
 use crate::model::Model;
-use crate::model_registry;
-use crate::providers::responses::responses_dialect;
 
 const LOCAL_BUDGET_FIELD: &str = "thinking_budget_tokens";
 const BLOCK_TYPE_KEY: &str = "type";
@@ -1625,15 +1623,8 @@ impl ThinkingConfig {
     /// `Off` without an explicit off string, or `Adaptive` on APIs with their
     /// own default behavior.
     pub fn effort_str(self, dialect: &EffortDialect, model: &Model) -> Option<&'static str> {
-        if self == Self::Off {
-            return dialect.off;
-        }
-        self.wire_effort(dialect, model).map(Effort::as_str)
-    }
-
-    fn wire_effort(self, dialect: &EffortDialect, model: &Model) -> Option<Effort> {
         let level = match self {
-            Self::Off => return None,
+            Self::Off => return dialect.off,
             Self::Adaptive => dialect.adaptive?,
             Self::Effort(e) => e,
             Self::Budget(n) => Effort::from_budget(
@@ -1643,7 +1634,7 @@ impl ThinkingConfig {
                     .unwrap_or(FALLBACK_MAX_THINKING_BUDGET),
             ),
         };
-        Some(level.snap(dialect.supported))
+        Some(level.snap(dialect.supported).as_str())
     }
 
     /// The token budget to send, clamped to `[MIN_THINKING_BUDGET, max]` here
@@ -1851,28 +1842,6 @@ impl ThinkingConfig {
             return config;
         }
         model.thinking_sent(config)
-    }
-
-    pub fn one_level_lower(self, model: &Model) -> Self {
-        let choice = self.clamped(model);
-        if let Some((fields, fallback)) = model.effective_thinking_fields() {
-            let Some(Self::Effort(current)) = declared_thinking(fields, choice, model, fallback)
-            else {
-                return choice;
-            };
-            return fields
-                .levels
-                .range(..current)
-                .next_back()
-                .map_or(choice, |(&e, _)| Self::Effort(e));
-        }
-        let discovered = model_registry::discovered(&model.provider, &model.id);
-        let dialect = responses_dialect(&model.id, discovered.as_ref());
-        let Some(current) = choice.wire_effort(&dialect, model) else {
-            return choice;
-        };
-        let lower = dialect.supported.iter().rev().find(|&&e| e < current);
-        Self::Effort(lower.copied().unwrap_or(current))
     }
 
     pub fn level(self) -> Option<Effort> {
@@ -2858,27 +2827,6 @@ mod tests {
         model.provider = Arc::from("responses");
         model.thinking_fields = Some(Box::new(serde_json::from_value(fields).unwrap()));
         model
-    }
-
-    #[test_case(ThinkingConfig::Effort(XHigh), ThinkingConfig::Effort(Medium) ; "skips_missing_high")]
-    #[test_case(ThinkingConfig::Effort(High), ThinkingConfig::Effort(Low) ; "lowers_the_effective_level")]
-    #[test_case(ThinkingConfig::Effort(Low), ThinkingConfig::Effort(Low) ; "stays_at_lowest")]
-    #[test_case(ThinkingConfig::Off, ThinkingConfig::Off ; "off_stays_off")]
-    #[test_case(ThinkingConfig::Adaptive, ThinkingConfig::Adaptive ; "native_adaptive_stays_adaptive")]
-    #[test_case(ThinkingConfig::Budget(LARGE_BUDGET), ThinkingConfig::Effort(Medium) ; "budget_maps_to_a_level")]
-    fn one_level_lower_uses_declared_levels(current: ThinkingConfig, expected: ThinkingConfig) {
-        assert_eq!(current.one_level_lower(&native_effort_model()), expected);
-    }
-
-    #[test_case(ThinkingConfig::Adaptive, Low ; "lowers_adaptive_medium")]
-    #[test_case(ThinkingConfig::Effort(Max), XHigh ; "max_to_xhigh")]
-    #[test_case(ThinkingConfig::Effort(Low), Low ; "no_minimal_on_gpt6")]
-    fn one_level_lower_uses_responses_levels(current: ThinkingConfig, expected: Effort) {
-        let model = thinking_model("gpt-6.2");
-        assert_eq!(
-            current.one_level_lower(&model),
-            ThinkingConfig::Effort(expected)
-        );
     }
 
     fn native_effort_model() -> crate::model::Model {

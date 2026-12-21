@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 29 built-in tools in this reference (28 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 28 built-in tools in this reference (27 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -278,21 +278,6 @@ Include findings, verification, changed paths and side effects in `outcome`. Giv
 | `outcome` | string | yes | Summary of the closing scope |
 
 ## Agent & Knowledge
-
-### `infer` {#infer}
-
-Run one tool-free request on the current model with only the supplied task and context. Use for semantic filtering, classification or extraction. Each call costs tokens. One outer call can run up to 16 requests in 180 seconds, sharing 131072 input and 16384 output tokens.
-
-**Permission:** `agent`
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `context` | string | no |  | Text to analyze. The full request can use up to 32768 estimated input tokens. |
-| `max_output_tokens` | integer | no | 2048 | Output limit including reasoning. |
-| `output_schema` | object | no |  | JSON Schema for a validated object. Returns JSON text, or an object in code_execution. |
-| `task` | string | yes |  | Self-contained instructions. |
-| `thinking` | any | no |  | off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max or integer budget. Defaults to one supported level below the caller. Capped by the caller's explicit setting. |
-| `timeout` | integer | no | 60 | Seconds including queue time, up to 180. |
 
 ### `task` {#task}
 

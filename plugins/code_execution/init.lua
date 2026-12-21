@@ -123,12 +123,6 @@ local GREP_WRAPPER = [[globalThis.grep = (raw => input => {
 ]]
 local GREP_ESCAPE_FOOTER =
   "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns via `vars` (JSON `\\\\`) or JS `/regex/` literals (flags: i, m, s) instead of inline JS strings."
-local INFER_TOOL_NAME = "infer"
-local INFER_WRAPPER = [[globalThis.infer = (raw => async input => {
-  const value = await raw(input);
-  return input.output_schema ? JSON.parse(value) : value;
-})(globalThis.infer);
-]]
 local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
 local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"
@@ -1233,8 +1227,7 @@ local function signature(bind, shown)
     params[#params + 1] = required[pname] and (pname .. ": " .. ptype) or (pname .. "?: " .. ptype)
   end
   local arg_sig = #params > 0 and ("{ " .. table.concat(params, ", ") .. " }") or ""
-  local result = bind == INFER_TOOL_NAME and "Promise<string | object> (object with output_schema)" or "Promise<string>"
-  return "- " .. bind .. "(" .. arg_sig .. ") -> " .. result
+  return "- " .. bind .. "(" .. arg_sig .. ") -> Promise<string>"
 end
 
 -- Keep cheap: runs on every request build. get_tools skips descriptions
@@ -1559,7 +1552,7 @@ local function handler(input, ctx)
         end
         local record = {
           tool = name,
-          params = name ~= INFER_TOOL_NAME and type(tool_input) == "table" and tool_input or nil,
+          params = type(tool_input) == "table" and tool_input or nil,
           status = CALL_RUNNING,
         }
         calls[#calls + 1] = record
@@ -1618,9 +1611,6 @@ local function handler(input, ctx)
   local preamble_parts = {}
   if tools[GREP_TOOL_NAME] then
     table.insert(preamble_parts, GREP_WRAPPER)
-  end
-  if tools[INFER_TOOL_NAME] then
-    table.insert(preamble_parts, INFER_WRAPPER)
   end
   if input.vars ~= nil then
     if type(input.vars) ~= "table" then
