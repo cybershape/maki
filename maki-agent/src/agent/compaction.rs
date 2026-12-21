@@ -58,7 +58,7 @@ const MAX_RECEIPT_TEXT_BYTES: usize = 240;
 const MAX_BATCH_CHILD_BYTES: usize = 60;
 /// Used only when no `agent.compact` layer brings its own words, so they stay
 /// short and name no tool a user may have turned off.
-const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone.";
+const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone. Respond with text only. Do not call any tools. Produce the summary as your response.";
 const FALLBACK_PROMPT: &str = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact.";
 pub(super) const FALLBACK_RESUME: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
 const SUMMARY_QUESTION: &str = "What did we do so far?";
