@@ -443,7 +443,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         let timeouts = stack.timeouts();
         let background_wait = cli.background_wait();
         let host_prompt = cli.host_prompt();
-        let interrupt = crate::print::run(crate::print::PrintParams {
+        let finished = crate::print::run(crate::print::PrintParams {
             model: stack.model,
             prompt: cli.initial_prompt,
             image_paths: cli.images,
@@ -468,7 +468,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         .context("run print mode")?;
         drop(stack.plugin_host);
         teardown.join();
-        interrupt.exit_if_caught();
+        finished.exit_if_failed();
         return Ok(());
     }
 
@@ -571,9 +571,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     "plugin host and teardown joined"
                 );
                 if code != 0 {
-                    #[cfg(feature = "otel")]
-                    maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
-                    std::process::exit(code);
+                    crate::exit(code);
                 }
                 return Ok(());
             }
