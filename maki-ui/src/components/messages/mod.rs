@@ -3303,7 +3303,6 @@ fn plugin_item_style(status: ChatItemStatus) -> RoleStyle {
         label: "",
         text_style,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -3635,7 +3634,7 @@ fn build_message_lines(
             style.text_style,
             style.label_style(),
             body,
-            style.max_line_bytes,
+            None,
         )
     } else if ts_str.is_some() {
         build_timestamped_message_lines(
