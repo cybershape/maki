@@ -27,7 +27,7 @@ use tokio::task::{spawn_blocking, yield_now};
 use crate::api::util::convert::{TableExt, json_to_lua, lua_tool_result, required};
 use crate::api::util::pair::Pair;
 use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
-use crate::runtime::{TaskHandle, lock_cell};
+use crate::runtime::active_task_cancel;
 
 const INTERPRETER_RUN: &str = "interpreter.run";
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
@@ -163,10 +163,7 @@ async fn interpreter_run(
     }
     let names: Vec<String> = fns.iter().map(|(name, _)| name.clone()).collect();
 
-    let cancel = lua
-        .app_data_ref::<TaskHandle>()
-        .map(|h| lock_cell(&h).cancel.clone())
-        .unwrap_or_else(CancelToken::none);
+    let cancel = active_task_cancel(&lua).map_or_else(CancelToken::none, |(_, cancel)| cancel);
 
     let timeout = Duration::from_secs(timeout_secs);
     let max_memory = max_memory_mb * 1024 * 1024;
