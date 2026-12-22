@@ -19,6 +19,7 @@ use super::tool_display::{
     hint_columns, instructions_search_text, notice_style, outcome_glyph, replace_header,
     search_text_for, thinking_style, truncate_to_header, user_style,
 };
+use super::tool_group::{CompactHover, CompactWindow};
 use super::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, IMAGE_PLACEHOLDER, NoticeDetail, PluginItemRole,
@@ -150,7 +151,7 @@ pub struct MessagesPanel {
     live_start: usize,
     pub compact_tools: bool,
     pub compact_lines: usize,
-    hovered_compact: Option<CompactTarget>,
+    hovered_compact: Option<CompactHover>,
 }
 
 impl MessagesPanel {
@@ -1658,151 +1659,96 @@ impl MessagesPanel {
             self.enable_auto_scroll();
             return ClickOutcome::Handled;
         }
-        if self.try_expand_compact_group(row, area) {
-            return ClickOutcome::Handled;
+        match self.compact_hit_at(row, col, area, true) {
+            Some((index, CompactHover::Hidden(id))) => {
+                let DisplayRole::ToolGroup(group) = &mut self.messages[index].role else {
+                    return ClickOutcome::None;
+                };
+                group.expanded = true;
+                self.hovered_compact = None;
+                self.rebuild_tool_group_segment(&id);
+                ClickOutcome::Handled
+            }
+            Some((_, CompactHover::Row(target))) => ClickOutcome::OpenCompact(target),
+            None => self
+                .tool_target_at(row, col, area)
+                .unwrap_or_else(|| self.toggle_click(row, area)),
         }
-        if let Some(target) = self.compact_icon_at(row, col, area) {
-            return ClickOutcome::OpenCompact(target);
-        }
-        self.tool_target_at(row, col, area)
-            .unwrap_or_else(|| self.toggle_click(row, area))
     }
 
-    /// Expands hidden rows in a compact tool group if the clicked line is the hidden count notice.
-    pub fn try_expand_compact_group(&mut self, row: u16, area: Rect) -> bool {
-        if !self.compact_tools || area.height == 0 {
-            return false;
-        }
-        let pos = self
-            .layout()
-            .advance(self.scroll, u32::from(row.saturating_sub(area.y)));
-        if pos.seg >= self.live_start {
-            return false;
-        }
-        let Some(seg) = self.cache.get(pos.seg) else {
-            return false;
-        };
-        let Some(group_id) = seg.tool_id.as_deref() else {
-            return false;
-        };
-        let Some(line) = seg.source_line_at(pos.row, self.viewport_width) else {
-            return false;
-        };
-        if line != 1 {
-            return false;
-        }
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if g.id == group_id))
-        else {
-            return false;
-        };
-        let DisplayRole::ToolGroup(group) = &mut msg.role else {
-            return false;
-        };
-        if group.expanded || group.entries.len() <= self.compact_lines {
-            return false;
-        }
-        group.expanded = true;
-        let group_id = group_id.to_owned();
-        self.rebuild_tool_group_segment(&group_id);
-        true
+    pub fn compact_hover_at(&self, row: u16, col: u16, area: Rect) -> Option<CompactHover> {
+        self.compact_hit_at(row, col, area, false)
+            .map(|(_, hit)| hit)
     }
 
-    /// The compact row under a click. The title row is the group itself and
-    /// opens nothing; every row under it is one call, a batch child included.
-    pub fn compact_target_at(&self, row: u16, area: Rect) -> Option<CompactTarget> {
-        if !self.compact_tools || area.height == 0 {
+    #[cfg(test)]
+    fn compact_target_at(&self, row: u16, area: Rect) -> Option<CompactTarget> {
+        match self.compact_hover_at(row, area.x, area)? {
+            CompactHover::Row(target) => Some(target),
+            CompactHover::Hidden(_) => None,
+        }
+    }
+
+    fn compact_hit_at(
+        &self,
+        row: u16,
+        col: u16,
+        area: Rect,
+        click: bool,
+    ) -> Option<(usize, CompactHover)> {
+        if !self.compact_tools || !(area.y..area.bottom()).contains(&row) {
             return None;
         }
-        let pos = self
-            .layout()
-            .advance(self.scroll, u32::from(row.saturating_sub(area.y)));
+        let pos = self.layout().advance(self.scroll, u32::from(row - area.y));
         if pos.seg >= self.live_start {
             return None;
         }
         let seg = self.cache.get(pos.seg)?;
-        let group_id = seg.tool_id.as_deref()?;
-        let group = self.group_by_id(group_id)?;
-        let line = seg.source_line_at(pos.row, self.viewport_width)?;
-        if line == 0 {
+        let index = seg.msg_index?;
+        let DisplayRole::ToolGroup(group) = &self.messages.get(index)?.role else {
             return None;
-        }
-        let hidden = if group.expanded {
-            0
-        } else {
-            group.entries.len().saturating_sub(self.compact_lines)
         };
-        let mut cursor = 1 + usize::from(hidden > 0);
-        for (entry_idx, entry) in group.entries.iter().enumerate().skip(hidden) {
-            let rows = match entry {
-                GroupEntry::Tool(tool) => 1 + tool.children.len(),
-                GroupEntry::Thinking(_) => 1,
-            };
-            if (cursor..cursor + rows).contains(&line) {
-                return Some(CompactTarget {
-                    group_id: group_id.to_owned(),
-                    entry: entry_idx,
-                    child: line.checked_sub(cursor + 1),
-                });
-            }
-            cursor += rows;
-        }
-        None
-    }
-
-    fn group_by_id(&self, group_id: &str) -> Option<&ToolGroupRole> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if g.id == group_id))?;
-        match &msg.role {
-            DisplayRole::ToolGroup(group) => Some(group),
-            _ => None,
-        }
-    }
-
-    /// The compact target if the click column lands on that row's status icon,
-    /// or on the tool name when the row is hovered.
-    pub fn compact_icon_at(&self, row: u16, col: u16, area: Rect) -> Option<CompactTarget> {
-        let target = self.compact_target_at(row, area)?;
-        if let Some(child_idx) = target.child {
-            let group = self.group_by_id(&target.group_id)?;
-            let GroupEntry::Tool(tool) = group.entries.get(target.entry)? else {
-                return None;
-            };
-            let child = tool.children.get(child_idx)?;
-            if !tool_group::child_has_detail(tool, child) {
-                return None;
-            }
-        }
-        let pos = self
-            .layout()
-            .advance(self.scroll, u32::from(row.saturating_sub(area.y)));
-        let seg = self.cache.get(pos.seg)?;
         let line_idx = seg.source_line_at(pos.row, self.viewport_width)?;
         let line = seg.lines().get(line_idx)?;
-        let col_in_line = col.checked_sub(area.x + seg.left_cols(area.width))?;
-        let is_hovered = self.hovered_compact.as_ref() == Some(&target);
-        let click_cols = if is_hovered {
-            tool_group::compact_interactive_columns(line)?
-        } else {
-            tool_group::compact_icon_columns(line)?
-        };
-        if click_cols.contains(&col_in_line) {
-            Some(target)
-        } else {
-            None
+        let column = col.checked_sub(area.x + seg.left_cols(area.width));
+        if line_idx == 0 {
+            return tool_group::hidden_columns(line)?
+                .contains(&column?)
+                .then(|| (index, CompactHover::Hidden(group.id.clone())));
         }
+        let target = CompactWindow::new(group, self.compact_lines).target(line_idx - 1)?;
+        if click {
+            if let Some(child_idx) = target.child {
+                let GroupEntry::Tool(tool) = group.entries.get(target.entry)? else {
+                    return None;
+                };
+                if !tool_group::child_has_detail(tool, tool.children.get(child_idx)?) {
+                    return None;
+                }
+            }
+            let hovered =
+                matches!(&self.hovered_compact, Some(CompactHover::Row(row)) if row == &target);
+            let columns = if hovered {
+                tool_group::compact_interactive_columns(line)?
+            } else {
+                tool_group::compact_icon_columns(line)?
+            };
+            if !columns.contains(&column?) {
+                return None;
+            }
+        }
+        Some((index, CompactHover::Row(target)))
     }
 
-    pub fn set_hovered_compact(&mut self, target: Option<CompactTarget>) -> bool {
+    pub fn set_hovered_compact(&mut self, target: Option<CompactHover>) -> bool {
         if self.hovered_compact == target {
             return false;
         }
-        let old_group = self.hovered_compact.as_ref().map(|t| t.group_id.clone());
-        let new_group = target.as_ref().map(|t| t.group_id.clone());
+        let old_group = self
+            .hovered_compact
+            .as_ref()
+            .map(|t| t.group_id().to_owned());
+        let new_group = target.as_ref().map(|t| t.group_id().to_owned());
         self.hovered_compact = target;
         if let Some(ref gid) = old_group {
             self.rebuild_tool_group_segment(gid);
@@ -1816,7 +1762,7 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn hovered_compact(&self) -> Option<&CompactTarget> {
+    pub fn hovered_compact(&self) -> Option<&CompactHover> {
         self.hovered_compact.as_ref()
     }
 
@@ -1854,9 +1800,6 @@ impl MessagesPanel {
     }
 
     fn toggle_at(&mut self, row: u16, area: Rect) -> bool {
-        if self.try_expand_compact_group(row, area) {
-            return true;
-        }
         if area.height == 0 {
             return false;
         }
@@ -3041,16 +2984,12 @@ impl MessagesPanel {
             .cache
             .get(seg_idx)
             .map_or(SegmentFrame::Inset, |seg| seg.frame);
-        let hovered = self
-            .hovered_compact
-            .as_ref()
-            .filter(|t| t.group_id == group_id);
         let tl = tool_group::build_tool_group_lines(
             g,
             seg_frame.inner_width(self.viewport_width),
             self.started_at.elapsed().as_millis(),
             self.compact_lines,
-            hovered,
+            self.hovered_compact.as_ref(),
         );
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.update_with_reuse(tl, &self.hl_worker);
@@ -3127,13 +3066,12 @@ impl MessagesPanel {
                     self.upsert_instruction_segment(&id, &blocks);
                 }
             } else if let DisplayRole::ToolGroup(g) = &msg.role {
-                let hovered = self.hovered_compact.as_ref().filter(|t| t.group_id == g.id);
                 let tl = tool_group::build_tool_group_lines(
                     g,
                     msg_width,
                     self.started_at.elapsed().as_millis(),
                     self.compact_lines,
-                    hovered,
+                    self.hovered_compact.as_ref(),
                 );
                 let id = g.id.clone();
                 self.cache.push_spacer_if_needed(seg_frame);

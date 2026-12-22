@@ -14,21 +14,24 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::theme;
+use crate::wrap::split_first_row;
 
 use super::code_view::SectionFlags;
 use super::compact_detail::CompactTarget;
 use super::tool_display::ToolLines;
 use super::{
     CompactDetail, GroupEntry, GroupThinkingEntry, GroupToolEntry, ToolGroupRole, ToolStatus,
-    truncate_to_width,
 };
 
 #[cfg(test)]
 pub const DEFAULT_COMPACT_LINES: usize = maki_config::DEFAULT_COMPACT_LINES;
 pub const COMPACT_OPEN_ICON: &str = "↗ ";
-const RAIL_CONTINUE: &str = "│  ";
-const RAIL_LAST: &str = "└  ";
-const CHILD_RAIL_CONTINUE: &str = "├  ";
+const RAIL_CONTINUE: &str = "├─ ";
+const RAIL_LAST: &str = "└─ ";
+const PARENT_RAIL: &str = "│  ";
+const CHILD_LINK: &str = "─ ";
+const HIDDEN_SUFFIX: &str = " hidden";
+const MAX_CHILD_LABEL_WIDTH: usize = 16;
 const CHILD_INDENT: &str = "   ";
 pub(super) const BATCH_TOOL: &str = "batch";
 pub(super) const CODE_EXECUTION_TOOL: &str = "code_execution";
@@ -45,9 +48,9 @@ const REASON_SEP: &str = " · ";
 const MESSAGE_SEND_ARROW: &str = "→ ";
 const MESSAGE_PARENT_RECIPIENT: &str = "parent";
 const THINKING_NEWLINE_SEP: &str = " ↵ ";
-const MERGED_COUNT_PREFIX: &str = " x ";
+const MERGED_COUNT_PREFIX: &str = " ×";
 /// Annotation notes whose numbers are statuses or budgets, not sums.
-const OPAQUE_NOTE_PREFIXES: [&str; 2] = ["exit ", "timeout "];
+const OPAQUE_NOTE_PREFIXES: [&str; 3] = ["exit ", "timeout ", "allowed by "];
 /// Formatted token usage ("1.2k↑ 345↓") is rounded text, not a summand.
 const USAGE_NOTE_MARKERS: [char; 2] = ['↑', '↓'];
 
@@ -96,23 +99,30 @@ pub fn format_group_duration(dur: Duration) -> String {
     }
 }
 
-pub fn format_group_summary(tools: usize, thoughts: usize) -> String {
-    let tool_part = match tools {
-        0 => None,
-        1 => Some("calling one tool".to_string()),
-        n => Some(format!("calling {n} tools")),
-    };
-    let thought_part = match thoughts {
-        0 => None,
-        1 => Some("thinking once".to_string()),
-        n => Some(format!("thinking {n} times")),
-    };
-    match (tool_part, thought_part) {
-        (Some(tool), Some(thought)) => format!(" ({tool}, {thought})"),
-        (Some(tool), None) => format!(" ({tool})"),
-        (None, Some(thought)) => format!(" ({thought})"),
-        (None, None) => String::new(),
+fn tool_count(count: usize) -> String {
+    if count == 1 {
+        "1 tool".into()
+    } else {
+        format!("{count} tools")
     }
+}
+
+pub fn format_group_summary(tools: usize, thoughts: usize) -> String {
+    let mut summary = String::new();
+    if tools > 0 {
+        summary.push_str(REASON_SEP);
+        summary.push_str(&tool_count(tools));
+    }
+    if thoughts > 0 {
+        summary.push_str(REASON_SEP);
+        summary.push_str(&thoughts.to_string());
+        summary.push_str(if thoughts == 1 {
+            " thinking block"
+        } else {
+            " thinking blocks"
+        });
+    }
+    summary
 }
 
 fn single_line(s: &str) -> String {
@@ -287,7 +297,7 @@ pub fn format_compact_summary(
                 .and_then(Value::as_array)
                 .map(|arr| arr.len());
             if let Some(n) = count {
-                format!("{reason}{REASON_SEP}{n} tools")
+                format!("{reason}{REASON_SEP}{}", tool_count(n))
             } else {
                 reason.to_string()
             }
@@ -320,9 +330,10 @@ pub fn is_background_bash(tool: &str, raw_input: Option<&Value>) -> bool {
 }
 
 pub fn update_batch_compact_summary(current_summary: &str, count: usize) -> String {
+    let count = tool_count(count);
     match current_summary.split_once(REASON_SEP) {
-        Some((reason, _)) => format!("{reason}{REASON_SEP}{count} tools"),
-        None => format!("{count} tools"),
+        Some((reason, _)) => format!("{reason}{REASON_SEP}{count}"),
+        None => count,
     }
 }
 
@@ -331,10 +342,10 @@ pub fn update_batch_compact_summary(current_summary: &str, count: usize) -> Stri
 /// goes last; everything before a previous count is kept as is.
 pub fn update_code_execution_compact_summary(current_summary: &str, count: usize) -> String {
     let base = match current_summary.rsplit_once(REASON_SEP) {
-        Some((head, tail)) if tail.ends_with(" tools") => head,
+        Some((head, tail)) if tail.ends_with(" tools") || tail == "1 tool" => head,
         _ => current_summary,
     };
-    format!("{base}{REASON_SEP}{count} tools")
+    format!("{base}{REASON_SEP}{}", tool_count(count))
 }
 
 pub fn extract_batch_child_input(batch_raw_input: &Value, index: usize) -> Option<Value> {
@@ -443,7 +454,7 @@ pub(super) fn batch_children(
 /// One child per sandbox tool call, from the `state` the plugin saves with
 /// the result. Unlike batch, the calls never render into the body, so the
 /// records are the only source. Calls without a `toolcall_reason` merge into
-/// one row per tool (`bash x 2`), with their statistics summed.
+/// one row per tool (`bash ×2`), with their statistics summed.
 pub(super) fn code_execution_children(output: Option<&ToolOutput>) -> Vec<GroupToolEntry> {
     let Some(calls) = output
         .and_then(ToolOutput::state)
@@ -464,10 +475,18 @@ pub(super) fn code_execution_children(output: Option<&ToolOutput>) -> Vec<GroupT
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if summary.is_empty() {
-                        summary = extra.to_string();
-                    } else {
-                        summary = format!("{summary}{REASON_SEP}{extra}");
+                    if !summary.is_empty() {
+                        summary.push_str(REASON_SEP);
+                    }
+                    match (name, extra) {
+                        (_, "1 lines") => summary.push_str("1 line"),
+                        ("read", text) if text.ends_with(" lines") && text.contains(" of ") => {
+                            summary.push_str(&text.replacen(" of ", "/", 1));
+                        }
+                        ("grep", text) if text.starts_with("1 matches in ") => {
+                            summary.push_str(&text.replacen("matches", "match", 1));
+                        }
+                        _ => summary.push_str(extra),
                     }
                 }
             }
@@ -542,9 +561,6 @@ fn merge_call_into(row: &mut GroupToolEntry, call: GroupToolEntry) {
     row.raw_input = None;
 }
 
-/// Merges the ` · `-separated annotation/usage notes of two rows: identical
-/// text is kept once, numeric notes with the same shape are summed per
-/// position ("50 lines" + "30 lines" -> "80 lines"), everything else is kept.
 fn merge_notes(a: &str, b: &str) -> String {
     let mut notes: Vec<String> = a
         .split(REASON_SEP)
@@ -552,9 +568,6 @@ fn merge_notes(a: &str, b: &str) -> String {
         .map(str::to_owned)
         .collect();
     for note in b.split(REASON_SEP).filter(|s| !s.is_empty()) {
-        if notes.iter().any(|kept| kept == note) {
-            continue;
-        }
         let summed = numeric_note(note).and_then(|(template, numbers)| {
             notes.iter_mut().find_map(|kept| {
                 let (kept_template, kept_numbers) = numeric_note(kept)?;
@@ -564,13 +577,13 @@ fn merge_notes(a: &str, b: &str) -> String {
                         &kept_numbers
                             .iter()
                             .zip(&numbers)
-                            .map(|(x, y)| x + y)
+                            .map(|(x, y)| x.saturating_add(*y))
                             .collect::<Vec<_>>(),
                     );
                 })
             })
         });
-        if summed.is_none() {
+        if summed.is_none() && !notes.iter().any(|kept| kept == note) {
             notes.push(note.to_owned());
         }
     }
@@ -580,7 +593,7 @@ fn merge_notes(a: &str, b: &str) -> String {
 /// Splits a note into digit-free gaps and the numbers between them, so two
 /// notes of the same shape can be summed per position. Notes with no digits,
 /// and status or budget notes ("exit 1", "timeout 30s"), have no shape.
-fn numeric_note(note: &str) -> Option<(Vec<String>, Vec<u64>)> {
+fn numeric_note(note: &str) -> Option<(Vec<&str>, Vec<u64>)> {
     if OPAQUE_NOTE_PREFIXES
         .iter()
         .any(|prefix| note.starts_with(prefix))
@@ -592,7 +605,7 @@ fn numeric_note(note: &str) -> Option<(Vec<String>, Vec<u64>)> {
     let mut numbers = Vec::new();
     let mut rest = note;
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
-        gaps.push(rest[..start].to_owned());
+        gaps.push(note_unit(&rest[..start], false));
         rest = &rest[start..];
         let end = rest
             .find(|c: char| !c.is_ascii_digit())
@@ -600,18 +613,27 @@ fn numeric_note(note: &str) -> Option<(Vec<String>, Vec<u64>)> {
         numbers.push(rest[..end].parse().ok()?);
         rest = &rest[end..];
     }
-    gaps.push(rest.to_owned());
+    gaps.push(note_unit(rest, false));
     (!numbers.is_empty()).then_some((gaps, numbers))
 }
 
-fn render_numeric_note(gaps: &[String], numbers: &[u64]) -> String {
-    let mut out = String::new();
-    for (gap, number) in gaps.iter().zip(numbers) {
-        out.push_str(gap);
-        out.push_str(&number.to_string());
+fn note_unit(gap: &str, singular: bool) -> &str {
+    match (gap, singular) {
+        (" line", false) => " lines",
+        (" file", false) => " files",
+        (" match in ", false) => " matches in ",
+        (" lines", true) => " line",
+        (" files", true) => " file",
+        (" matches in ", true) => " match in ",
+        _ => gap,
     }
-    if let Some(last) = gaps.last() {
-        out.push_str(last);
+}
+
+fn render_numeric_note(gaps: &[&str], numbers: &[u64]) -> String {
+    let mut out = gaps[0].to_owned();
+    for (gap, &number) in gaps.iter().skip(1).zip(numbers) {
+        out.push_str(&number.to_string());
+        out.push_str(note_unit(gap, number == 1));
     }
     out
 }
@@ -803,61 +825,163 @@ pub fn compact_interactive_columns(line: &Line<'_>) -> Option<Range<u16>> {
     }
 }
 
-struct ToolHover {
-    parent: bool,
-    child: Option<usize>,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CompactHover {
+    Row(CompactTarget),
+    Hidden(String),
 }
 
-struct RowHover {
+impl CompactHover {
+    pub fn group_id(&self) -> &str {
+        match self {
+            Self::Row(target) => &target.group_id,
+            Self::Hidden(id) => id,
+        }
+    }
+}
+
+pub(super) fn hidden_columns(header: &Line<'_>) -> Option<Range<u16>> {
+    let label = header.spans.last()?;
+    if !label.content.ends_with(HIDDEN_SUFFIX) && !label.content.starts_with('+') {
+        return None;
+    }
+    let end = header.width() as u16;
+    Some(end - label.width() as u16..end)
+}
+
+fn child_count(entry: &GroupEntry) -> usize {
+    match entry {
+        GroupEntry::Tool(tool) => tool.children.len(),
+        GroupEntry::Thinking(_) => 0,
+    }
+}
+
+pub(super) struct CompactWindow<'a> {
+    group: &'a ToolGroupRole,
+    hidden: usize,
+}
+
+impl<'a> CompactWindow<'a> {
+    pub fn new(group: &'a ToolGroupRole, limit: usize) -> Self {
+        let hidden = if group.expanded {
+            0
+        } else {
+            let rows = group.entries.len() + group.entries.iter().map(child_count).sum::<usize>();
+            rows.saturating_sub(limit)
+        };
+        Self { group, hidden }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (usize, &'a GroupEntry, Range<usize>)> {
+        let mut skip = self.hidden;
+        self.group
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, entry)| {
+                let children = child_count(entry);
+                if skip > children {
+                    skip -= children + 1;
+                    return None;
+                }
+                let visible = skip..children;
+                skip = 0;
+                Some((index, entry, visible))
+            })
+    }
+
+    pub fn target(&self, mut row: usize) -> Option<CompactTarget> {
+        for (entry, _, children) in self.entries() {
+            if row <= children.len() {
+                return Some(CompactTarget {
+                    group_id: self.group.id.clone(),
+                    entry,
+                    child: row.checked_sub(1).map(|offset| children.start + offset),
+                });
+            }
+            row -= children.len() + 1;
+        }
+        None
+    }
+}
+
+fn row_rail(last: bool) -> &'static str {
+    if last { RAIL_LAST } else { RAIL_CONTINUE }
+}
+
+struct ToolRow {
     hovered: bool,
     openable: bool,
+    child_width: Option<usize>,
 }
 
-fn push_tool_rows(
-    lines: &mut Vec<Line<'static>>,
-    spinner_lines: &mut Vec<(usize, usize)>,
-    tool: &GroupToolEntry,
-    rail: &str,
-    frame: (&str, Style),
-    width: u16,
-    hover: ToolHover,
-) {
-    lines.push(render_tool_row(
-        rail,
-        tool,
-        frame,
-        width,
-        spinner_lines,
-        lines.len(),
-        RowHover {
-            hovered: hover.parent,
-            openable: true,
-        },
-    ));
-    let parent_rail = match rail {
-        RAIL_LAST => CHILD_INDENT,
-        _ => rail,
+fn child_label_width(tool: &GroupToolEntry) -> usize {
+    let suffix = if tool.count > 1 {
+        MERGED_COUNT_PREFIX.width() + tool.count.ilog10() as usize + 1
+    } else {
+        0
     };
-    for (idx, child) in tool.children.iter().enumerate() {
-        let branch = if idx + 1 == tool.children.len() {
-            RAIL_LAST
-        } else {
-            CHILD_RAIL_CONTINUE
-        };
-        let child_rail = format!("{parent_rail}{branch}");
-        lines.push(render_tool_row(
-            &child_rail,
-            child,
-            frame,
-            width,
-            spinner_lines,
-            lines.len(),
-            RowHover {
-                hovered: hover.child == Some(idx),
-                openable: child_has_detail(tool, child),
-            },
-        ));
+    tool.name.width() + suffix
+}
+
+fn compact_text(mut text: String, width: usize) -> String {
+    if text.width() > width {
+        let (prefix, _, _) = split_first_row(&text, width.saturating_sub(1) as u16);
+        text.truncate(prefix.len());
+        if width > 0 {
+            text.push('…');
+        }
     }
+    text
+}
+
+fn fit_spans(spans: &mut Vec<Span<'static>>, width: usize) {
+    let mut remaining = width;
+    for (idx, span) in spans.iter_mut().enumerate() {
+        let w = span.width();
+        if w > remaining {
+            span.content = compact_text(span.content.to_string(), remaining).into();
+            spans.truncate(idx + 1);
+            break;
+        }
+        remaining -= w;
+    }
+}
+
+fn finish_row(
+    mut spans: Vec<Span<'static>>,
+    width: u16,
+    separator: &'static str,
+    summary: String,
+    style: Style,
+    duration: Option<Duration>,
+) -> Line<'static> {
+    let width = usize::from(width);
+    let left: usize = spans.iter().map(Span::width).sum();
+    if left >= width {
+        fit_spans(&mut spans, width);
+        return Line::from(spans);
+    }
+    let right = duration
+        .map(|dur| format!("({})", format_tool_duration(dur)))
+        .filter(|text| text.width() < width - left);
+    let right_width = right.as_deref().map_or(0, UnicodeWidthStr::width);
+    let available = (width - left)
+        .saturating_sub(separator.width() + right_width + usize::from(right.is_some()));
+    let mut gap = width - left - right_width;
+    if !summary.is_empty() && available > 0 {
+        let summary = compact_text(summary, available);
+        gap -= separator.width() + summary.width();
+        spans.push(Span::styled(separator, theme::current().tool_dim));
+        spans.push(Span::styled(summary, style));
+    }
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    if let Some(text) = right {
+        spans.push(Span::styled(text, theme::current().status_dim));
+    }
+    Line::from(spans)
 }
 
 fn render_tool_row(
@@ -867,11 +991,12 @@ fn render_tool_row(
     width: u16,
     spinner_lines: &mut Vec<(usize, usize)>,
     line_idx: usize,
-    hover: RowHover,
+    row: ToolRow,
 ) -> Line<'static> {
     let theme = theme::current();
-    let is_in_progress = tool.status == ToolStatus::InProgress;
-    let show_open = hover.hovered && hover.openable;
+    let running = tool.status == ToolStatus::InProgress;
+    let show_open = row.hovered && row.openable;
+    let is_child = row.child_width.is_some();
     let (icon, icon_style) = if show_open {
         let style = if tool.status == ToolStatus::Error {
             theme.tool_error
@@ -882,26 +1007,24 @@ fn render_tool_row(
     } else {
         match tool.status {
             ToolStatus::InProgress => (format!("{} ", frame.0), frame.1),
-            ToolStatus::Success => ("✓ ".to_string(), theme.tool_success),
-            ToolStatus::Error => ("✗ ".to_string(), theme.tool_error),
+            ToolStatus::Success if is_child => (CHILD_LINK.into(), theme.tool_dim),
+            ToolStatus::Success => ("✓ ".into(), theme.tool_success),
+            ToolStatus::Error => ("✗ ".into(), theme.tool_error),
         }
     };
-
     let mut spans = Vec::new();
-    let mut span_idx = 0;
-
     if !rail.is_empty() {
-        spans.push(Span::styled(rail.to_string(), theme.tool_dim));
-        span_idx += 1;
+        spans.push(Span::styled(rail.to_owned(), theme.tool_dim));
     }
-
-    if is_in_progress && !show_open {
-        spinner_lines.push((line_idx, span_idx));
+    if running && !show_open && rail.width() + icon.width() <= usize::from(width) {
+        spinner_lines.push((line_idx, spans.len()));
     }
-    let icon_width = icon.width();
     spans.push(Span::styled(icon, icon_style));
-
-    let mut name_style = theme.tool.add_modifier(Modifier::BOLD);
+    let mut name_style = if is_child {
+        theme.tool
+    } else {
+        theme.tool.add_modifier(Modifier::BOLD)
+    };
     if show_open {
         name_style = name_style.add_modifier(Modifier::UNDERLINED);
     }
@@ -910,174 +1033,116 @@ fn render_tool_row(
     } else {
         tool.name.to_string()
     };
-    spans.push(Span::styled(display_name.clone(), name_style));
-
-    let count_str = if tool.count > 1 {
-        format!("{MERGED_COUNT_PREFIX}{}", tool.count)
-    } else {
-        String::new()
-    };
-    if !count_str.is_empty() {
-        spans.push(Span::styled(count_str.clone(), theme.status_dim));
+    let mut label_width = display_name.width();
+    spans.push(Span::styled(display_name, name_style));
+    if tool.count > 1 {
+        let count = format!("{MERGED_COUNT_PREFIX}{}", tool.count);
+        label_width += count.width();
+        spans.push(Span::styled(count, theme.accent));
     }
-
-    let right_str = if is_in_progress || hover.hovered {
+    let duration = if running || row.hovered {
         tool.duration
             .or_else(|| tool.started_at.map(|st| st.elapsed()))
-            .map(|d| format!("({})", format_tool_duration(d)))
-            .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
-    let right_len = right_str.width();
-    let right_style = theme.status_dim;
-
-    let left_len = rail.width() + icon_width + display_name.width() + count_str.width();
-    let summary_clean = single_line(&tool.summary);
-
-    if !summary_clean.is_empty() {
-        let max_summary_len = (width as usize).saturating_sub(left_len + 1 + right_len + 1);
-        if max_summary_len > 3 {
-            let truncated = truncate_to_width(&summary_clean, max_summary_len);
-            let trunc_w = truncated.width();
-            let summary_style = theme.status_dim;
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(truncated, summary_style));
-
-            let current_len = left_len + 1 + trunc_w;
-            let gap = (width as usize)
-                .saturating_sub(current_len + right_len)
-                .max(1);
-            spans.push(Span::raw(" ".repeat(gap)));
-            if !right_str.is_empty() {
-                spans.push(Span::styled(right_str, right_style));
+    let mut summary = single_line(&tool.summary);
+    if matches!(tool.name.as_ref(), BATCH_TOOL | CODE_EXECUTION_TOOL)
+        && (summary.contains("1 lines") || summary.contains("1 tools"))
+    {
+        summary = summary
+            .split(REASON_SEP)
+            .map(|part| match part {
+                "1 lines" => "1 line",
+                "1 tools" => "1 tool",
+                _ => part,
+            })
+            .collect::<Vec<_>>()
+            .join(REASON_SEP);
+    }
+    let (separator, style) = if let Some(column) = row.child_width {
+        if tool.detail.is_some() {
+            (" ", theme.status_dim)
+        } else {
+            if column > label_width {
+                spans.push(Span::raw(" ".repeat(column - label_width)));
             }
-            return Line::from(spans);
+            (REASON_SEP, theme.status_dim)
         }
-    }
-
-    let gap = (width as usize).saturating_sub(left_len + right_len).max(1);
-    spans.push(Span::raw(" ".repeat(gap)));
-    if !right_str.is_empty() {
-        spans.push(Span::styled(right_str, right_style));
-    }
-    Line::from(spans)
+    } else {
+        ("  ", theme.tool)
+    };
+    finish_row(spans, width, separator, summary, style, duration)
 }
 
 fn render_thinking_row(
     rail: &str,
     thinking: &GroupThinkingEntry,
-    spinner_millis: u128,
+    frame: (&str, Style),
     width: u16,
-    _line_idx: usize,
-    is_hovered: bool,
+    hovered: bool,
 ) -> Line<'static> {
     let theme = theme::current();
-    let (icon, icon_style) = if is_hovered {
+    let (icon, icon_style) = if hovered {
         (COMPACT_OPEN_ICON.to_string(), theme.accent)
     } else if thinking.active {
-        let (f, s) = busy_spinner_frame(spinner_millis);
-        (format!("{f} "), s)
+        (format!("{} ", frame.0), frame.1)
     } else {
         ("✓ ".to_string(), theme.tool_success)
     };
-
-    let mut spans = Vec::new();
-
-    if !rail.is_empty() {
-        spans.push(Span::styled(rail.to_string(), theme.tool_dim));
-    }
-
-    let icon_width = icon.width();
-    spans.push(Span::styled(icon, icon_style));
-
-    let preview = format_thinking_preview(&thinking.text);
-    let label = if preview.is_empty() {
-        if thinking.active {
-            "thinking..."
-        } else {
-            "thinking"
-        }
-    } else {
-        "thinking"
-    };
-
     let mut label_style = theme.tool.add_modifier(Modifier::BOLD);
-    if is_hovered {
+    if hovered {
         label_style = label_style.add_modifier(Modifier::UNDERLINED);
     }
-    spans.push(Span::styled(label.to_string(), label_style));
-
-    let right_str = if thinking.active || is_hovered {
+    let spans = vec![
+        Span::styled(rail.to_owned(), theme.tool_dim),
+        Span::styled(icon, icon_style),
+        Span::styled("Thinking", label_style),
+    ];
+    let duration = if thinking.active || hovered {
         thinking
             .duration
             .or_else(|| thinking.started_at.map(|st| st.elapsed()))
-            .map(|d| format!("({})", format_tool_duration(d)))
-            .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
-    let right_len = right_str.width();
-    let right_style = theme.status_dim;
-
-    let left_len = rail.width() + icon_width + label.width();
-
-    if !preview.is_empty() {
-        let max_preview_len = (width as usize).saturating_sub(left_len + 1 + right_len + 1);
-        if max_preview_len > 3 {
-            let truncated = truncate_to_width(&preview, max_preview_len);
-            let trunc_w = truncated.width();
-            let content_style = theme.thinking.remove_modifier(Modifier::ITALIC);
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(truncated, content_style));
-
-            let current_len = left_len + 1 + trunc_w;
-            let gap = (width as usize)
-                .saturating_sub(current_len + right_len)
-                .max(1);
-            spans.push(Span::raw(" ".repeat(gap)));
-            if !right_str.is_empty() {
-                spans.push(Span::styled(right_str, right_style));
-            }
-            return Line::from(spans);
-        }
-    }
-
-    let gap = (width as usize).saturating_sub(left_len + right_len).max(1);
-    spans.push(Span::raw(" ".repeat(gap)));
-    if !right_str.is_empty() {
-        spans.push(Span::styled(right_str, right_style));
-    }
-    Line::from(spans)
+    finish_row(
+        spans,
+        width,
+        "  ",
+        format_thinking_preview(&thinking.text),
+        theme.thinking.remove_modifier(Modifier::ITALIC),
+        duration,
+    )
 }
 
 pub fn build_tool_group_lines(
     group: &ToolGroupRole,
     width: u16,
     spinner_millis: u128,
-    max_entries: usize,
-    hovered: Option<&CompactTarget>,
+    max_rows: usize,
+    hovered: Option<&CompactHover>,
 ) -> ToolLines {
     let mut lines = Vec::new();
     let mut spinner_lines = Vec::new();
     let frame = busy_spinner_frame(spinner_millis);
 
-    let pending_tools: Vec<&GroupToolEntry> = group
-        .entries
-        .iter()
-        .filter_map(|e| match e {
-            GroupEntry::Tool(t) if t.status == ToolStatus::InProgress => Some(t.as_ref()),
-            _ => None,
-        })
-        .collect();
-    let has_pending_tool = !pending_tools.is_empty();
-    let receiving_tool_args = has_pending_tool && pending_tools.iter().all(|t| t.receiving_args);
-
-    let is_thinking = !group.sealed
-        && group
-            .entries
-            .iter()
-            .any(|e| matches!(e, GroupEntry::Thinking(th) if th.active));
+    let mut total_tools = 0;
+    let mut pending = false;
+    let mut running = false;
+    let mut is_thinking = false;
+    for entry in &group.entries {
+        match entry {
+            GroupEntry::Tool(tool) => {
+                total_tools += 1;
+                if tool.status == ToolStatus::InProgress {
+                    pending = true;
+                    running |= !tool.receiving_args;
+                }
+            }
+            GroupEntry::Thinking(thinking) => is_thinking |= thinking.active && !group.sealed,
+        }
+    }
     let working = !group.sealed;
 
     if group.sealed && group.entries.is_empty() {
@@ -1094,20 +1159,18 @@ pub fn build_tool_group_lines(
     }
 
     let theme = theme::current();
-    let state_text = if has_pending_tool {
-        if receiving_tool_args {
-            "Tool call receiving...".to_string()
-        } else {
-            "Tool calling...".to_string()
-        }
+    let state_text = if running {
+        "Running…".into()
+    } else if pending {
+        "Receiving tool arguments…".into()
     } else if is_thinking {
-        "Thinking...".to_string()
+        "Thinking…".to_string()
     } else if working {
         let timer = group
             .waiting_duration()
             .map(|dur| format!(" ({})", format_tool_duration(dur)))
             .unwrap_or_default();
-        format!("Waiting for response...{timer}")
+        format!("Waiting for a response…{timer}")
     } else {
         format!(
             "Worked for {}",
@@ -1115,89 +1178,109 @@ pub fn build_tool_group_lines(
         )
     };
 
-    let (left_icon, left_style) = if has_pending_tool || working {
+    let (left_icon, left_style) = if pending || working {
         (format!("{} ", frame.0), frame.1)
     } else {
         ("✓ ".to_string(), theme.tool_success)
     };
 
-    let mut total_tools = 0;
-    let mut total_thoughts = 0;
-    for entry in &group.entries {
-        match entry {
-            GroupEntry::Tool(_) => total_tools += 1,
-            GroupEntry::Thinking(_) => total_thoughts += 1,
-        }
-    }
+    let total_thoughts = group.entries.len() - total_tools;
     let summary_suffix = format_group_summary(total_tools, total_thoughts);
 
-    let mut header_spans = Vec::new();
-    header_spans.push(Span::styled(left_icon, left_style));
-    if working && (has_pending_tool || (!is_thinking && working)) {
-        spinner_lines.push((0, 0));
-    }
-    header_spans.push(Span::styled(state_text, Style::default()));
+    let window = CompactWindow::new(group, max_rows);
+    let hovered = hovered.filter(|target| target.group_id() == group.id);
+    let mut header_spans = vec![Span::styled(left_icon, left_style), Span::raw(state_text)];
     if !summary_suffix.is_empty() {
         header_spans.push(Span::styled(summary_suffix, theme.status_dim));
     }
+    let header_width = usize::from(width);
+    let mut title_width = header_width;
+    let hidden_label = if window.hidden > 0 {
+        let mut label = format!("{}{HIDDEN_SUFFIX}", window.hidden);
+        if label.width() > header_width {
+            label = format!("+{}", window.hidden);
+        }
+        title_width = header_width.saturating_sub(label.width() + REASON_SEP.width());
+        Some(label)
+    } else {
+        None
+    };
+    if (working || pending) && title_width >= header_spans[0].width() {
+        spinner_lines.push((0, 0));
+    }
+    if title_width < header_spans[0].width() {
+        header_spans.clear();
+    } else {
+        if header_spans.iter().map(Span::width).sum::<usize>() > title_width {
+            header_spans.truncate(2);
+        }
+        fit_spans(&mut header_spans, title_width);
+    }
+    if let Some(label) = hidden_label {
+        if !header_spans.is_empty() {
+            header_spans.push(Span::styled(REASON_SEP, theme.tool_dim));
+        }
+        let style = if matches!(hovered, Some(CompactHover::Hidden(_))) {
+            theme.accent.add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.status_dim
+        };
+        let (label, _, _) = split_first_row(&label, width);
+        header_spans.push(Span::styled(label.to_owned(), style));
+    }
     lines.push(Line::from(header_spans));
 
-    let hidden_count = if group.expanded {
-        0
-    } else {
-        group.entries.len().saturating_sub(max_entries)
-    };
-
-    let visible_start = if hidden_count > 0 { hidden_count } else { 0 };
-    let visible_entries = &group.entries[visible_start..];
-    let total_visible = visible_entries.len();
-
-    if hidden_count > 0 {
-        let rail = if total_visible == 0 {
-            RAIL_LAST
-        } else {
-            RAIL_CONTINUE
-        };
-        lines.push(Line::from(vec![
-            Span::styled(rail, theme.tool_dim),
-            Span::styled(format!("... ({hidden_count} hidden)"), theme.tool_dim),
-        ]));
-    }
-
-    for (idx, entry) in visible_entries.iter().enumerate() {
-        let is_last = idx == total_visible - 1;
-        let rail = if is_last { RAIL_LAST } else { RAIL_CONTINUE };
-        let line_idx = lines.len();
-        let entry_idx = visible_start + idx;
-        let is_this_entry_hovered =
-            hovered.is_some_and(|h| h.group_id == group.id && h.entry == entry_idx);
-        let is_parent_hovered = is_this_entry_hovered && hovered.and_then(|h| h.child).is_none();
-        let hovered_child = if is_this_entry_hovered {
-            hovered.and_then(|h| h.child)
-        } else {
-            None
-        };
-
+    for (index, entry, children) in window.entries() {
+        let last = index + 1 == group.entries.len();
+        let rail = row_rail(last);
+        let is_hovered = |child| matches!(hovered, Some(CompactHover::Row(target)) if target.entry == index && target.child == child);
         match entry {
-            GroupEntry::Tool(t) => push_tool_rows(
-                &mut lines,
-                &mut spinner_lines,
-                t,
+            GroupEntry::Tool(tool) => {
+                lines.push(render_tool_row(
+                    rail,
+                    tool,
+                    frame,
+                    width,
+                    &mut spinner_lines,
+                    lines.len(),
+                    ToolRow {
+                        hovered: is_hovered(None),
+                        openable: true,
+                        child_width: None,
+                    },
+                ));
+                let parent_rail = if last { CHILD_INDENT } else { PARENT_RAIL };
+                let column = tool.children[children.clone()]
+                    .iter()
+                    .map(child_label_width)
+                    .filter(|&w| w <= MAX_CHILD_LABEL_WIDTH.min(usize::from(width) / 3))
+                    .max()
+                    .unwrap_or_default();
+                for idx in children {
+                    let child = &tool.children[idx];
+                    let branch = row_rail(idx + 1 == tool.children.len()).trim_end();
+                    let child_rail = format!("{parent_rail}{branch}");
+                    lines.push(render_tool_row(
+                        &child_rail,
+                        child,
+                        frame,
+                        width,
+                        &mut spinner_lines,
+                        lines.len(),
+                        ToolRow {
+                            hovered: is_hovered(Some(idx)),
+                            openable: child_has_detail(tool, child),
+                            child_width: Some(column),
+                        },
+                    ));
+                }
+            }
+            GroupEntry::Thinking(thinking) => lines.push(render_thinking_row(
                 rail,
+                thinking,
                 frame,
                 width,
-                ToolHover {
-                    parent: is_parent_hovered,
-                    child: hovered_child,
-                },
-            ),
-            GroupEntry::Thinking(th) => lines.push(render_thinking_row(
-                rail,
-                th,
-                spinner_millis,
-                width,
-                line_idx,
-                is_parent_hovered,
+                is_hovered(None),
             )),
         }
     }
@@ -1280,8 +1363,13 @@ mod tests {
             entry: 0,
             child: None,
         };
-        let hovered_tl =
-            build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, Some(&hover_target));
+        let hovered_tl = build_tool_group_lines(
+            &group,
+            80,
+            0,
+            DEFAULT_COMPACT_LINES,
+            Some(&CompactHover::Row(hover_target)),
+        );
         let hovered_row = &hovered_tl.lines[1];
         assert_eq!(hovered_row.spans[1].content, COMPACT_OPEN_ICON);
         assert!(hovered_row.to_string().ends_with(DURATION_TEXT));
@@ -1363,19 +1451,19 @@ mod tests {
         let rendered = build_tool_group_lines(&group, 60, 0, DEFAULT_COMPACT_LINES, None);
         let parent_idx = 1 + usize::from(preceded_by_tool);
         let parent = rendered.lines[parent_idx].to_string();
-        assert!(parent.contains("batch 2 tools"), "{parent}");
+        assert!(parent.contains("batch  2 tools"), "{parent}");
         let rail = if followed_by_tool {
-            RAIL_CONTINUE
+            PARENT_RAIL
         } else {
             CHILD_INDENT
         };
         assert_eq!(
             rendered.lines[parent_idx + 1].to_string().trim_end(),
-            format!("{rail}├  ✓ read src/main.rs")
+            format!("{rail}├── read · src/main.rs")
         );
         assert_eq!(
             rendered.lines[parent_idx + 2].to_string().trim_end(),
-            format!("{rail}└  ✗ bash cargo check")
+            format!("{rail}└─✗ bash · cargo check")
         );
         assert!(rendered.lines.iter().all(|line| line.width() <= 60));
     }
@@ -1488,7 +1576,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("Waiting for response..."));
+        assert!(header_text.contains("Waiting for a response…"));
     }
 
     #[test]
@@ -1521,7 +1609,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("Waiting for response..."));
+        assert!(header_text.contains("Waiting for a response…"));
         assert!(!header_text.contains("Worked for"));
     }
 
@@ -1545,7 +1633,7 @@ mod tests {
             .collect();
         // The elapsed time grows between building `waiting_since` and the
         // render, so assert the timer's shape, not a rounded instant.
-        assert!(header_text.contains("Waiting for response... (1."));
+        assert!(header_text.contains("Waiting for a response… (1."));
         assert!(header_text.ends_with("s)"));
     }
 
@@ -1581,7 +1669,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("Tool calling..."));
+        assert!(header_text.contains("Running…"));
     }
 
     #[test]
@@ -1614,7 +1702,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("Tool call receiving..."));
+        assert!(header_text.contains("Receiving tool arguments…"));
     }
 
     #[test]
@@ -1642,7 +1730,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("Thinking..."));
+        assert!(header_text.contains("Thinking…"));
         assert!(!header_text.contains("waiting for"));
     }
 
@@ -1743,19 +1831,14 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        assert_eq!(tl.lines.len(), 12);
+        assert_eq!(tl.lines.len(), 11);
         let header_text: String = tl.lines[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header_text.contains("(calling 15 tools)"));
-        let hidden_line: String = tl.lines[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hidden_line.contains("... (5 hidden)"));
+        assert!(header_text.contains("· 15 tools"));
+        assert!(tl.lines[0].to_string().ends_with(" · 5 hidden"));
     }
 
     #[test]
@@ -1870,7 +1953,7 @@ mod tests {
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
         let title_span = &tl.lines[0].spans[1];
-        assert_eq!(title_span.content.as_ref(), "Tool calling...");
+        assert_eq!(title_span.content.as_ref(), "Running…");
         assert_eq!(title_span.style, Style::default());
     }
 
@@ -1965,15 +2048,15 @@ mod tests {
         assert!(!preview_span.style.add_modifier.contains(Modifier::ITALIC));
     }
 
-    #[test_case(1, 0 => " (calling one tool)".to_string() ; "one_tool")]
-    #[test_case(2, 0 => " (calling 2 tools)".to_string() ; "two_tools")]
-    #[test_case(10, 0 => " (calling 10 tools)".to_string() ; "ten_tools")]
-    #[test_case(0, 1 => " (thinking once)".to_string() ; "one_thinking")]
-    #[test_case(0, 2 => " (thinking 2 times)".to_string() ; "two_thinking")]
-    #[test_case(1, 1 => " (calling one tool, thinking once)".to_string() ; "one_tool_one_thinking")]
-    #[test_case(10, 2 => " (calling 10 tools, thinking 2 times)".to_string() ; "ten_tools_two_thinking")]
-    #[test_case(1, 2 => " (calling one tool, thinking 2 times)".to_string() ; "one_tool_two_thinking")]
-    #[test_case(10, 1 => " (calling 10 tools, thinking once)".to_string() ; "ten_tools_one_thinking")]
+    #[test_case(1, 0 => " · 1 tool".to_string() ; "one_tool")]
+    #[test_case(2, 0 => " · 2 tools".to_string() ; "two_tools")]
+    #[test_case(10, 0 => " · 10 tools".to_string() ; "ten_tools")]
+    #[test_case(0, 1 => " · 1 thinking block".to_string() ; "one_thinking")]
+    #[test_case(0, 2 => " · 2 thinking blocks".to_string() ; "two_thinking")]
+    #[test_case(1, 1 => " · 1 tool · 1 thinking block".to_string() ; "one_tool_one_thinking")]
+    #[test_case(10, 2 => " · 10 tools · 2 thinking blocks".to_string() ; "ten_tools_two_thinking")]
+    #[test_case(1, 2 => " · 1 tool · 2 thinking blocks".to_string() ; "one_tool_two_thinking")]
+    #[test_case(10, 1 => " · 10 tools · 1 thinking block".to_string() ; "ten_tools_one_thinking")]
     #[test_case(0, 0 => "".to_string() ; "empty")]
     fn group_summary_formatting(tools: usize, thoughts: usize) -> String {
         format_group_summary(tools, thoughts)
@@ -2021,7 +2104,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header.contains("(calling one tool, thinking once)"));
+        assert!(header.contains("· 1 tool · 1 thinking block"));
     }
 
     #[test]
@@ -2053,19 +2136,14 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        assert_eq!(tl.lines.len(), 12);
+        assert_eq!(tl.lines.len(), 11);
         let header: String = tl.lines[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header.contains("Worked for 1m35s (calling 22 tools)"));
-        let hidden_line: String = tl.lines[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hidden_line.contains("... (12 hidden)"));
+        assert!(header.contains("Worked for 1m35s · 22 tools"));
+        assert!(tl.lines[0].to_string().ends_with(" · 12 hidden"));
     }
 
     #[test]
@@ -2107,19 +2185,14 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        assert_eq!(tl.lines.len(), 12);
+        assert_eq!(tl.lines.len(), 11);
         let header: String = tl.lines[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(header.contains("(calling 10 tools, thinking 2 times)"));
-        let hidden_line: String = tl.lines[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hidden_line.contains("... (2 hidden)"));
+        assert!(header.contains("· 10 tools · 2 thinking blocks"));
+        assert!(tl.lines[0].to_string().ends_with(" · 2 hidden"));
     }
 
     #[test_case(true; "active")]
@@ -2149,7 +2222,7 @@ mod tests {
             tl.lines[1]
                 .spans
                 .iter()
-                .any(|s| s.content.as_ref() == "thinking")
+                .any(|s| s.content.as_ref() == "Thinking")
         );
         let thinking_line = tl.lines[1].to_string();
         assert_eq!(thinking_line.ends_with(DURATION_TEXT), active);
@@ -2160,7 +2233,13 @@ mod tests {
             entry: 0,
             child: None,
         };
-        let hovered = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, Some(&target));
+        let hovered = build_tool_group_lines(
+            &group,
+            80,
+            0,
+            DEFAULT_COMPACT_LINES,
+            Some(&CompactHover::Row(target)),
+        );
         assert!(hovered.lines[1].to_string().ends_with(DURATION_TEXT));
     }
 
@@ -2209,6 +2288,8 @@ mod tests {
         assert_eq!(update_batch_compact_summary(current, count), expected);
     }
 
+    #[test_case("3 lines", 1, "3 lines · 1 tool" ; "singular_tool")]
+    #[test_case("3 lines · 1 tool", 2, "3 lines · 2 tools" ; "replaces_singular_count")]
     #[test_case("3 lines", 2, "3 lines · 2 tools" ; "keeps_line_count")]
     #[test_case("3 lines · 1 tools", 2, "3 lines · 2 tools" ; "replaces_previous_count")]
     #[test_case("run script · 3 lines", 2, "run script · 3 lines · 2 tools" ; "keeps_reason")]
@@ -2290,7 +2371,8 @@ mod tests {
             80,
             &mut Vec::new(),
             0,
-            RowHover {
+            ToolRow {
+                child_width: None,
                 hovered: false,
                 openable: false,
             },
@@ -2376,12 +2458,15 @@ mod tests {
         let children = code_execution_children(Some(&output));
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].summary, "80 lines");
-        // Same shape sums per position; a different shape (singular "file")
-        // stays a separate note.
-        assert_eq!(
-            children[1].summary,
-            "7 matches in 3 files · 2 matches in 1 file"
-        );
+        assert_eq!(children[1].summary, "9 matches in 4 files");
+    }
+
+    #[test_case("22 matches in 2 file", "22 matches in 6 files", "44 matches in 8 files"; "mixed_file_forms")]
+    #[test_case("1 match in 1 file", "1 match in 1 file", "2 matches in 2 files"; "identical_stats")]
+    #[test_case("1 line", "2 lines", "3 lines"; "singular_line")]
+    #[test_case("exit 1", "exit 1", "exit 1"; "identical_status")]
+    fn merged_notes(left: &str, right: &str, expected: &str) {
+        assert_eq!(merge_notes(left, right), expected);
     }
 
     #[test]
@@ -2435,26 +2520,19 @@ mod tests {
     }
 
     #[test]
-    fn merged_child_row_renders_count_suffix() {
-        const MERGED_LABEL: &str = "bash x 2";
+    fn merged_child_rows_align_counts_and_statistics() {
+        let output = calls_output(serde_json::json!([
+            {"tool": "read", "status": "success", "annotation": "20 of 300 lines"},
+            {"tool": "read", "status": "success", "annotation": "25 of 372 lines"},
+            {"tool": "grep", "status": "success", "annotation": "1 matches in 1 file"},
+            {"tool": "bash", "status": "success", "annotation": "1 lines"}
+        ]));
         let parent = GroupToolEntry {
             id: "call-1".into(),
             name: Arc::from(CODE_EXECUTION_TOOL),
-            summary: "2 tools".into(),
+            summary: "check · 1 lines · vars · 4 tools".into(),
             raw_input: None,
-            children: vec![GroupToolEntry {
-                id: String::new(),
-                name: Arc::from("bash"),
-                summary: String::new(),
-                raw_input: None,
-                children: Vec::new(),
-                count: 2,
-                status: ToolStatus::Success,
-                receiving_args: false,
-                started_at: None,
-                duration: None,
-                detail: None,
-            }],
+            children: code_execution_children(Some(&output)),
             count: 1,
             status: ToolStatus::Success,
             receiving_args: false,
@@ -2472,12 +2550,23 @@ mod tests {
             expanded: false,
         };
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        let child_row = tl
-            .lines
-            .iter()
-            .find(|line| line.to_string().contains(MERGED_LABEL))
-            .expect("merged child row");
-        assert!(child_row.to_string().contains(MERGED_LABEL));
+        assert_eq!(
+            tl.lines[1].to_string().trim_end(),
+            "└─ ✓ code_execution  check · 1 line · vars · 4 tools"
+        );
+        assert_eq!(
+            tl.lines[2].to_string().trim_end(),
+            "   ├── read ×2 · 45/672 lines"
+        );
+        assert_eq!(
+            tl.lines[3].to_string().trim_end(),
+            "   ├── grep    · 1 match in 1 file"
+        );
+        assert_eq!(
+            tl.lines[4].to_string().trim_end(),
+            "   └── bash    · 1 line"
+        );
+        assert_eq!(tl.lines[2].spans[3].style, theme::current().accent);
     }
 
     #[test_case(None ; "no_output")]
@@ -2629,7 +2718,7 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed_text.contains("... (5 hidden)"));
+        assert!(collapsed_text.contains("· 5 hidden"));
 
         let group_expanded = ToolGroupRole {
             id: "group".into(),
@@ -2684,15 +2773,8 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, 0, None);
-        // Header + hidden line using RAIL_LAST because no entries follow
-        assert_eq!(tl.lines.len(), 2);
-        let hidden_line: String = tl.lines[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hidden_line.starts_with(RAIL_LAST));
-        assert!(hidden_line.contains("... (3 hidden)"));
+        assert_eq!(tl.lines.len(), 1);
+        assert!(tl.lines[0].to_string().ends_with(" · 3 hidden"));
     }
 
     #[test]
@@ -2726,15 +2808,8 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, 2, None);
-        // Header + 1 hidden line + 2 visible entries = 4 lines
-        assert_eq!(tl.lines.len(), 4);
-        let hidden_line: String = tl.lines[1]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hidden_line.starts_with(RAIL_CONTINUE));
-        assert!(hidden_line.contains("... (4 hidden)"));
+        assert_eq!(tl.lines.len(), 3);
+        assert!(tl.lines[0].to_string().ends_with(" · 4 hidden"));
     }
 
     #[test]

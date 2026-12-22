@@ -85,7 +85,11 @@ impl App {
                     && zone.zone == SelectionZone::Messages
                 {
                     let area = self.msg_area();
-                    let target = self.chats[self.active_chat].compact_target_at(event.row, area);
+                    let target = self.chats[self.active_chat].compact_hover_at(
+                        event.row,
+                        event.column,
+                        area,
+                    );
                     self.chats[self.active_chat].set_hovered_compact(target);
                 } else {
                     self.chats[self.active_chat].set_hovered_compact(None);

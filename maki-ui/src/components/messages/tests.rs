@@ -3968,7 +3968,7 @@ fn compact_batch_children_follow_snapshots(restored: bool, cancelled: bool) {
     let GroupEntry::Tool(batch) = &group.entries[0] else {
         panic!()
     };
-    assert_eq!(batch.summary, "1 tools");
+    assert_eq!(batch.summary, "1 tool");
     assert_eq!(batch.children.len(), 1);
     assert_eq!(batch.children[0].name.as_ref(), "read");
     assert_eq!(batch.children[0].summary, CHILD_SUMMARY);
@@ -4000,7 +4000,7 @@ fn compact_batch_children_follow_snapshots(restored: bool, cancelled: bool) {
     };
     assert_eq!(target.child, Some(0));
     assert!(!shows_duration(&panel));
-    assert!(panel.set_hovered_compact(Some(target)));
+    assert!(panel.set_hovered_compact(Some(CompactHover::Row(target))));
     assert!(shows_duration(&panel));
     assert!(panel.set_hovered_compact(None));
     assert!(!shows_duration(&panel));
@@ -4055,7 +4055,7 @@ fn compact_batch_children_formats_toolcall_reason() {
     let GroupEntry::Tool(batch) = &group.entries[0] else {
         panic!("expected GroupEntry::Tool");
     };
-    assert_eq!(batch.summary, "batch read · 1 tools");
+    assert_eq!(batch.summary, "batch read · 1 tool");
     assert_eq!(batch.children.len(), 1);
     assert_eq!(batch.children[0].name.as_ref(), "read");
     assert_eq!(
@@ -4195,7 +4195,7 @@ fn compact_tools_state_text_transitions() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert!(h1.contains("Tool call receiving..."));
+    assert!(h1.contains("Receiving tool arguments…"));
 
     // 2. Start: calling
     panel.tool_start(start("call-1", "edit"));
@@ -4208,7 +4208,7 @@ fn compact_tools_state_text_transitions() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert!(h2.contains("Tool calling..."));
+    assert!(h2.contains("Running… · 1 tool"));
 
     // 3. Done: single completed tool renders header and row in group
     panel.tool_done(done("call-1"));
@@ -4312,7 +4312,7 @@ fn compact_tools_waiting_for_response_on_ensure_active_group() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert!(h.contains("Waiting for response..."));
+    assert!(h.contains("Waiting for a response…"));
 
     // Tool finishes but group unsealed -> waiting for response...
     panel.tool_pending("c1".into(), "edit");
@@ -4329,7 +4329,7 @@ fn compact_tools_waiting_for_response_on_ensure_active_group() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert!(h2.contains("Waiting for response..."));
+    assert!(h2.contains("Waiting for a response…"));
     assert!(!h2.contains("Worked for"));
 
     // Next tool arrives
@@ -4344,7 +4344,7 @@ fn compact_tools_waiting_for_response_on_ensure_active_group() {
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    assert!(h3.contains("Tool call receiving..."));
+    assert!(h3.contains("Receiving tool arguments…"));
 
     // Sealed via text delta
     panel.tool_start(start("c2", "bash"));
@@ -4962,10 +4962,10 @@ fn compact_code_execution_child_hovers_duration_but_cannot_open() {
     let child = panel.compact_target_at(2, view_area()).expect("child row");
     assert_eq!(child.child, Some(0));
     let seg_idx = panel.cache.find_by_tool_id(&child.group_id).unwrap();
-    assert!(panel.set_hovered_compact(Some(child.clone())));
+    assert!(panel.set_hovered_compact(Some(CompactHover::Row(child.clone()))));
     let hovered_row = panel.cache.get(seg_idx).unwrap().lines()[2].clone();
     assert!(hovered_row.to_string().ends_with(CHILD_DURATION_TEXT));
-    assert_eq!(hovered_row.spans[1].content, "✓ ");
+    assert!(!hovered_row.to_string().contains('✓'));
     assert!(
         !hovered_row.spans[2]
             .style
@@ -5003,13 +5003,13 @@ fn hovering_compact_row_switches_icon_to_open_symbol_and_reverts() {
     let line_before = &panel.cache.get(seg_idx).unwrap().lines()[1];
     assert_eq!(line_before.spans[1].content, "✓ ");
 
-    let changed = panel.set_hovered_compact(Some(target.clone()));
+    let changed = panel.set_hovered_compact(Some(CompactHover::Row(target.clone())));
     assert!(changed);
     let line_hovered = &panel.cache.get(seg_idx).unwrap().lines()[1];
     assert_eq!(line_hovered.spans[1].content, tool_group::COMPACT_OPEN_ICON);
     assert_eq!(line_hovered.spans[1].style, theme::current().accent);
 
-    assert!(!panel.set_hovered_compact(Some(target.clone())));
+    assert!(!panel.set_hovered_compact(Some(CompactHover::Row(target.clone()))));
 
     assert_eq!(
         panel.handle_click(1, 7, view_area()),
@@ -5033,142 +5033,158 @@ fn hovering_compact_row_switches_icon_to_open_symbol_and_reverts() {
     );
 }
 
-#[test]
-fn clicking_hidden_line_in_compact_group_expands_all_entries() {
-    let mut panel = MessagesPanel::new(
-        UiConfig {
-            compact_tools: true,
-            ..UiConfig::default()
-        },
-        EventHandle::disconnected_for_test(),
+#[test_case(0; "header_only")]
+#[test_case(3; "custom_window")]
+#[test_case(10; "default_window")]
+fn compact_header_expands_hidden_rows(limit: usize) {
+    const TOTAL: usize = 15;
+    let mut panel = panel_with_sealed_groups(TOTAL, 0, 1);
+    panel.compact_lines = limit;
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let area = view_area();
+    let seg = &panel.cache.segments()[0];
+    assert_eq!(seg.lines().len(), limit + 1);
+    let header = &seg.lines()[0];
+    assert!(
+        header
+            .to_string()
+            .ends_with(&format!(" · {} hidden", TOTAL - limit))
     );
-    let child = GroupToolEntry {
-        id: String::new(),
-        name: Arc::from("read"),
-        summary: "src/main.rs".into(),
-        raw_input: None,
-        children: Vec::new(),
-        count: 1,
-        status: ToolStatus::Success,
-        receiving_args: false,
-        started_at: None,
-        duration: None,
-        detail: None,
-    };
-    let entries: Vec<GroupEntry> = (0..15)
-        .map(|i| {
-            let mut c = child.clone();
-            c.summary = format!("file_{i}.rs");
-            GroupEntry::Tool(Box::new(c))
-        })
-        .collect();
-    let group = ToolGroupRole {
-        id: "group-1".into(),
-        sealed: true,
-        entries,
-        started_at: None,
-        duration: None,
-        waiting_since: None,
-        expanded: false,
-    };
-    panel.push(DisplayMessage::new(
-        DisplayRole::ToolGroup(Box::new(group)),
-        String::new(),
-    ));
-    render(&mut panel, VIEW_WIDTH, 30);
-
-    // Row 0 is header. Row 1 is "... (5 hidden)".
-    // Clicking row 1 should expand the group.
+    let col = seg.left_cols(area.width) + tool_group::hidden_columns(header).unwrap().start;
+    if limit > 0 {
+        assert_eq!(
+            panel.compact_target_at(1, area).unwrap().entry,
+            TOTAL - limit
+        );
+        assert_eq!(
+            panel.compact_target_at(limit as u16, area).unwrap().entry,
+            TOTAL - 1
+        );
+    }
+    assert_eq!(panel.handle_click(0, col - 1, area), ClickOutcome::None);
+    let hover = panel.compact_hover_at(0, col, area);
+    assert!(matches!(hover, Some(CompactHover::Hidden(_))));
+    panel.set_hovered_compact(hover);
+    let label = panel.cache.segments()[0].lines()[0].spans.last().unwrap();
+    assert!(label.style.add_modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(panel.handle_click(0, col, area), ClickOutcome::Handled);
+    assert_eq!(panel.compact_target_at(1, area).unwrap().entry, 0);
     assert_eq!(
-        panel.handle_click(1, 0, Rect::new(0, 0, VIEW_WIDTH, 30)),
-        ClickOutcome::Handled
+        panel.compact_target_at(TOTAL as u16, area).unwrap().entry,
+        TOTAL - 1
     );
-
-    // After expanding, row 1 is entry 0 (file_0.rs), row 2 is entry 1 (file_1.rs).
-    let target0 = panel
-        .compact_target_at(1, Rect::new(0, 0, VIEW_WIDTH, 30))
-        .expect("entry 0");
-    assert_eq!(target0.entry, 0);
-    assert_eq!(target0.child, None);
-
-    let target14 = panel
-        .compact_target_at(15, Rect::new(0, 0, VIEW_WIDTH, 30))
-        .expect("entry 14");
-    assert_eq!(target14.entry, 14);
-    assert_eq!(target14.child, None);
+    assert!(panel.hovered_compact().is_none());
+    assert!(tool_group::hidden_columns(&panel.cache.segments()[0].lines()[0]).is_none());
 }
 
-#[test]
-fn compact_lines_config_controls_visible_rows_and_click_target() {
-    let mut panel = MessagesPanel::new(
-        UiConfig {
-            compact_tools: true,
-            compact_lines: 3,
-            ..Default::default()
-        },
-        EventHandle::disconnected_for_test(),
-    );
-    let child = GroupToolEntry {
-        id: String::new(),
-        name: Arc::from("read"),
-        summary: "src/main.rs".into(),
-        raw_input: None,
-        children: Vec::new(),
-        count: 1,
-        status: ToolStatus::Success,
-        receiving_args: false,
-        started_at: None,
-        duration: None,
-        detail: None,
-    };
-    let entries: Vec<GroupEntry> = (0..5)
-        .map(|i| {
-            let mut c = child.clone();
-            c.summary = format!("file_{i}.rs");
-            GroupEntry::Tool(Box::new(c))
-        })
-        .collect();
-    let group = ToolGroupRole {
-        id: "group-1".into(),
-        sealed: true,
-        entries,
-        started_at: None,
-        duration: None,
-        waiting_since: None,
-        expanded: false,
-    };
+#[test_case(VIEW_WIDTH; "normal")]
+#[test_case(NARROW_WIDTH; "narrow")]
+#[test_case(12; "shorter_than_tool_name")]
+fn compact_window_keeps_scroll_stable_on_batch_completion(width: u16) {
+    const HEIGHT: u16 = 10;
+    const LIMIT: usize = 3;
+    const CALL: &str = "sandbox";
+    let mut panel = compact_panel();
+    panel.compact_lines = LIMIT;
     panel.push(DisplayMessage::new(
-        DisplayRole::ToolGroup(Box::new(group)),
-        String::new(),
+        DisplayRole::User,
+        (0..VIEW_HEIGHT)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
     ));
-    render(&mut panel, VIEW_WIDTH, 30);
+    for id in ["a", "b", "c"] {
+        panel.tool_start(start(id, BASH_TOOL_NAME));
+        panel.tool_done(done(id));
+    }
+    let before = render(&mut panel, width, HEIGHT);
+    let scroll = panel.scroll_pos();
+    let check = |panel: &mut MessagesPanel| {
+        let after = render(panel, width, HEIGHT);
+        assert!(panel.auto_scroll());
+        assert_eq!(panel.scroll_pos(), scroll);
+        let seg = panel.cache.segments().last().unwrap();
+        assert_eq!(seg.text_height(width), LIMIT as u16 + 1);
+        assert!(tool_group::hidden_columns(&seg.lines()[0]).is_some());
+        for y in 0..HEIGHT - LIMIT as u16 - 1 {
+            for x in 0..width {
+                assert_eq!(
+                    before.backend().buffer()[(x, y)],
+                    after.backend().buffer()[(x, y)]
+                );
+            }
+        }
+    };
+    let mut event = start(CALL, tool_group::CODE_EXECUTION_TOOL);
+    event.summary = GROUP_RESIZE_TEXT.into();
+    panel.tool_start(event);
+    check(&mut panel);
+    panel.tool_done(ToolDoneEvent {
+        tool: tool_group::CODE_EXECUTION_TOOL.into(),
+        output: Arc::new(ToolOutput::Plain(maki_agent::TextOutput {
+            state: Some(serde_json::json!({"calls": [
+                {"tool":"glob", "status":"success"},
+                {"tool":"read", "status":"success", "annotation":"20 of 300 lines"},
+                {"tool":"read", "status":"success", "annotation":"25 of 372 lines"},
+                {"tool":"mdserver__search_documents", "status":"success", "duration_ms":100}
+            ]})),
+            ..String::new().into()
+        })),
+        ..done(CALL)
+    });
+    check(&mut panel);
+    let area = Rect::new(0, 0, width, HEIGHT);
+    let parent = panel.compact_target_at(HEIGHT - 3, area).unwrap();
+    assert_eq!((parent.entry, parent.child), (3, None));
+    let child = panel.compact_target_at(HEIGHT - 2, area).unwrap();
+    assert_eq!((child.entry, child.child), (3, Some(1)));
+    if width == VIEW_WIDTH {
+        let lines = panel.cache.segments().last().unwrap().lines();
+        assert!(lines[0].to_string().ends_with("4 hidden"));
+        assert!(lines[2].to_string().contains("read ×2 · 45/672 lines"));
+    }
+    let hover = panel.compact_hover_at(HEIGHT - 1, 2, area);
+    panel.set_hovered_compact(hover);
+    check(&mut panel);
+    panel.seal_open_group();
+    check(&mut panel);
+}
 
-    // Row 0 is header.
-    // Row 1 is "... (2 hidden)" because compact_lines is 3 and entries count is 5.
-    // Row 2 is entry 2 (file_2.rs).
-    // Row 3 is entry 3 (file_3.rs).
-    // Row 4 is entry 4 (file_4.rs).
-    let target = panel
-        .compact_target_at(2, Rect::new(0, 0, VIEW_WIDTH, 30))
-        .expect("entry 2");
-    assert_eq!(target.entry, 2);
-
-    let target4 = panel
-        .compact_target_at(4, Rect::new(0, 0, VIEW_WIDTH, 30))
-        .expect("entry 4");
-    assert_eq!(target4.entry, 4);
-
-    // Clicking row 1 expands
-    assert_eq!(
-        panel.handle_click(1, 0, Rect::new(0, 0, VIEW_WIDTH, 30)),
-        ClickOutcome::Handled
-    );
-
-    // After expand, row 1 is entry 0
-    let target0 = panel
-        .compact_target_at(1, Rect::new(0, 0, VIEW_WIDTH, 30))
-        .expect("entry 0");
-    assert_eq!(target0.entry, 0);
+#[test_case(1, 0; "keeps_parent_only")]
+#[test_case(2, 1; "keeps_last_child")]
+#[test_case(3, 2; "keeps_two_children")]
+fn compact_window_preserves_batch_child_targets(limit: usize, visible_children: usize) {
+    const CHILDREN: usize = 4;
+    let mut panel = panel_with_sealed_groups(1, 1, 1);
+    panel.compact_lines = limit;
+    let DisplayRole::ToolGroup(group) = &mut panel.messages[0].role else {
+        panic!()
+    };
+    let GroupEntry::Tool(tool) = &mut group.entries[1] else {
+        panic!()
+    };
+    let child = tool.as_ref().clone();
+    tool.name = tool_group::BATCH_TOOL.into();
+    tool.children = vec![child; CHILDREN];
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let area = view_area();
+    let parent = panel.compact_target_at(1, area).unwrap();
+    assert_eq!((parent.entry, parent.child), (1, None));
+    for idx in 0..visible_children {
+        let row = idx as u16 + 2;
+        let target = panel.compact_target_at(row, area).unwrap();
+        assert_eq!(
+            (target.entry, target.child),
+            (1, Some(CHILDREN - visible_children + idx))
+        );
+        let hover = panel.compact_hover_at(row, 9, area);
+        panel.set_hovered_compact(hover);
+        assert_eq!(
+            panel.handle_click(row, 9, area),
+            ClickOutcome::OpenCompact(target)
+        );
+    }
+    assert_eq!(panel.cache.segments()[0].lines().len(), limit + 1);
 }
 
 fn notice_panel(detail: Option<&str>) -> MessagesPanel {

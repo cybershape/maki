@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
-use crate::components::compact_detail::CompactTarget;
 use crate::components::input::Draft;
 use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, ScrollPos};
 use crate::components::tool_display::append_annotation;
+use crate::components::tool_group::CompactHover;
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
@@ -547,16 +547,16 @@ impl Chat {
         self.messages_panel.toggle_click(row, area)
     }
 
-    pub fn compact_target_at(&self, row: u16, area: Rect) -> Option<CompactTarget> {
-        self.messages_panel.compact_target_at(row, area)
+    pub(crate) fn compact_hover_at(&self, row: u16, col: u16, area: Rect) -> Option<CompactHover> {
+        self.messages_panel.compact_hover_at(row, col, area)
     }
 
-    pub fn set_hovered_compact(&mut self, target: Option<CompactTarget>) -> bool {
+    pub(crate) fn set_hovered_compact(&mut self, target: Option<CompactHover>) -> bool {
         self.messages_panel.set_hovered_compact(target)
     }
 
     #[cfg(test)]
-    pub fn hovered_compact(&self) -> Option<&CompactTarget> {
+    pub(crate) fn hovered_compact(&self) -> Option<&CompactHover> {
         self.messages_panel.hovered_compact()
     }
 
@@ -2652,7 +2652,7 @@ mod tests {
         let GroupEntry::Tool(t) = &g.entries[0] else {
             panic!("expected GroupEntry::Tool");
         };
-        assert_eq!(t.summary, "batching tools · 1 tools");
+        assert_eq!(t.summary, "batching tools · 1 tool");
         assert_eq!(t.raw_input.as_ref(), Some(&batch_input));
     }
 

@@ -395,7 +395,7 @@ impl Pane {
             MouseEventKind::Moved => {
                 let target =
                     (log.contains(pos) && !self.detail.is_open() && !self.permission.is_open())
-                        .then(|| self.chat.compact_target_at(event.row, log))
+                        .then(|| self.chat.compact_hover_at(event.row, event.column, log))
                         .flatten();
                 self.chat.set_hovered_compact(target);
             }

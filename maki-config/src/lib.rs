@@ -1571,7 +1571,7 @@ pub struct UiConfig {
     #[config(
         default = DEFAULT_COMPACT_LINES,
         min = 0,
-        desc = "Maximum visible entries under a compact tool group before folding (0 hides all entries)"
+        desc = "Maximum visible rows per compact group, including child tools and thinking. The header stays visible even at 0."
     )]
     pub compact_lines: usize,
 
