@@ -413,18 +413,14 @@ pub async fn models(
     // Model listing calls plugin hooks, so the host outlives the fetch.
     let (_host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
-    fetch_all_models(
-        &config.provider.model_policy,
-        |batch| {
-            for model in batch.models {
-                println!("{model}");
-            }
-            if let ProviderStatus::Failed(warning) = batch.status {
-                eprintln!("warning: {warning}");
-            }
-        },
-        None,
-    )
+    fetch_all_models(&config.provider.model_policy, |batch| {
+        for model in batch.models {
+            println!("{model}");
+        }
+        if let ProviderStatus::Failed(warning) = batch.status {
+            eprintln!("warning: {warning}");
+        }
+    })
     .await;
 
     Ok(())
