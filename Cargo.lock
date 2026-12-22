@@ -3486,6 +3486,7 @@ dependencies = [
 name = "maki-storage"
 version = "0.8.2"
 dependencies = [
+ "arc-swap",
  "bs58",
  "etcetera",
  "futures",
