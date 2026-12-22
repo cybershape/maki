@@ -25,6 +25,8 @@ local LOG_LINE_BYTES = 1024 * 1024
 local LOG_EXT = ".log"
 local NO_SESSION_ERR = "no chat session to keep the output log under"
 local FINISHED_ERR = "the command already finished"
+local BACKGROUND_TIMEOUT_ERR =
+  "error: timeout must be > 0 when background is true (omit timeout for the configured default; 0 expires immediately)"
 local RECEIPT_TAIL_LINES = 20
 local FALLBACK_TAIL_LINES = 2000
 local FALLBACK_TAIL_BYTES = 50 * 1024
@@ -592,7 +594,7 @@ maki.api.register_tool({
       command = { type = "string", description = "The bash command to execute", required = true },
       timeout = {
         type = "integer",
-        description = "Seconds before timeout. 0 expires immediately. Omit for the configured timeout (default 120).",
+        description = "Seconds before timeout. 0 expires immediately (not unlimited). Omit for the configured timeout (default 120).",
       },
       workdir = { type = "string", description = "Working directory (default: cwd)" },
       toolcall_reason = {
@@ -683,6 +685,9 @@ maki.api.register_tool({
   handler = function(input, ctx)
     if not input.command then
       return { llm_output = "error: command is required", is_error = true }
+    end
+    if input.background and input.timeout ~= nil and input.timeout <= 0 then
+      return { llm_output = BACKGROUND_TIMEOUT_ERR, is_error = true }
     end
 
     local started_at = os.time()

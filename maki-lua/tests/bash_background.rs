@@ -66,6 +66,7 @@ const FINISHED_LATE: &str = "finished-late";
 // Mirrors of the runtime's wording.
 const MOVED_AS_ASKED: &str = "Started in the background as asked";
 const READ_LOG_HINT: &str = "Inspect the log with the read tool, not bash.";
+const BACKGROUND_TIMEOUT_ERR: &str = "error: timeout must be > 0 when background is true (omit timeout for the configured default; 0 expires immediately)";
 const EARLIER_IN_LOG: &str = "earlier lines are in the full output log";
 const EARLIER_DROPPED: &str = "earlier lines dropped]";
 const TRUNCATED: &str = "[truncated ";
@@ -742,4 +743,18 @@ fn bash_description_leaves_parallelism_to_the_prompt() {
     assert!(description.contains("`&&`"));
     assert!(!description.contains(BATCH_TOOL));
     assert!(!description.contains("code_execution"));
+}
+
+#[test_case(0 ; "zero")]
+#[test_case(-1 ; "negative")]
+fn background_rejects_non_positive_timeout(timeout: i64) {
+    let input = json!({ "command": "true", "background": true, "timeout": timeout });
+    let run = Run::launch(json!({}), BASH_TOOL, input, Gate::closed());
+
+    let err = run
+        .reply()
+        .expect_err("non-positive background timeout must fail");
+
+    assert_eq!(err, BACKGROUND_TIMEOUT_ERR);
+    assert!(!run.log_path().exists());
 }
