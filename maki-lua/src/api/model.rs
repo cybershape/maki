@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
-use crate::api::util::pair::{Pair, err_pair};
+use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
@@ -120,14 +120,10 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
 #[lua_fn]
 fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
-    match Model::from_spec(&spec) {
-        Ok(mut model) => {
-            // A provider that cannot be built here leaves the model as resolved.
-            let _ = adjust_model(&mut model, Timeouts::default());
-            Ok((Some(model_info_table(lua, &model)?), None))
-        }
-        Err(e) => Ok(err_pair(e)),
-    }
+    let mut model = try_pair!(Model::from_spec(&spec));
+    // A provider that cannot be built here leaves the model as resolved.
+    let _ = adjust_model(&mut model, Timeouts::default());
+    Ok((Some(model_info_table(lua, &model)?), None))
 }
 
 /// The user's pick for a named model slot. The only slot is `"compaction"`:
@@ -152,14 +148,11 @@ async fn pick(lua: Lua, name: String) -> LuaResult<Pair<Table>> {
     let Some(spec) = maki_providers::model_registry::compaction() else {
         return Ok((None, None));
     };
-    let model = match Model::from_spec_or_warm_catalog(&spec).await {
-        Ok(model) => model,
-        Err(e) => {
-            return Ok(err_pair(format!(
-                "the compaction pick points at {spec}: {e}"
-            )));
-        }
-    };
+    let model = try_pair!(
+        Model::from_spec_or_warm_catalog(&spec)
+            .await
+            .map_err(|e| format!("the compaction pick points at {spec}: {e}"))
+    );
     Ok((Some(model_info_table(&lua, &model)?), None))
 }
 
