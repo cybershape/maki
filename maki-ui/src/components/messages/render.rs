@@ -202,6 +202,35 @@ impl RenderCursor {
         self.y += visible_h;
     }
 
+    pub fn render_message(
+        &mut self,
+        seg: &mut Segment,
+        style: Option<Style>,
+        highlight: bool,
+        picker: Option<&Picker>,
+        frame: &mut Frame,
+    ) {
+        let (top, skip) = (self.y, self.skip);
+        self.render_segment(seg, style, highlight, frame);
+        let Some(picker) = picker.filter(|_| !seg.svgs.is_empty()) else {
+            return;
+        };
+        let width = seg.body_width(self.viewport.width);
+        let x = self.viewport.x + seg.left_cols(self.viewport.width);
+        for svg in &mut seg.svgs {
+            svg.image.prepare(picker, width);
+            let Some(row) = svg.row else { continue };
+            let y = top.saturating_add(row.saturating_sub(skip));
+            let area = Rect::new(x, y, width, self.bottom.saturating_sub(y));
+            Self::new(skip.saturating_sub(row), area).render_image(
+                &mut svg.image,
+                None,
+                true,
+                frame,
+            );
+        }
+    }
+
     /// A scrolled `Paragraph` wraps every row above the viewport before it
     /// draws anything, so a tall segment used to cost its full height on every
     /// frame. Walking to the first visible row and drawing only what fits

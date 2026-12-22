@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-const STREAMING_MAX_LINE_BYTES: usize = 5_000;
+pub(super) const STREAMING_MAX_LINE_BYTES: usize = 5_000;
 
 /// Block-level streaming markdown cache.
 ///
@@ -158,6 +158,15 @@ impl StreamingContent {
 
     pub fn render_lines(&mut self, width: u16) -> &[Line<'static>] {
         self.typewriter.tick();
+        self.visible_lines(width)
+    }
+
+    pub fn tick_visible(&mut self) -> &str {
+        self.typewriter.tick();
+        self.typewriter.visible()
+    }
+
+    pub fn visible_lines(&mut self, width: u16) -> &[Line<'static>] {
         self.cache.get_or_update(
             &mut self.renderer,
             self.typewriter.visible(),

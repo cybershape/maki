@@ -9,7 +9,7 @@ pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
-use self::segment::{Segment, SegmentCache, SegmentFrame, body_width};
+use self::segment::{Segment, SegmentCache, SegmentFrame, SvgPreview, body_width};
 
 use super::compact_detail::CompactTarget;
 use super::tool_display::{
@@ -32,10 +32,11 @@ use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
-use crate::terminal_image;
+use crate::svg::MAX_SVG_BYTES;
+use crate::terminal_image::{self, InlineImage};
 use crate::theme;
 use crate::update;
-use crate::wrap::split_first_row;
+use crate::wrap::{split_first_row, total_rows};
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
@@ -46,7 +47,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::scrollbar::{self, render_vertical_scrollbar};
-use super::streaming_content::StreamingContent;
+use super::streaming_content::{STREAMING_MAX_LINE_BYTES, StreamingContent};
 use super::thinking;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
 use maki_agent::tools::{BASH_TOOL_NAME, TASK_TOOL_NAME};
@@ -1973,7 +1974,11 @@ impl MessagesPanel {
             );
         }
         self.image_generation = generation;
+        let had_picker = self.image_picker.is_some();
         self.image_picker = terminal_image::picker(self.inline_images);
+        if had_picker != self.image_picker.is_some() {
+            self.cache.mark_all_stale();
+        }
         for seg in self.cache.segments_mut() {
             seg.release_images();
         }
@@ -2016,6 +2021,13 @@ impl MessagesPanel {
 
         // Last frame's streaming segments go first. Otherwise a message that
         // `flush` just committed would be built after them and show up twice.
+        let mut live_svgs = self
+            .cache
+            .segments_mut()
+            .get_mut(self.live_start..)
+            .and_then(|live| live.last_mut())
+            .map(|seg| mem::take(&mut seg.svgs))
+            .unwrap_or_default();
         self.cache.truncate(self.live_start);
         if self.show_idle_splash() {
             let accent = self.accent.resolve();
@@ -2039,7 +2051,7 @@ impl MessagesPanel {
                 assistant.label_style(),
             );
         }
-        self.rebuild_line_cache();
+        self.rebuild_line_cache(&mut live_svgs);
         let compact_animating = self.compact_tools
             && self
                 .messages
@@ -2060,7 +2072,7 @@ impl MessagesPanel {
             self.rebuild_open_scope_segment();
         }
 
-        self.rebuild_live_segments(width);
+        self.rebuild_live_segments(width, live_svgs);
 
         // The reflow window is picked from `scroll` and the bottom pin, and
         // the reflow changes the heights both are derived from: resolve
@@ -2101,7 +2113,13 @@ impl MessagesPanel {
             } else {
                 None
             };
-            cursor.render_segment(seg, style, highlight, frame);
+            cursor.render_message(
+                seg,
+                style,
+                highlight,
+                self.image_picker.as_ref().filter(|_| images_visible),
+                frame,
+            );
             for image in &mut seg.images {
                 cursor.render_image(image, self.image_picker.as_ref(), images_visible, frame);
             }
@@ -2191,7 +2209,7 @@ impl MessagesPanel {
 
     /// Same order and spacers as `rebuild_line_cache` builds once they flush,
     /// so a [`ScrollPos`] still points at the same text after the flush.
-    fn rebuild_live_segments(&mut self, width: u16) {
+    fn rebuild_live_segments(&mut self, width: u16, mut svgs: Vec<SvgPreview>) {
         self.live_start = self.cache.len();
         // Live segments draw with the same gutter (and optional scope frame) as
         // flushed messages, so markdown/tables/code must be laid out at the body
@@ -2212,11 +2230,22 @@ impl MessagesPanel {
             let drawn_collapsed = collapsed.is_some();
             let lines =
                 collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(body).to_vec());
-            self.push_live_segment(lines, drawn_collapsed, thinking_style().gutter(), seg_frame);
+            self.push_live_segment(
+                lines,
+                drawn_collapsed,
+                thinking_style().gutter(),
+                seg_frame,
+                Vec::new(),
+            );
         }
         if !self.streaming_text.is_empty() {
-            let lines = self.streaming_text.render_lines(body).to_vec();
-            self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame);
+            let text = self.streaming_text.tick_visible();
+            let lines = self
+                .image_picker
+                .as_ref()
+                .and_then(|_| svg_lines(text, body, &mut svgs, Some(STREAMING_MAX_LINE_BYTES)))
+                .unwrap_or_else(|| self.streaming_text.visible_lines(body).to_vec());
+            self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame, svgs);
         }
     }
 
@@ -2226,12 +2255,14 @@ impl MessagesPanel {
         collapsed: bool,
         gutter: Span<'static>,
         frame: SegmentFrame,
+        svgs: Vec<SvgPreview>,
     ) {
         self.cache.push_spacer_if_needed(frame);
         let mut seg = Segment::with_lines(lines, None);
         seg.gutter = Some(gutter);
         seg.frame = frame;
         seg.truncation.output = collapsed;
+        seg.svgs = svgs;
         self.cache.push(seg);
     }
 
@@ -2995,7 +3026,7 @@ impl MessagesPanel {
         seg.update_with_reuse(tl, &self.hl_worker);
     }
 
-    fn rebuild_line_cache(&mut self) {
+    fn rebuild_line_cache(&mut self, live_svgs: &mut Vec<SvgPreview>) {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
@@ -3081,15 +3112,20 @@ impl MessagesPanel {
                 seg.apply_highlight(tl, &self.hl_worker);
                 self.cache.push(seg);
             } else {
+                let mut seg = Segment::with_lines(Vec::new(), Some(i));
+                if matches!(msg.role, DisplayRole::Assistant) && msg.plan_path.is_none() {
+                    seg.svgs = mem::take(live_svgs);
+                }
                 let view = message_view(
                     msg,
+                    self.image_picker.as_ref().map(|_| &mut seg.svgs),
                     self.thinking_lines,
                     self.clock_format,
                     msg_width,
                     elapsed_ms,
                 );
                 self.cache.push_spacer_if_needed(seg_frame);
-                let mut seg = Segment::with_lines(view.lines, Some(i));
+                seg.set_lines(view.lines);
                 seg.is_user = matches!(msg.role, DisplayRole::User);
                 seg.gutter = view.gutter;
                 seg.frame = seg_frame;
@@ -3195,7 +3231,7 @@ impl MessagesPanel {
     }
 
     fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {
-        let Some(seg) = self.cache.get(seg_idx) else {
+        let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
         let Some(msg_idx) = seg.msg_index else {
@@ -3207,14 +3243,12 @@ impl MessagesPanel {
         };
         let view = message_view(
             msg,
+            self.image_picker.as_ref().map(|_| &mut seg.svgs),
             self.thinking_lines,
             self.clock_format,
             inner_width,
             self.started_at.elapsed().as_millis(),
         );
-        let Some(seg) = self.cache.get_mut(seg_idx) else {
-            return;
-        };
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
         seg.truncation.output = view.collapsed;
@@ -3325,6 +3359,79 @@ fn message_search_text(msg: &DisplayMessage) -> String {
     format!("{marker}{}{}", message_label(msg, &style), msg.text)
 }
 
+fn svg_lines(
+    text: &str,
+    body: u16,
+    svgs: &mut Vec<SvgPreview>,
+    max_line_bytes: Option<usize>,
+) -> Option<Vec<Line<'static>>> {
+    if !text.contains("```") {
+        svgs.clear();
+        return None;
+    }
+    let style = assistant_style();
+    let render = |part: &str| {
+        text_to_lines(
+            part,
+            "",
+            style.text_style,
+            style.label_style(),
+            body,
+            max_line_bytes,
+        )
+    };
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    let mut row = 0u16;
+    let mut count = 0;
+    for (range, code) in maki_markdown::svg_fences(text) {
+        if code.is_empty() || code.len() > MAX_SVG_BYTES {
+            continue;
+        }
+        if !svgs
+            .get(count)
+            .is_some_and(|svg| svg.image.matches_svg(code))
+        {
+            svgs.truncate(count);
+            svgs.push(SvgPreview {
+                image: InlineImage::svg(code),
+                row: None,
+            });
+        }
+        let svg = &mut svgs[count];
+        count += 1;
+        svg.row = None;
+        if svg.image.protocol(body).is_none() {
+            continue;
+        }
+        let before = text[offset..range.start].trim_matches('\n');
+        if !before.is_empty() {
+            if offset != 0 {
+                lines.push(Line::default());
+                row = row.saturating_add(1);
+            }
+            let part = render(before);
+            row = row.saturating_add(total_rows(&part, body));
+            lines.extend(part);
+        }
+        svg.row = Some(row);
+        let height = svg.image.height();
+        lines.resize(lines.len() + usize::from(height), Line::default());
+        row = row.saturating_add(height);
+        offset = range.end;
+    }
+    svgs.truncate(count);
+    if offset == 0 {
+        return None;
+    }
+    let rest = text[offset..].trim_start_matches('\n');
+    if !rest.is_empty() {
+        lines.push(Line::default());
+        lines.extend(render(rest));
+    }
+    Some(lines)
+}
+
 struct MessageView {
     lines: Vec<Line<'static>>,
     gutter: Option<Span<'static>>,
@@ -3336,6 +3443,7 @@ struct MessageView {
 /// they sit behind.
 fn message_view(
     msg: &DisplayMessage,
+    svgs: Option<&mut Vec<SvgPreview>>,
     mode: ThinkingLines,
     clock_format: ClockFormat,
     width: u16,
@@ -3382,7 +3490,13 @@ fn message_view(
             collapsed: true,
         };
     }
-    let mut lines = if matches!(msg.role, DisplayRole::Notice)
+    let mut lines = if matches!(msg.role, DisplayRole::Assistant)
+        && msg.plan_path.is_none()
+        && let Some(svgs) = svgs
+        && let Some(lines) = svg_lines(&msg.text, body, svgs, None)
+    {
+        lines
+    } else if matches!(msg.role, DisplayRole::Notice)
         && msg.detail.is_some()
         && msg.task_end.is_none()
     {

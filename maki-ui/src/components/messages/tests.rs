@@ -20,6 +20,7 @@ use maki_providers::ImageMediaType;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
+use ratatui_image::{FontSize, picker::ProtocolType};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -37,6 +38,97 @@ const GROUP_RESIZE_TEXT: &str =
 const GROUP_RESIZE_DURATION: Duration = Duration::from_millis(7430);
 const GROUP_RESIZE_TOKENS: usize = 1234;
 const GROUP_RESIZE_DURATION_TEXT: &str = "(7.43s)";
+
+const SVG_CODE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 1"><rect width="8" height="1"/></svg>"#;
+
+fn svg_panel(protocol: ProtocolType) -> MessagesPanel {
+    let mut panel = panel_with_tools(&[]);
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(FontSize::new(8, 16));
+    picker.set_protocol_type(protocol);
+    panel.image_picker = Some(picker);
+    panel
+}
+
+fn finish_images(panel: &mut MessagesPanel) {
+    terminal_image::finish_decodes();
+    assert_eq!(panel.refresh_images(), Dirty::YES);
+}
+
+#[test_case(ProtocolType::Kitty, "\u{10eeee}"; "kitty")]
+#[test_case(ProtocolType::Iterm2, ";height=1;"; "iterm")]
+fn svg_stream_renders_in_place_and_survives_flush(protocol: ProtocolType, marker: &str) {
+    let mut panel = svg_panel(protocol);
+    let open = format!("before\n```SVG\n{SVG_CODE}\n");
+    panel.streaming_text.set_buffer(&open);
+    let first = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&first).contains("<svg"));
+    assert!(panel.cache.segments()[0].svgs.is_empty());
+    let closed = format!("{open}```\nafter");
+    panel.streaming_text.set_buffer(&closed);
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let live = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&live);
+    assert!(!text.contains("<svg"));
+    let (before, after) = text.split_once(marker).unwrap();
+    assert!(before.contains("before"));
+    assert!(after.contains("after"));
+    panel.flush();
+    let saved = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.messages[0].text, closed);
+    assert!(buffer_text(&saved).contains(marker));
+    assert!(!buffer_text(&saved).contains("<svg"));
+    let clipped = render(&mut panel, VIEW_WIDTH, 3);
+    let visible = buffer_text(&clipped);
+    let mut rows = visible.lines();
+    assert!(rows.next().unwrap().contains(marker));
+    assert!(!rows.next().unwrap().contains(marker));
+    assert!(rows.next().unwrap().contains("after"));
+    let height = panel.cache.segments()[0].height(VIEW_WIDTH);
+    render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
+    finish_images(&mut panel);
+    let narrow = render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
+    assert!(buffer_text(&narrow).contains(marker));
+    assert!(panel.cache.segments()[0].height(GROUP_RESIZE_NARROW) < height);
+}
+
+#[test]
+fn svg_multiple_blocks_keep_wrapped_text_and_invalid_code() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    let block = format!("```svg\n{SVG_CODE}\n```");
+    let text = format!(
+        "{}\n{block}\n```svg\n<broken>\n```\n{block}\ntail",
+        "a".repeat(VIEW_WIDTH as usize)
+    );
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, text));
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let output = buffer_text(&terminal);
+    let (first, rest) = output.split_once(",U=1,").unwrap();
+    let (middle, last) = rest.split_once(",U=1,").unwrap();
+    assert_eq!(first.lines().count(), 4);
+    assert!(middle.contains("<broken>"));
+    assert!(last.contains("tail"));
+    assert!(!output.contains("<svg"));
+}
+
+#[test_case(false, DisplayRole::Assistant; "no_graphics")]
+#[test_case(true, DisplayRole::User; "user_input")]
+fn svg_code_stays_visible(graphics: bool, role: DisplayRole) {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    if !graphics {
+        panel.image_picker = None;
+    }
+    panel.push(DisplayMessage::new(
+        role,
+        format!("```svg\n{SVG_CODE}\n```"),
+    ));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(panel.cache.segments()[0].svgs.is_empty());
+    assert!(buffer_text(&terminal).contains("<svg"));
+}
 
 #[test_case(false ; "live")]
 #[test_case(true ; "loaded")]
@@ -70,10 +162,7 @@ fn tool_images_survive_snapshot_rebuilds(loaded: bool) {
     let index = panel.cache.find_by_tool_id(TOOL_ID).unwrap();
     let segment = panel.cache.get(index).unwrap();
     assert_eq!(segment.images.len(), 1);
-    assert!(
-        Arc::ptr_eq(&segment.images[0].source().data, &source.data),
-        "{SAME_IMAGE}"
-    );
+    assert!(segment.images[0].matches_raster(&source), "{SAME_IMAGE}");
     assert_eq!(
         image_fallback(segment, &terminal),
         (0, false),
@@ -3861,7 +3950,7 @@ fn spinner_updates_preserve_display_mode(compact: bool) {
         child.name = "read".into();
         batch.children.push(child);
     }
-    panel.rebuild_line_cache();
+    panel.rebuild_line_cache(&mut Vec::new());
     panel.update_spinners();
     let mut indicators = 0;
     for segment in panel.cache.segments() {
@@ -4474,7 +4563,7 @@ fn compact_tools_header_snapshot_updates_group_entry_summary(
     });
     panel.tool_done(done(TOOL_ID));
     panel.seal_open_group();
-    panel.rebuild_line_cache();
+    panel.rebuild_line_cache(&mut Vec::new());
 
     panel.tool_header_snapshot(TOOL_ID, BufferSnapshot::plain_text(header.into()), Some(1));
 

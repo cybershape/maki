@@ -1,7 +1,7 @@
 use std::io::{Cursor, IsTerminal, stdout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
@@ -20,7 +20,7 @@ use tokio::sync::oneshot::{self, Receiver};
 
 use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 use crate::repaint::Dirty;
-use crate::{terminal, tty_probe};
+use crate::{svg, terminal, tty_probe};
 
 pub(crate) const IMAGE_TOP_PADDING: u16 = 1;
 const MAX_IMAGE_ROWS: u16 = 20;
@@ -36,6 +36,17 @@ static CELL_SIZE: Mutex<Option<Size>> = Mutex::new(None);
 /// is single threaded to bound syntect's regex cache, and a multi-megabyte
 /// decode queued ahead of the transcript's highlight jobs stalls the whole UI.
 static DECODE_JOBS: LazyLock<Sender<Job>> = LazyLock::new(|| job_thread(DECODE_THREAD));
+
+#[cfg(test)]
+pub(crate) fn finish_decodes() {
+    let (tx, rx) = oneshot::channel();
+    DECODE_JOBS
+        .send(Box::new(move || {
+            let _ = tx.send(());
+        }))
+        .unwrap();
+    rx.blocking_recv().unwrap();
+}
 
 fn cell_size(width: u16, height: u16) -> Option<Size> {
     (width.min(height) > 0 && width.max(height) <= MAX_CELL_PIXELS)
@@ -122,8 +133,14 @@ enum ImageState {
     Failed,
 }
 
+#[derive(Clone)]
+enum Source {
+    Raster(ImageSource),
+    Svg(Arc<str>),
+}
+
 pub(crate) struct InlineImage {
-    source: ImageSource,
+    source: Source,
     state: ImageState,
     /// The line a terminal without graphics gets instead of the pixels, or
     /// `None` where the text around the image already names it. Both the row
@@ -134,7 +151,7 @@ pub(crate) struct InlineImage {
 impl InlineImage {
     pub fn new(source: ImageSource, fallback: Option<&'static str>) -> Self {
         Self {
-            source,
+            source: Source::Raster(source),
             state: ImageState::Idle { height: 0 },
             fallback,
         }
@@ -142,6 +159,7 @@ impl InlineImage {
 
     #[cfg(test)]
     pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
+        let source = Source::Raster(source);
         let protocol = encode(&source, picker, width)?;
         Ok(Self {
             source,
@@ -150,8 +168,20 @@ impl InlineImage {
         })
     }
 
-    pub fn source(&self) -> &ImageSource {
-        &self.source
+    pub fn svg(code: &str) -> Self {
+        Self {
+            source: Source::Svg(Arc::from(code)),
+            state: ImageState::Idle { height: 0 },
+            fallback: None,
+        }
+    }
+
+    pub fn matches_svg(&self, code: &str) -> bool {
+        matches!(&self.source, Source::Svg(source) if source.as_ref() == code)
+    }
+
+    pub fn matches_raster(&self, source: &ImageSource) -> bool {
+        matches!(&self.source, Source::Raster(old) if Arc::ptr_eq(&old.data, &source.data))
     }
 
     pub fn fallback(&self) -> Option<&'static str> {
@@ -240,7 +270,7 @@ impl InlineImage {
     }
 }
 
-fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
+fn decode_raster(source: &ImageSource) -> Result<DynamicImage> {
     ensure!(
         source.data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
         "Image exceeds 20MB limit"
@@ -256,12 +286,23 @@ fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedPro
         u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS as u64,
         "Image exceeds pixel limit"
     );
-    let image = DynamicImage::from_decoder(decoder)?;
+    Ok(DynamicImage::from_decoder(decoder)?)
+}
+
+fn encode(source: &Source, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
     let font = picker.font_size();
     let size = Size::new(
         width.min(u16::MAX / font.width),
         MAX_IMAGE_ROWS.min(u16::MAX / font.height),
     );
+    let image = match source {
+        Source::Raster(source) => decode_raster(source)?,
+        Source::Svg(source) => svg::rasterize(
+            source,
+            u32::from(size.width * font.width),
+            u32::from(size.height * font.height),
+        )?,
+    };
     let resize = Resize::default();
     let size = resize.size_for(&image, font, size);
     let image = if picker.protocol_type() == ProtocolType::Iterm2 {
@@ -340,7 +381,7 @@ mod tests {
         #[allow(deprecated)]
         let mut picker = Picker::from_fontsize(FontSize::new(1, 1));
         picker.set_protocol_type(ProtocolType::Halfblocks);
-        let mut image = InlineImage::new(source.clone(), Some(IMAGE_PLACEHOLDER));
+        let mut image = InlineImage::new(source, Some(IMAGE_PLACEHOLDER));
         image.prepare(&picker, 0);
         assert!(
             matches!(image.state, ImageState::Idle { .. }),
@@ -357,7 +398,7 @@ mod tests {
         // decode thread, which is how this test would start failing at 3am on a
         // loaded machine.
         let (tx, result) = oneshot::channel();
-        assert!(tx.send(encode(&source, &picker, IMAGE_WIDTH)).is_ok());
+        assert!(tx.send(encode(&image.source, &picker, IMAGE_WIDTH)).is_ok());
         image.state = ImageState::Pending {
             width: IMAGE_WIDTH,
             height: 1,

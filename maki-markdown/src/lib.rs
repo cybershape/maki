@@ -4,6 +4,8 @@
 //! `Emphasis` (bold, italic, strike). They compose freely, so `***x***` is
 //! bold+italic, and code inside bold keeps both.
 
+use std::ops::Range;
+
 pub mod math;
 mod mermaid;
 pub mod render;
@@ -166,6 +168,13 @@ pub fn parse(text: &str) -> Vec<Block> {
         blocks.extend(split_normal_blocks(rest));
     }
     blocks
+}
+
+pub fn svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    CodeFences { text, pos: 0 }.filter_map(|(base, fence)| {
+        (fence.closed && fence.lang.eq_ignore_ascii_case("svg"))
+            .then_some((base + fence.before_end..base + fence.block_end, fence.code))
+    })
 }
 
 /// Moves `offset` back to the opening fence when it lands inside a code block.
@@ -1091,6 +1100,18 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].inline, "a");
         assert_eq!(lines[2].inline, "c");
+    }
+
+    #[test]
+    fn svg_fences_only_match_complete_top_level_blocks() {
+        const BLOCK: &str = "``` SVG\n<svg/>\n```";
+        let text = format!("````markdown\n{BLOCK}\n````\n图\n{BLOCK}\nafter\n```svg\nunclosed");
+        let mut fences = svg_fences(&text);
+        let (range, code) = fences.next().unwrap();
+        assert_eq!(&text[range.clone()], BLOCK);
+        assert_eq!(range.start, text.rfind(BLOCK).unwrap());
+        assert_eq!(code, "<svg/>");
+        assert!(fences.next().is_none());
     }
 
     #[test]

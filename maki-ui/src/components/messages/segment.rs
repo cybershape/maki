@@ -4,7 +4,6 @@ use crate::terminal_image::InlineImage;
 use crate::theme;
 use crate::wrap;
 use maki_providers::ImageSource;
-use std::sync::Arc;
 
 use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
@@ -113,10 +112,16 @@ impl HighlightKey {
     }
 }
 
+pub(super) struct SvgPreview {
+    pub image: InlineImage,
+    pub row: Option<u16>,
+}
+
 #[derive(Default)]
 pub(super) struct Segment {
     lines: Vec<Line<'static>>,
     pub images: Vec<InlineImage>,
+    pub svgs: Vec<SvgPreview>,
     pub tool_id: Option<String>,
     /// Drawn on the first row only, left of the body. The height cache does
     /// not see it, so set it before `set_lines`.
@@ -206,19 +211,24 @@ impl Segment {
             .map(|(source, fallback)| {
                 previous
                     .next()
-                    .filter(|image| Arc::ptr_eq(&image.source().data, &source.data))
+                    .filter(|image| image.matches_raster(&source))
                     .unwrap_or_else(|| InlineImage::new(source, fallback))
             })
             .collect();
     }
 
     pub fn poll_images(&mut self) -> Dirty {
-        Dirty::any(self.images.iter_mut().map(InlineImage::poll))
+        let changed = Dirty::any(self.svgs.iter_mut().map(|svg| svg.image.poll()));
+        self.stale |= changed == Dirty::YES;
+        changed | Dirty::any(self.images.iter_mut().map(InlineImage::poll))
     }
 
     pub fn release_images(&mut self) {
         for image in &mut self.images {
             image.release();
+        }
+        for svg in &mut self.svgs {
+            svg.image.release();
         }
     }
 
