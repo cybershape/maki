@@ -225,6 +225,7 @@ pub struct ResolvedAuth {
     /// `[<slug>] top_p`, carried with the auth so whoever the slug's
     /// credentials reach (aperture routes, catalog sub-providers) sends it.
     pub top_p: Option<f64>,
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl ResolvedAuth {
@@ -238,10 +239,12 @@ impl ResolvedAuth {
             headers: parse_headers(headers).map_err(|e| header_error(slug, &e))?,
             config_headers: Vec::new(),
             top_p: None,
+            parallel_tool_calls: None,
         };
         if let Some(def) = maki_config::providers::ProvidersConfig::load().get(slug) {
             auth.apply_config_headers(slug, &def.headers)?;
             auth.top_p = def.top_p;
+            auth.parallel_tool_calls = def.parallel_tool_calls;
         }
         Ok(auth)
     }
@@ -297,6 +300,7 @@ impl ResolvedAuth {
             headers: HeaderMap::new(),
             config_headers: Vec::new(),
             top_p: None,
+            parallel_tool_calls: None,
         }
     }
 
@@ -347,6 +351,7 @@ impl ResolvedAuth {
             headers: parse_headers(headers).expect(TEST_HEADERS_INVALID),
             config_headers: Vec::new(),
             top_p: None,
+            parallel_tool_calls: None,
         }
     }
 

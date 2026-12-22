@@ -851,6 +851,9 @@ impl Provider for ResponsesProvider {
                 Self::apply_request_reasoning(&mut body, model, opts.thinking, discovered.as_ref());
             }
             apply_responses_fast(&mut body, opts.fast);
+            if let Some(parallel) = auth.parallel_tool_calls {
+                body["parallel_tool_calls"] = json!(parallel);
+            }
             if let Some(session) = session_id {
                 let _ = self.session_id.apply(session, &mut body, &mut auth);
             }
@@ -1429,6 +1432,7 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
 mod tests {
     use super::*;
     use futures::{FutureExt, StreamExt, stream};
+    use maki_config::providers::set_override;
     use serde_json::json;
     use std::io::Cursor;
     use std::iter;
@@ -2235,6 +2239,39 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             Arc::new(Mutex::new(auth)),
             Timeouts::default(),
         )
+    }
+
+    #[test_case("parallel_tool_calls = false", Some(false) ; "disabled")]
+    #[test_case("parallel_tool_calls = true", Some(true) ; "enabled")]
+    #[test_case("", None ; "provider_default")]
+    #[tokio::test]
+    async fn responses_parallel_tool_calls(setting: &str, expected: Option<bool>) {
+        let (base_url, requests) = serve(&[COMPLETE]);
+        let provider = {
+            let config = toml::from_str(&format!("[responses]\n{setting}")).unwrap();
+            let _guard = set_override(config);
+            frame_provider(base_url)
+        };
+        let model = Model::from_spec(FRAME_MODEL).unwrap();
+        let (tx, _rx) = unbounded_channel();
+        provider
+            .stream_message(
+                &model,
+                &[],
+                FRAME_PROMPT,
+                &json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION}]),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let body = requests.lock().unwrap()[0].json();
+        assert_eq!(
+            body.get("parallel_tool_calls"),
+            expected.map(Value::Bool).as_ref()
+        );
+        assert_eq!(body["tools"][0]["name"], TOOL_NAME);
     }
 
     fn frame_user(frame: MakiId, effort: Effort) -> Message {
