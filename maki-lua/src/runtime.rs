@@ -909,7 +909,7 @@ impl TaskCell {
             call: None,
             background_hook: None,
             deadline_changed: watch::Sender::new(()),
-            bufs: BufferStore::new(),
+            bufs: BufferStore::default(),
             live,
             root_buf: None,
             live_sink: None,
@@ -6596,7 +6596,7 @@ mod tests {
 
     fn test_lua() -> Lua {
         let lua = Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -6881,7 +6881,7 @@ mod tests {
         let scope = TaskScope::new(&lua, task_cell(None));
         let handle = {
             let _active = scope.enter();
-            let handle = with_task_bufs(&lua, |store| store.create()).unwrap();
+            let handle = BufHandle::scratch();
             lua.globals()
                 .set("buf", lua.create_userdata(handle.clone()).unwrap())
                 .unwrap();
@@ -6895,12 +6895,12 @@ mod tests {
         let shared = Arc::clone(&handle.buf);
         shared.append(SnapshotLine { spans: vec![] });
         assert!(lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&shared).is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
         shared.append(SnapshotLine { spans: vec![] });
         assert!(!lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&shared).is_none());
     }
 
     fn task_cell(live: Option<LiveCtx>) -> TaskCell {
