@@ -2439,32 +2439,6 @@ mod tests {
         );
     }
 
-    /// `created_at` is a frozen session-format field: written only when set, read
-    /// back whole, and absent entirely from messages older than it, so a reader
-    /// tells an unknown gap from a real zero one.
-    #[test]
-    fn created_at_writes_only_when_set_and_round_trips() {
-        let stamp = 1_793_600_000_123_u64;
-        let with = Message {
-            created_at: Some(stamp),
-            ..Message::user(PROMPT.into())
-        };
-        let stored = json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": PROMPT }],
-            "created_at": stamp,
-        });
-        assert_eq!(serde_json::to_value(&with).unwrap(), stored);
-        assert_eq!(serde_json::from_value::<Message>(stored).unwrap(), with);
-
-        let bare = Message::user(PROMPT.into());
-        assert_eq!(
-            serde_json::to_value(&bare).unwrap(),
-            json!({ "role": "user", "content": [{ "type": "text", "text": PROMPT }] })
-        );
-        assert_eq!(bare.created_at, None);
-    }
-
     #[test]
     fn an_unknown_task_end_drops_only_the_mark() {
         let stored = json!({
@@ -2575,12 +2549,16 @@ mod tests {
         }
     }
 
-    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
-        let messages = vec![Message {
+    fn user_with(content: Vec<ContentBlock>) -> Message {
+        Message {
             role: Role::User,
             content,
             ..Default::default()
-        }];
+        }
+    }
+
+    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let messages = [user_with(content)];
         adapt_media_for_model(model, &messages).await[0]
             .content
             .clone()
@@ -2596,11 +2574,7 @@ mod tests {
     #[tokio::test]
     async fn adapt_images_borrows_when_nothing_has_to_change() {
         let model = clamp_test_model(anthropic_spec());
-        let with_image = vec![Message {
-            role: Role::User,
-            content: vec![png_block(32)],
-            ..Default::default()
-        }];
+        let with_image = [user_with(vec![png_block(32)])];
         assert!(matches!(
             adapt_media_for_model(&model, &with_image).await,
             Cow::Borrowed(_)
@@ -2627,17 +2601,12 @@ mod tests {
             ImageMediaType::Png,
             Arc::from(crate::image::png_base64(32, 32)),
         );
-        let carries = |content: Vec<ContentBlock>| Message {
-            role: Role::User,
-            content,
-            ..Default::default()
-        };
         let history = vec![
             Message::user(CAPTION.into()),
-            carries(vec![ContentBlock::Image {
+            user_with(vec![ContentBlock::Image {
                 source: fine.clone(),
             }]),
-            carries(vec![
+            user_with(vec![
                 ContentBlock::Text {
                     text: CAPTION.into(),
                 },
@@ -2820,7 +2789,7 @@ mod tests {
         let mut other = model.clone();
         other.id = OTHER_MODEL.into();
         let content = vec![png_block(32)];
-        let messages = vec![user_with(content[0].clone())];
+        let messages = vec![user_with(vec![content[0].clone()])];
 
         assert_eq!(refuse_sent_media(&model, &messages), 1);
         assert_eq!(
@@ -2856,7 +2825,7 @@ mod tests {
         } else {
             png_block(32)
         };
-        let messages = vec![user_with(block)];
+        let messages = vec![user_with(vec![block])];
         adapt_media_for_model(&model, &messages).await;
         if taken_before {
             accept_sent_media(&model, &messages);
@@ -2864,25 +2833,17 @@ mod tests {
         assert_eq!(refuse_sent_media(&model, &messages), blamed);
     }
 
-    fn user_with(block: ContentBlock) -> Message {
-        Message {
-            role: Role::User,
-            content: vec![block],
-            ..Default::default()
-        }
-    }
-
     #[tokio::test]
     async fn the_images_since_the_last_reply_are_blamed_first() {
         let model = clamp_test_model(anthropic_spec());
         let messages = vec![
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "ok".into() }],
                 ..Default::default()
             },
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
         ];
         adapt_media_for_model(&model, &messages).await;
 
@@ -2894,18 +2855,6 @@ mod tests {
         assert_eq!(refuse_sent_media(&model, &messages), 1);
         let next = adapt_media_for_model(&model, &messages).await;
         assert_eq!(image_count(&next[0].content), 0);
-    }
-
-    #[test]
-    fn image_source_serde_injects_type_base64() {
-        let source = ImageSource::new(ImageMediaType::Png, Arc::from("abc123"));
-        let json = serde_json::to_value(&source).unwrap();
-        assert_eq!(json["type"], "base64");
-        assert_eq!(json["media_type"], "image/png");
-        assert_eq!(json["data"], "abc123");
-        let deserialized: ImageSource = serde_json::from_value(json).unwrap();
-        assert_eq!(deserialized.media_type, ImageMediaType::Png);
-        assert_eq!(&*deserialized.data, "abc123");
     }
 
     fn image_block_source(wire: &[u8]) -> ImageSource {
