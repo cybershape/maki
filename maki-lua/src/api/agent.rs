@@ -48,7 +48,7 @@ use tracing::info;
 use super::herdr::Worker;
 use crate::HERDR_CHILD_PLUGIN;
 use crate::api::session::{not_live, required_session};
-use crate::api::tool::{audiences_to_lua, format_name, mcp_js_names, parse_audience};
+use crate::api::tool::{audiences_to_lua, format_name, manifest_keys, mcp_js_names, parse_audience};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
@@ -261,11 +261,6 @@ fn delegated_reach(
         clauses.join("; "),
         fixes.join(", ")
     ))
-}
-
-fn manifest_keys(perms: &[Permission]) -> String {
-    let keys: Vec<&str> = perms.iter().map(|perm| perm.manifest_key()).collect();
-    keys.join(", ")
 }
 
 /// Task scope remembers the opening task so its end can retire the entry.
