@@ -155,7 +155,6 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "task",
     "thinking",
     "todo_write",
-    "view_image",
     "webfetch",
     "websearch",
     "write",
@@ -638,9 +637,15 @@ impl RawConfig {
     /// passed in rather than stored, because an installed package is host
     /// state: it is not written in any config file and must not survive a
     /// merge between two of them.
-    pub fn into_config(self, packages: &[String]) -> Result<Config, ConfigError> {
+    pub fn into_config(mut self, packages: &[String]) -> Result<Config, ConfigError> {
+        // Preserve the old image opt-out without disabling text or audio in `read`.
+        let image_disabled =
+            self.plugins.remove("view_image").and_then(|p| p.enabled) == Some(false);
         self.validate_plugin_tables(packages)?;
         let mut agent = AgentConfig::from_file(self.agent);
+        if image_disabled {
+            agent.disabled_tools.push("view_image".to_owned());
+        }
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         agent.instructions.compatibility = self.compatibility.clone();
         let plugins = PluginsConfig::from_plugins_and_packages(self.plugins, packages);
@@ -5182,6 +5187,24 @@ mod tests {
         );
         assert_eq!(plugins.opts[off]["timeout_secs"], serde_json::json!(180));
     }
+    #[test_case(false ; "legacy_image_opt_out")]
+    #[test_case(true ; "legacy_image_opt_in")]
+    fn legacy_image_config_keeps_read_enabled(enabled: bool) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[plugins.view_image]\nenabled = {enabled}\n")).unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert!(config.plugins.names.iter().any(|name| name == "read"));
+        assert!(!config.plugins.names.iter().any(|name| name == "view_image"));
+        assert_eq!(
+            config
+                .agent
+                .disabled_tools
+                .iter()
+                .any(|name| name == "view_image"),
+            !enabled
+        );
+    }
+
     #[test_case("enabled = false" ; "enabled_false")]
     #[test_case("search_result_limit = 50" ; "opts_only")]
     fn unknown_plugin_name_errors(body: &str) {

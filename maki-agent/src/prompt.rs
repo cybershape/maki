@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use maki_providers::Model;
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::template::Vars;
@@ -26,6 +27,8 @@ pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone.md");
 
 const INSTRUCTIONS_MARKER: &str = "instructions";
 const INSTRUCTIONS_SLOT: &str = "{{instructions}}";
+const INPUT_MODALITIES: &str = "{input_modalities}";
+pub(crate) const INPUT_MODALITIES_LABEL: &str = "Supported input modalities:";
 
 /// Singleton slots retain only the last contribution. Aggregate slots append
 /// every contribution to the selected section default.
@@ -233,6 +236,39 @@ impl ResolvedPrompts {
     /// plugin text and project instructions are never recursively rendered.
     pub fn render(&self, prompt: PromptId, vars: &Vars, instructions: &str) -> String {
         self.render_with_tools(prompt, vars, instructions, &|_| true)
+    }
+
+    /// Returns the prompt and the input capabilities it actually states.
+    pub fn render_for_model(
+        &self,
+        prompt: PromptId,
+        vars: &Vars,
+        instructions: &str,
+        model: &Model,
+        is_tool_enabled: &impl Fn(&str) -> bool,
+    ) -> (String, Option<&'static str>) {
+        let modalities = model.input_modalities();
+        let spec = model.spec();
+        if self.has_template(prompt) || prompt == PromptId::Plan {
+            let vars = vars
+                .clone()
+                .set("{model}", spec)
+                .set(INPUT_MODALITIES, modalities);
+            let text = self.render_with_tools(prompt, &vars, instructions, is_tool_enabled);
+            let declared = self.template(prompt).contains(INPUT_MODALITIES);
+            return (text, declared.then_some(modalities));
+        }
+        let env = vars.apply("{environment}");
+        let environment =
+            format!("{env}\n- Model: {spec}\n- {INPUT_MODALITIES_LABEL} {modalities}");
+        let text = if prompt == PromptId::System {
+            let instructions = format!("\n\n{environment}{instructions}");
+            self.render_with_tools(prompt, vars, &instructions, is_tool_enabled)
+        } else {
+            let vars = Vars::new().set("{environment}", environment);
+            self.render_with_tools(prompt, &vars, instructions, is_tool_enabled)
+        };
+        (text, Some(modalities))
     }
 
     pub fn render_with_tools(

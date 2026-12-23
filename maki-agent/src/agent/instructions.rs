@@ -160,15 +160,11 @@ pub fn build_system_prompt(
     model: &Model,
     tools: &RequestTools,
 ) -> String {
-    let vars = vars.clone().set("{model}", model.spec());
-    let is_enabled = |name: &str| tools.is_enabled(name);
-    if slots.has_template(PromptId::System) {
-        return slots.render_with_tools(PromptId::System, &vars, instructions, &is_enabled);
-    }
-    let env = vars.apply("\n\n{environment}");
-    let env = format!("{env}\n- Model: {}", model.spec());
-    let instructions = format!("{env}{instructions}");
-    slots.render_with_tools(PromptId::System, &vars, &instructions, &is_enabled)
+    slots
+        .render_for_model(PromptId::System, vars, instructions, model, &|name| {
+            tools.is_enabled(name)
+        })
+        .0
 }
 
 fn read_unseen(path: &Path, loaded: &LoadedInstructions) -> Option<(PathBuf, String)> {

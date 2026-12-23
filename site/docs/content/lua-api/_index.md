@@ -126,6 +126,8 @@ The rules:
 | [`maki.async.Semaphore`](#maki-async-Semaphore) | A counting semaphore for limiting how many tasks run at once. |
 | [`maki.async.Permit`](#maki-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`maki.async.Task`](#maki-async-Task) | Handle returned by `maki.async.spawn`. |
+| [`maki.audio`](#maki-audio) | Validate audio files and inspect their duration and MIME type. |
+| [`maki.audio.Audio`](#maki-audio-Audio) | Validated audio with its original encoded bytes, ready for a tool result. |
 | [`maki.base64`](#maki-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
 | [`maki.env`](#maki-env) | Paths to maki's own directories (config, state, logs, legacy). |
 | [`maki.fn`](#maki-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job control. |
@@ -481,6 +483,9 @@ Invalid UTF-8 in the returned text becomes U+FFFD.
 "full" when code such as `code_execution` made the call. Apply output limits
 only in compact mode.
 
+`ctx:supports_vision()` and `ctx:supports_audio()` report the calling
+model's input capabilities. Outside a handler they return `(nil, err)`.
+
 `ctx:context_usage()` returns `{ size, window }` for the agent that made
 the call: the tokens in its context and its context window, as they were
 when the call started. A subagent gets its own numbers. Outside a handler,
@@ -510,6 +515,7 @@ as in `start` and restore, it returns `(nil, err)`.
     - `diff_before` (`string`) Before text of the diff.
     - `diff_after` (`string`) After text of the diff.
     - `image` (`maki.image.Image|table`) An Image, or { media_type: string, data: string } base64 image.
+    - `audio` (`maki.audio.Audio`) Audio returned by `maki.audio.decode`. A result may include either `image` or `audio`.
     - `state` (`any`) Serializable state forwarded to restore.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
@@ -1595,6 +1601,10 @@ prompt for a subagent session.
 
   Optional fields:
 
+  - `dynamic` (`boolean?`) return a single-use prompt for `sess:prompt`'s `setup.system`
+    that tracks the session model's input capabilities.
+  - `spec` (`string?`) model to use for `{model}` and `{input_modalities}`.
+    Defaults to the caller's model.
   - `instructions` (`string|boolean?`) text inserted at the template's
     `{{instructions}}` marker.
     `true` loads project instruction files.
@@ -1603,7 +1613,7 @@ prompt for a subagent session.
     by `maki.agent.tools`. A plugin's hints are dropped when none of its
     tools are in it. Without it, the hints follow the config.
 
-**Returns:** (`string?`, `string?`) The assembled prompt string, or `(nil, err)` on failure.
+**Returns:** (`string|userdata|nil`, `string?`) Prompt text or a dynamic prompt, or `(nil, err)` on failure.
 
 **Example:**
 
@@ -1648,7 +1658,7 @@ background session of that chat would have.
   - `only` (`string[]?`) include only these tool names.
   - `except` (`string[]?`) exclude these tool names.
   - `workflow` (`boolean?`) use workflow-mode descriptions. Default: `false`.
-  - `spec` (`string?`) evaluate capability exclusions against this model spec.
+  - `spec` (`string?`) model to use when rendering tool examples.
   - `mcp` (`boolean?`) describe tools as if MCP is reachable. Default: `false`.
     Match what you pass to `maki.agent.session()`, or the descriptions
     advertise MCP tools the session cannot call.
@@ -2526,6 +2536,57 @@ Task:cancel()
 Stop the task. A task that is waiting ends right away and runs its
 `maki.async.on_cancel` hooks. A task that cancels itself stops at its
 next yield. Extra calls do nothing.
+
+
+## maki.audio {#maki-audio}
+
+Validate audio files and inspect their duration and MIME type.
+
+---
+
+### `maki.audio.decode()` {#maki-audio-decode}
+
+```lua
+maki.audio.decode({bytes})
+```
+
+Validate an audio file without transcoding it. Recordings must fit within
+20 minutes and 50 MiB including the Base64 data URL prefix.
+
+**Parameters:**
+
+- `{bytes}` (`buffer`) Complete WAV, MP3, M4A, WebM or Ogg file.
+
+**Returns:** ([`maki.audio.Audio?`](#maki-audio-Audio), `string?`) Audio handle or `(nil, err)` on failure.
+
+
+## maki.audio.Audio {#maki-audio-Audio}
+
+Validated audio with its original encoded bytes, ready for a tool result.
+
+---
+
+### `Audio:duration_ms()` {#Audio-duration_ms}
+
+```lua
+Audio:duration_ms()
+```
+
+Duration of the recording in milliseconds.
+
+**Returns:** (`integer`) Duration in milliseconds.
+
+---
+
+### `Audio:media_type()` {#Audio-media_type}
+
+```lua
+Audio:media_type()
+```
+
+Get the MIME type detected from the file contents.
+
+**Returns:** (`string`) Audio MIME type.
 
 
 ## maki.base64 {#maki-base64}
@@ -4090,6 +4151,7 @@ maki.json.encode({value})
 Turn a Lua value into a JSON string. Tables, strings, numbers,
 booleans, nil, and `maki.NIL` (which becomes null) all work. A
 `maki.image.Image` becomes `{ type = "base64", media_type, data }`.
+`maki.audio.Audio` becomes `{ media_type, data, duration_ms }` with Base64 data.
 Functions, threads, other userdata, and tables that contain themselves
 cannot be encoded.
 
@@ -4762,7 +4824,7 @@ works from slash commands and headless embeddings.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, provider_display,
   family, subsidised_by?, context_window, max_output_tokens?, free?,
-  supports_thinking, supports_vision, pricing?, sources}`, or nil and an
+  supports_thinking, supports_vision, supports_audio, pricing?, sources}`, or nil and an
   error.
 
   `family` is `"generic"`, `"claude"`, `"gpt"`, `"gemini"`, `"glm"` or
@@ -5736,6 +5798,7 @@ milliseconds, and nil for messages saved before the field existed.
 { type = "tool_use", id, name, input, thought_signature? }
 { type = "tool_result", tool_use_id, content, is_error?, loaded_tools? }
 { type = "image", source = maki.image.Image }
+{ type = "audio", source = maki.audio.Audio }
 ```
 
 `signature`, `thought_signature`, `data` and `loaded_tools` are opaque:
@@ -5937,8 +6000,8 @@ are bound to a system prompt the new session will not have. `model` is
 stored as given and resolved when the session opens, falling back with a
 warning like any resume.
 
-Image sources may be a `maki.image.Image` or the
-`{ type = "base64", media_type, data }` table `maki.json` gives. An empty
+Image and audio sources accept handles or their `maki.json` representations.
+An empty
 table where a list belongs (`messages`, a message's `content`) is refused,
 since nothing tells it from an empty object: copy with `maki.deepcopy`,
 which keeps the tag. Fields `new` does not know are ignored.

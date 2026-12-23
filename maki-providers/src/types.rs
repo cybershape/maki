@@ -40,6 +40,105 @@ pub const CONTEXT_UPDATE_WITHOUT_FACTS: &str = "a context_update message must ca
 /// they are a fabricated or corrupted message, not something to drop.
 pub const FACTS_WITHOUT_CONTEXT_UPDATE: &str = "only a context_update message carries facts";
 pub const UNKNOWN_IMAGE_MEDIA_TYPE: &str = "unknown image media type";
+pub const AUDIO_PLACEHOLDER: &str = "[audio]";
+const AUDIO_OMITTED_NOTE: &str = "[audio omitted: the current model does not support audio input]";
+const AUDIO_REFUSED_NOTE: &str = "[audio omitted: the server refused a request carrying it]";
+const MAX_AUDIO_URL_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "&'static str", try_from = "String")]
+pub enum AudioMediaType {
+    Wav,
+    Mp3,
+    M4a,
+    Webm,
+    Ogg,
+}
+
+impl AudioMediaType {
+    pub const ALL: [Self; 5] = [Self::Wav, Self::Mp3, Self::M4a, Self::Webm, Self::Ogg];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Mp3 => "audio/mpeg",
+            Self::M4a => "audio/mp4",
+            Self::Webm => "audio/webm",
+            Self::Ogg => "audio/ogg",
+        }
+    }
+
+    pub const fn max_raw_bytes(self) -> usize {
+        let prefix = "data:;base64,".len() + self.as_str().len();
+        (MAX_AUDIO_URL_BYTES - prefix) / 4 * 3
+    }
+}
+
+impl From<AudioMediaType> for &'static str {
+    fn from(value: AudioMediaType) -> Self {
+        value.as_str()
+    }
+}
+
+impl TryFrom<String> for AudioMediaType {
+    type Error = &'static str;
+
+    fn try_from(mime: String) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == mime)
+            .ok_or("unknown audio media type")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AudioSource {
+    pub media_type: AudioMediaType,
+    #[serde(deserialize_with = "shared_payload")]
+    pub data: Arc<str>,
+    pub duration_ms: u64,
+    #[serde(skip)]
+    answers: ServerAnswers,
+}
+
+fn shared_payload<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+    #[derive(Deserialize)]
+    struct Payload<'a>(#[serde(borrow)] Cow<'a, str>);
+    Ok(intern::shared_str(&Payload::deserialize(deserializer)?.0))
+}
+
+impl AudioSource {
+    pub fn new(media_type: AudioMediaType, data: Arc<str>, duration_ms: u64) -> Self {
+        Self {
+            media_type,
+            data,
+            duration_ms,
+            answers: ServerAnswers::default(),
+        }
+    }
+
+    pub fn to_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type.as_str(), self.data)
+    }
+}
+
+impl fmt::Debug for AudioSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioSource")
+            .field("media_type", &self.media_type)
+            .field("duration_ms", &self.duration_ms)
+            .field("base64_len", &self.data.len())
+            .finish()
+    }
+}
+
+impl PartialEq for AudioSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.media_type == other.media_type
+            && self.duration_ms == other.duration_ms
+            && self.data == other.data
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageMediaType {
@@ -86,7 +185,7 @@ impl<'de> Deserialize<'de> for ImageMediaType {
 pub struct ImageSource {
     pub media_type: ImageMediaType,
     pub data: Arc<str>,
-    /// What [`adapt_images_for_model`] has to do with `data` before a provider
+    /// What [`adapt_media_for_model`] has to do with `data` before a provider
     /// will take it, decided at most once. It describes the payload, so it
     /// rides with it: every clone shares one verdict, and it dies with the
     /// pixels instead of outliving them in a side table.
@@ -96,7 +195,7 @@ pub struct ImageSource {
     /// It is kept per model because an answer tells us as much about the
     /// server as about the pixels, so other models still get an image one of
     /// them refused, and the next run that loads the session asks again.
-    answers: Arc<Mutex<Vec<ServerAnswer>>>,
+    answers: ServerAnswers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,19 +231,14 @@ impl fmt::Debug for ImageSource {
 
 impl<'de> Deserialize<'de> for ImageSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Borrowed so a block read from its buffered `Value` copies the
-        // payload once, into the final `Arc`. A reader that cannot lend
-        // strings hands over an owned one instead.
         #[derive(Deserialize)]
-        struct Wire<'a> {
+        struct Wire {
             media_type: ImageMediaType,
-            #[serde(borrow)]
-            data: Cow<'a, str>,
+            #[serde(deserialize_with = "shared_payload")]
+            data: Arc<str>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        // Base64 image payloads are the largest strings a session holds, and a
-        // load decodes each one once per record that carries it.
-        Ok(Self::new(wire.media_type, intern::shared_str(&wire.data)))
+        Ok(Self::new(wire.media_type, wire.data))
     }
 }
 
@@ -172,16 +266,21 @@ impl ImageSource {
             media_type,
             data,
             verdict: Arc::default(),
-            answers: Arc::default(),
+            answers: ServerAnswers::default(),
         }
     }
 
     pub fn to_data_url(&self) -> String {
         format!("data:{};base64,{}", self.media_type.mime(), self.data)
     }
+}
 
+#[derive(Clone, Default)]
+struct ServerAnswers(Arc<Mutex<Vec<ServerAnswer>>>);
+
+impl ServerAnswers {
     fn answers(&self) -> MutexGuard<'_, Vec<ServerAnswer>> {
-        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn answer_from(&self, model: &Model) -> Option<Answer> {
@@ -222,7 +321,7 @@ pub const IMAGE_UNUSABLE_NOTE: &str = "[image omitted: the image could not be de
 /// Past [`MAX_IMAGES`] the request itself is refused, so the oldest pixels
 /// make way rather than taking the whole session down.
 pub const IMAGE_EVICTED_NOTE: &str = "[image omitted: too many images in this conversation]";
-/// See [`refuse_sent_images`].
+/// See [`refuse_sent_media`].
 const IMAGE_REFUSED_NOTE: &str = "[image omitted: the server refused a request carrying it]";
 /// Stands in for the text of a message that carries only images, both in model
 /// context and in the transcript. One const so the two can never drift apart.
@@ -246,94 +345,90 @@ pub fn is_deferred_tool(tool: &Value) -> bool {
     tool[DEFER_LOADING_KEY].as_bool() == Some(true)
 }
 
-/// One image of a request, at `(message, block)`.
-struct PlannedImage {
+struct PlannedMedia {
     message: usize,
     block: usize,
-    source: ImageSource,
-    /// The note sent in its place when the model must not see it at all.
+    image: Option<ImageSource>,
+    answers: ServerAnswers,
     withheld: Option<&'static str>,
 }
 
-/// Every image in `messages`, newest first, because old screenshots are the
-/// ones a long session can spare when the request runs out of room. Both
-/// [`adapt_images_for_model`] and [`sent_images`] ask this one place, so we
-/// only ever judge images that really went out. The images are owned
-/// because a borrow of `messages` held across an await stops callers from
-/// proving their futures are `Send`.
-fn plan_images(model: &Model, messages: &[Message]) -> Vec<PlannedImage> {
-    let images: Vec<(usize, usize, &ImageSource)> = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .flat_map(|(m, message)| {
-            message
-                .content
-                .iter()
-                .enumerate()
-                .rev()
-                .filter_map(move |(b, block)| match block {
-                    ContentBlock::Image { source } => Some((m, b, source)),
-                    _ => None,
-                })
-        })
-        .collect();
-    let vision = model.supports_vision();
-    let kept = images_kept(images.len());
-    images
-        .into_iter()
-        .enumerate()
-        .map(|(newest_first, (message, block, source))| PlannedImage {
-            message,
-            block,
-            source: source.clone(),
-            withheld: if !vision {
-                Some(IMAGE_OMITTED_NOTE)
-            } else if newest_first >= kept {
-                Some(IMAGE_EVICTED_NOTE)
-            } else if source.answer_from(model) == Some(Answer::Refused) {
-                Some(IMAGE_REFUSED_NOTE)
-            } else {
-                None
-            },
-        })
-        .collect()
+fn plan_media(model: &Model, messages: &[Message]) -> Vec<PlannedMedia> {
+    let mut media = Vec::new();
+    let mut images = 0;
+    let mut vision = None;
+    let mut audio = None;
+    for (message, msg) in messages.iter().enumerate().rev() {
+        for (block, part) in msg.content.iter().enumerate().rev() {
+            let (image, answers, withheld) = match part {
+                ContentBlock::Image { source } => {
+                    images += 1;
+                    let note = if !*vision.get_or_insert_with(|| model.supports_vision()) {
+                        Some(IMAGE_OMITTED_NOTE)
+                    } else if source.answers.answer_from(model) == Some(Answer::Refused) {
+                        Some(IMAGE_REFUSED_NOTE)
+                    } else {
+                        None
+                    };
+                    (Some(source.clone()), &source.answers, note)
+                }
+                ContentBlock::Audio { source } => {
+                    let note = if !*audio.get_or_insert_with(|| model.supports_audio()) {
+                        Some(AUDIO_OMITTED_NOTE)
+                    } else if source.answers.answer_from(model) == Some(Answer::Refused) {
+                        Some(AUDIO_REFUSED_NOTE)
+                    } else {
+                        None
+                    };
+                    (None, &source.answers, note)
+                }
+                _ => continue,
+            };
+            media.push(PlannedMedia {
+                message,
+                block,
+                image,
+                answers: answers.clone(),
+                withheld,
+            });
+        }
+    }
+    if vision == Some(true) && images > MAX_IMAGES {
+        for item in media
+            .iter_mut()
+            .filter(|item| item.image.is_some())
+            .skip(images_kept(images))
+        {
+            item.withheld = Some(IMAGE_EVICTED_NOTE);
+        }
+    }
+    media
 }
 
-/// The images a request to `model` really carried: not withheld, and not
-/// swapped for a note because they would not decode.
-fn sent_images(model: &Model, messages: &[Message]) -> impl Iterator<Item = PlannedImage> {
-    plan_images(model, messages).into_iter().filter(|image| {
-        image.withheld.is_none() && !matches!(image.source.verdict.get(), Some(Fix::Drop))
+fn sent_media(model: &Model, messages: &[Message]) -> impl Iterator<Item = PlannedMedia> {
+    plan_media(model, messages).into_iter().filter(|item| {
+        item.withheld.is_none()
+            && !matches!(
+                item.image.as_ref().and_then(|image| image.verdict.get()),
+                Some(Fix::Drop)
+            )
     })
 }
 
-/// Called after the server of `model` took a request, so a later refusal
-/// never blames these images.
-pub fn accept_sent_images(model: &Model, messages: &[Message]) {
-    for image in sent_images(model, messages) {
-        image.source.record(model, Answer::Accepted);
+pub fn accept_sent_media(model: &Model, messages: &[Message]) {
+    for item in sent_media(model, messages) {
+        item.answers.record(model, Answer::Accepted);
     }
 }
 
-/// Called when the server of `model` refused a request. We guess an image it
-/// never took was the reason, so [`adapt_images_for_model`] leaves it out of
-/// every later request to that model while history keeps the pixels. An
-/// image it took before is never blamed.
-///
-/// The images since the last reply go first, because a fresh paste is the
-/// usual reason, and blaming only it keeps the cached prefix. When none of
-/// those is left, the older ones this model never took are next. They come
-/// from a resumed session (answers are never saved) or from a switch away
-/// from a model that could not see them. Returns how many were blamed.
-pub fn refuse_sent_images(model: &Model, messages: &[Message]) -> usize {
+pub fn refuse_sent_media(model: &Model, messages: &[Message]) -> usize {
     let last_reply = messages
         .iter()
         .rposition(|message| message.role == Role::Assistant);
     let blame = |older_too: bool| {
-        sent_images(model, messages)
-            .filter(|image| older_too || last_reply.is_none_or(|reply| image.message > reply))
-            .filter(|image| image.source.record(model, Answer::Refused))
+        sent_media(model, messages)
+            .filter(|item| older_too || last_reply.is_none_or(|reply| item.message > reply))
+            .filter(|item| item.answers.record(model, Answer::Refused))
             .count()
     };
     match blame(false) {
@@ -342,43 +437,35 @@ pub fn refuse_sent_images(model: &Model, messages: &[Message]) -> usize {
     }
 }
 
-/// Takes back the blame `model` put on these images. A request without them
-/// was refused too, so they were innocent, and the user should not lose them
-/// over a wrong guess. Returns how many came back.
-pub fn forgive_refused_images(model: &Model, messages: &[Message]) -> usize {
+pub fn forgive_refused_media(model: &Model, messages: &[Message]) -> usize {
     messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter(|block| matches!(block, ContentBlock::Image { source } if source.forgive(model)))
+        .filter(|block| match block {
+            ContentBlock::Image { source } => source.answers.forgive(model),
+            ContentBlock::Audio { source } => source.answers.forgive(model),
+            _ => false,
+        })
         .count()
 }
 
-/// The last stop before the wire for every image in a request, whatever put
-/// it there. For models without vision, image blocks become a text note
-/// instead of a block the API would reject, and history keeps the pixels, so
-/// switching back to a vision-capable model restores them. The same goes for
-/// images the model's server refused (see [`refuse_sent_images`]). For the
-/// rest, oversized payloads are rewritten to fit provider limits, because one
-/// image a provider refuses would otherwise fail every later request in the
-/// session too.
-pub async fn adapt_images_for_model<'a>(
+pub async fn adapt_media_for_model<'a>(
     model: &Model,
     messages: &'a [Message],
 ) -> Cow<'a, [Message]> {
     let note = |text: &str| ContentBlock::Text { text: text.into() };
     let mut edits: Vec<(usize, usize, ContentBlock)> = Vec::new();
-    for image in plan_images(model, messages) {
-        // Decoding is the slow part, so a withheld image skips it, and a long
-        // session pays nothing for the old screenshots past the cap.
-        let edit = match image.withheld {
-            Some(withheld) => note(withheld),
-            None => match fix_for_wire(&image.source).await {
+    for item in plan_media(model, messages) {
+        let edit = match (item.withheld, item.image) {
+            (Some(withheld), _) => note(withheld),
+            (None, None) => continue,
+            (None, Some(image)) => match fix_for_wire(&image).await {
                 Fix::Keep => continue,
                 Fix::Replace(source) => ContentBlock::Image { source },
                 Fix::Drop => note(IMAGE_UNUSABLE_NOTE),
             },
         };
-        edits.push((image.message, image.block, edit));
+        edits.push((item.message, item.block, edit));
     }
     if edits.is_empty() {
         return Cow::Borrowed(messages);
@@ -503,6 +590,9 @@ pub enum ContentBlock {
     },
     Image {
         source: ImageSource,
+    },
+    Audio {
+        source: AudioSource,
     },
     ReasoningEffort {
         frame: MakiId,
@@ -1041,7 +1131,11 @@ impl Message {
             && *id == frame
             && matches!(
                 rest.first(),
-                Some(ContentBlock::Text { .. } | ContentBlock::Image { .. })
+                Some(
+                    ContentBlock::Text { .. }
+                        | ContentBlock::Image { .. }
+                        | ContentBlock::Audio { .. }
+                )
             ))
         .then_some(*effort)
     }
@@ -2302,6 +2396,7 @@ mod tests {
             context_update(FactsUpdate {
                 date: Some(UPDATE_DATE.into()),
                 model: Some(STORED_MODEL.into()),
+                input_modalities: None,
                 cwd: Some(STORED_CWD.into()),
                 instructions: Some(STORED_INSTRUCTIONS.into()),
                 plan: Some(PlanChange::Entered(UPDATE_PLAN.into())),
@@ -2486,7 +2581,7 @@ mod tests {
             content,
             ..Default::default()
         }];
-        adapt_images_for_model(model, &messages).await[0]
+        adapt_media_for_model(model, &messages).await[0]
             .content
             .clone()
     }
@@ -2507,7 +2602,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(matches!(
-            adapt_images_for_model(&model, &with_image).await,
+            adapt_media_for_model(&model, &with_image).await,
             Cow::Borrowed(_)
         ));
 
@@ -2515,7 +2610,7 @@ mod tests {
         text_only_model.supports_vision_override = Some(false);
         let no_images = vec![Message::user("hi".into())];
         assert!(matches!(
-            adapt_images_for_model(&text_only_model, &no_images).await,
+            adapt_media_for_model(&text_only_model, &no_images).await,
             Cow::Borrowed(_)
         ));
     }
@@ -2555,7 +2650,7 @@ mod tests {
             ]),
         ];
 
-        let adapted = adapt_images_for_model(&model, &history).await;
+        let adapted = adapt_media_for_model(&model, &history).await;
         assert!(matches!(adapted, Cow::Owned(_)), "the repair needs a copy");
         assert_eq!(adapted[0].first_user_text(), Some(CAPTION));
         let ContentBlock::Image { source } = &adapted[1].content[0] else {
@@ -2678,6 +2773,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_adaptation_preserves_history_and_accepted_images() {
+        use crate::{ModelInfo, model_registry};
+        let mut model = clamp_test_model(anthropic_spec());
+        model.provider = "audio-recovery-test".into();
+        let mut history = vec![user_with(png_block(32))];
+        accept_sent_media(&model, &history);
+        history[0].content.push(ContentBlock::Audio {
+            source: AudioSource::new(AudioMediaType::Wav, INTERNED_DATA.into(), 1000),
+        });
+        let original = history.clone();
+        assert!(
+            matches!(&adapt_media_for_model(&model, &history).await[0].content[1], ContentBlock::Text { text } if text == AUDIO_OMITTED_NOTE)
+        );
+        assert_eq!(refuse_sent_media(&model, &history), 0);
+        model_registry::set_known_models(
+            &model.provider,
+            vec![ModelInfo {
+                supports_audio: Some(true),
+                ..ModelInfo::id_only(model.id.clone())
+            }],
+        );
+        assert_eq!(
+            adapt_media_for_model(&model, &history).await[0].content,
+            original[0].content
+        );
+        assert_eq!(refuse_sent_media(&model, &history), 1);
+        assert_eq!(refuse_sent_media(&model, &history), 0);
+        let omitted = adapt_media_for_model(&model, &history).await;
+        assert!(
+            matches!(&omitted[0].content[1], ContentBlock::Text { text } if text == AUDIO_REFUSED_NOTE)
+        );
+        assert_eq!(image_count(&omitted[0].content), 1);
+        assert_eq!(history[0].content, original[0].content);
+        assert_eq!(forgive_refused_media(&model, &history), 1);
+        assert_eq!(
+            adapt_media_for_model(&model, &history).await[0].content,
+            original[0].content
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_image_is_withheld_from_that_model_only() {
         const OTHER_MODEL: &str = "claude-other";
         let model = clamp_test_model(anthropic_spec());
@@ -2686,9 +2822,9 @@ mod tests {
         let content = vec![png_block(32)];
         let messages = vec![user_with(content[0].clone())];
 
-        assert_eq!(refuse_sent_images(&model, &messages), 1);
+        assert_eq!(refuse_sent_media(&model, &messages), 1);
         assert_eq!(
-            refuse_sent_images(&model, &messages),
+            refuse_sent_media(&model, &messages),
             0,
             "a withheld image did not go out, so it cannot be blamed again"
         );
@@ -2698,7 +2834,7 @@ mod tests {
         ));
         assert_eq!(image_count(&adapt(&other, content.clone()).await), 1);
 
-        assert_eq!(forgive_refused_images(&model, &messages), 1);
+        assert_eq!(forgive_refused_media(&model, &messages), 1);
         assert_eq!(image_count(&adapt(&model, content).await), 1);
     }
 
@@ -2721,11 +2857,11 @@ mod tests {
             png_block(32)
         };
         let messages = vec![user_with(block)];
-        adapt_images_for_model(&model, &messages).await;
+        adapt_media_for_model(&model, &messages).await;
         if taken_before {
-            accept_sent_images(&model, &messages);
+            accept_sent_media(&model, &messages);
         }
-        assert_eq!(refuse_sent_images(&model, &messages), blamed);
+        assert_eq!(refuse_sent_media(&model, &messages), blamed);
     }
 
     fn user_with(block: ContentBlock) -> Message {
@@ -2748,15 +2884,15 @@ mod tests {
             },
             user_with(png_block(32)),
         ];
-        adapt_images_for_model(&model, &messages).await;
+        adapt_media_for_model(&model, &messages).await;
 
-        assert_eq!(refuse_sent_images(&model, &messages), 1);
-        let next = adapt_images_for_model(&model, &messages).await;
+        assert_eq!(refuse_sent_media(&model, &messages), 1);
+        let next = adapt_media_for_model(&model, &messages).await;
         assert_eq!(image_count(&next[0].content), 1);
         assert_eq!(image_count(&next[2].content), 0);
 
-        assert_eq!(refuse_sent_images(&model, &messages), 1);
-        let next = adapt_images_for_model(&model, &messages).await;
+        assert_eq!(refuse_sent_media(&model, &messages), 1);
+        let next = adapt_media_for_model(&model, &messages).await;
         assert_eq!(image_count(&next[0].content), 0);
     }
 

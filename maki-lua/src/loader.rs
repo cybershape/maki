@@ -218,10 +218,6 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/completion"),
     },
     BundledPlugin {
-        name: "view_image",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/view_image"),
-    },
-    BundledPlugin {
         name: LIB_PLUGIN,
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
     },
@@ -3346,7 +3342,7 @@ mod bundled_manifests {
     /// session at once, so changing one should be a choice, never a slip.
     #[test_case("todo_write",     Some(ToolReach::Inert) ; "todo_write_reaches_nothing")]
     #[test_case("question",       Some(ToolReach::Inert) ; "question_reaches_nothing")]
-    #[test_case("view_image",     READS_FILES            ; "view_image_reads_files")]
+    #[test_case("read",           READS_FILES            ; "read_reads_files")]
     #[test_case("skill",          READS_FILES            ; "skill_reads_files")]
     #[test_case("batch",          None                   ; "batch_is_undeclared")]
     #[test_case("code_execution", None                   ; "code_execution_is_undeclared")]

@@ -10,8 +10,9 @@ use maki_config::AgentConfig;
 use maki_providers::provider::Provider;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
-    CompactionMark, ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions,
-    Role, StopReason, TaskAnswer, estimate_message_tokens, estimate_prompt_tokens,
+    AUDIO_PLACEHOLDER, CompactionMark, ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message,
+    Model, RequestOptions, Role, StopReason, TaskAnswer, estimate_message_tokens,
+    estimate_prompt_tokens,
 };
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
@@ -1303,7 +1304,7 @@ impl Summarizer<'_> {
         route: &Route<'_>,
     ) -> Result<Served, AgentError> {
         pair_tool_calls(&mut messages);
-        strip_images(&mut messages);
+        strip_media(&mut messages);
         strip_thinking(&mut messages);
         strip_reasoning_effort(&mut messages);
         prepare_collapse(self.hooks, &mut messages, RECENT_TOOL_RESULT_BUDGET).await;
@@ -1811,14 +1812,17 @@ pub(super) fn is_overflow(context_tokens: u64, model: &Model, config: &AgentConf
     context_tokens >= u64::from(usable(model, config))
 }
 
-fn strip_images(messages: &mut [Message]) {
+fn strip_media(messages: &mut [Message]) {
     for msg in messages {
         for block in &mut msg.content {
-            if matches!(block, ContentBlock::Image { .. }) {
-                *block = ContentBlock::Text {
-                    text: IMAGE_PLACEHOLDER.into(),
-                };
-            }
+            let placeholder = match block {
+                ContentBlock::Image { .. } => IMAGE_PLACEHOLDER,
+                ContentBlock::Audio { .. } => AUDIO_PLACEHOLDER,
+                _ => continue,
+            };
+            *block = ContentBlock::Text {
+                text: placeholder.into(),
+            };
         }
     }
 }
@@ -4366,13 +4370,20 @@ mod tests {
     }
 
     #[test]
-    fn strip_images_replaces_with_placeholder() {
+    fn strip_media_replaces_with_placeholder() {
         use maki_providers::{ImageMediaType, ImageSource};
         use std::sync::Arc;
         let source = ImageSource::new(ImageMediaType::Png, Arc::from("abc"));
         let mut messages = vec![Message::user_with_images("hello".into(), vec![source])];
-        strip_images(&mut messages);
-        assert_eq!(messages[0].content.len(), 2);
+        use maki_providers::{AudioMediaType, AudioSource};
+        messages[0].content.push(ContentBlock::Audio {
+            source: AudioSource::new(AudioMediaType::Mp3, "YQ==".into(), 1000),
+        });
+        strip_media(&mut messages);
+        assert_eq!(messages[0].content.len(), 3);
+        assert!(
+            matches!(&messages[0].content[2], ContentBlock::Text { text } if text == AUDIO_PLACEHOLDER)
+        );
         assert!(
             matches!(&messages[0].content[0], ContentBlock::Text { text } if text == IMAGE_PLACEHOLDER)
         );

@@ -46,6 +46,7 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
     let (vision, vision_source) = model.vision_with_source();
     tbl.set("supports_thinking", thinking)?;
     tbl.set("supports_vision", vision)?;
+    tbl.set("supports_audio", model.supports_audio())?;
     let sources = lua.create_table()?;
     sources.set("context_window", model.sources.context_window.as_str())?;
     sources.set(
@@ -91,7 +92,7 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// @param spec string `"provider/id"`, as listed by `available()`.
 /// @return (table|nil, string|nil) `{spec, id, provider, provider_display,
 ///   family, subsidised_by?, context_window, max_output_tokens?, free?,
-///   supports_thinking, supports_vision, pricing?, sources}`, or nil and an
+///   supports_thinking, supports_vision, supports_audio, pricing?, sources}`, or nil and an
 ///   error.
 ///
 ///   `family` is `"generic"`, `"claude"`, `"gpt"`, `"gemini"`, `"glm"` or

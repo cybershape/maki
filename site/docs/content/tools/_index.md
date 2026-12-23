@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 28 built-in tools in this reference (27 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 27 built-in tools in this reference (26 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -63,7 +63,9 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 ### `read` {#read}
 
-Read numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
+Read text, images (PNG, JPEG, GIF, WebP) or audio (WAV, MP3, M4A, WebM, Ogg).
+- Images and audio require model support. Call read directly with path only. The entire file is used. Oversized images are downscaled; animated images may lose all but the first frame. Audio must fit 20 minutes and a 50 MiB data URL.
+- Text requires limit and returns numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
 - In compact mode a large or zero limit may return an index at line 1 or a shorter excerpt. Use a smaller limit for source lines.
 - Reuse visible content. Reread if the file changed, output was incomplete or the content left context. Avoid existence probes.
 
@@ -71,7 +73,7 @@ Read numbered lines (1-based). For large files, locate the relevant section by s
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | yes | Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply. |
+| `limit` | integer | no | Required for text. Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply. |
 | `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | File path (absolute, relative, or ~/) |
 
@@ -177,16 +179,6 @@ Show a source file's imports, types, and function signatures with line numbers, 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `path` | string | yes | File or directory path |
-
-### `view_image` {#view_image}
-
-View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
-
-**Permission:** `fs_read`
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `path` | string | yes | Path to the image file |
 
 ## Execution & Control
 

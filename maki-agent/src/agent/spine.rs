@@ -357,7 +357,7 @@ fn is_scope_input(msg: &Message) -> bool {
         && content.iter().all(|block| {
             matches!(
                 block,
-                ContentBlock::Text { .. } | ContentBlock::Image { .. }
+                ContentBlock::Text { .. } | ContentBlock::Image { .. } | ContentBlock::Audio { .. }
             )
         })
 }

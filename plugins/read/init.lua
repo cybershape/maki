@@ -12,8 +12,34 @@ local CUT_NOTE_MORE = " and %d more"
 local CUT_NOTE_WHOLE_LINE = " Read one alone (limit=1) for up to %d bytes of it."
 local CUT_NOTE_MAX_LINES = 5
 
-local DESCRIPTION =
-  [[Read numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
+-- Anthropic rejects images over 5MB base64; 3MB raw is ~4MB encoded,
+-- which leaves headroom.
+local MAX_RAW_BYTES = 3 * 1024 * 1024
+-- Anthropic downscales anything over 1568px on the long edge server-side
+-- anyway, so ship fewer bytes and do it here.
+local MAX_EDGE = 1568
+-- Refuse absurdly large files up front; maki.image.decode also enforces a
+-- host-side pixel cap against decode bombs.
+local MAX_IMAGE_BYTES = 50 * 1024 * 1024
+
+local MEDIA_TYPES = {
+  png = "image/png",
+  jpeg = "image/jpeg",
+  gif = "image/gif",
+  webp = "image/webp",
+}
+local MAX_AUDIO_URL_BYTES = 50 * 1024 * 1024
+-- Use the shortest prefix here. The decoder checks the actual MIME and encoded length.
+local MAX_AUDIO_BYTES = 3 * math.floor((MAX_AUDIO_URL_BYTES - #"data:audio/wav;base64,") / 4)
+local PROBE_BYTES = 512
+local IMAGE_EXT = { png = true, jpeg = true, jpg = true, gif = true, webp = true }
+local AUDIO_EXT = { wav = true, mp3 = true, m4a = true, webm = true, ogg = true }
+local LIMIT_HINT =
+  "Use limit=0 to request the remaining lines. Compact mode may shorten the output. Use a small positive limit for a slice."
+
+local DESCRIPTION = [[Read text, images (PNG, JPEG, GIF, WebP) or audio (WAV, MP3, M4A, WebM, Ogg).
+- Images and audio require model support. Call read directly with path only. The entire file is used. Oversized images are downscaled; animated images may lose all but the first frame. Audio must fit 20 minutes and a 50 MiB data URL.
+- Text requires limit and returns numbered lines (1-based). For large files, locate the relevant section by search or structure first. Read a useful window and follow truncation offsets.
 - In compact mode a large or zero limit may return an index at line 1 or a shorter excerpt. Use a smaller limit for source lines.
 - Reuse visible content. Reread if the file changed, output was incomplete or the content left context. Avoid existence probes.]]
 
@@ -370,6 +396,168 @@ local function read_file(path, offset, limit, ctx)
   }
 end
 
+local function format_size(bytes)
+  if bytes >= 1024 * 1024 then
+    return string.format("%.1fMB", bytes / (1024 * 1024))
+  end
+  return string.format("%dKB", math.ceil(bytes / 1024))
+end
+
+local function caption(path, bytes, width, height, note)
+  -- Shortened path, not basename: two screenshot.png in different dirs must
+  -- stay distinguishable when several images land in one turn.
+  return string.format("[image: %s %s %dx%d%s]", shorten_path(path), format_size(bytes), width, height, note or "")
+end
+
+local function fail(msg)
+  return { llm_output = msg, is_error = true }
+end
+
+local function path_header(path)
+  local buf = maki.ui.buf()
+  buf:line({ { shorten_path(path or ""), "path" } })
+  return buf
+end
+
+local function media_kind(head)
+  local magic = head:sub(1, 4)
+  if magic == "RIFF" then
+    local form = head:sub(9, 12)
+    if form == "WEBP" then
+      return "image"
+    elseif form == "WAVE" then
+      return "audio"
+    end
+  end
+  if magic == "\137PNG" or head:sub(1, 3) == "\255\216\255" or head:match("^GIF8[79]a") then
+    return "image"
+  end
+  if
+    head:sub(1, 5) == "OggS\0"
+    or magic == "\026\069\223\163"
+    or (head:byte(1) == 0 and head:sub(5, 8) == "ftyp")
+    or head:match("^ID3[\002-\004]")
+    or head:match("^\255[\224-\255]")
+  then
+    return "audio"
+  end
+end
+
+local function load_image(path, bytes)
+  local size = buffer.len(bytes)
+  local info, probe_err = maki.image.probe(bytes)
+  if not info then
+    return fail(path .. " is not an image (" .. (probe_err or "unrecognized format") .. ")")
+  end
+  if not MEDIA_TYPES[info.format] then
+    return fail("unsupported image format " .. info.format .. ": only png, jpeg, gif, and webp can be viewed")
+  end
+
+  -- Decode fully even on the pass-through path: a corrupt file shipped
+  -- undecoded poisons message history and fails every later request.
+  local img, decode_err = maki.image.decode(bytes)
+  if not img then
+    return fail("cannot decode " .. path .. ": " .. (decode_err or "unknown error"))
+  end
+
+  if size <= MAX_RAW_BYTES and math.max(info.width, info.height) <= MAX_EDGE then
+    return {
+      llm_output = caption(path, size, info.width, info.height),
+      image = img,
+    }
+  end
+
+  -- Too big for the API: downscale to fit MAX_EDGE and re-encode. JPEG stays
+  -- JPEG (photos recompress far smaller); everything else becomes PNG since
+  -- gif/webp encoding isn't supported.
+  local resized = math.max(info.width, info.height) > MAX_EDGE
+  if resized then
+    img = img:resize(MAX_EDGE, MAX_EDGE)
+  end
+
+  local out_format = info.format == "jpeg" and "jpeg" or "png"
+  local encoded = img:encode(out_format)
+  if #encoded > MAX_RAW_BYTES and out_format == "png" then
+    -- PNG can stay huge at 1568px (e.g. noisy screenshots); JPEG is the only
+    -- remaining lever.
+    out_format = "jpeg"
+    encoded = img:encode(out_format)
+  end
+  if #encoded > MAX_RAW_BYTES then
+    return fail(
+      string.format(
+        "%s is too large to view (%s after downscaling; limit %s)",
+        path,
+        format_size(#encoded),
+        format_size(MAX_RAW_BYTES)
+      )
+    )
+  end
+
+  local note = resized and string.format(", downscaled from %dx%d", info.width, info.height) or ", re-encoded"
+  -- Animated gif/webp lose their animation when re-encoded.
+  if info.format == "gif" or info.format == "webp" then
+    note = note .. ", first frame only"
+  end
+
+  return {
+    llm_output = caption(path, #encoded, img:width(), img:height(), note),
+    image = { media_type = MEDIA_TYPES[out_format], data = maki.base64.encode(encoded) },
+  }
+end
+
+local function load_audio(path, bytes)
+  local audio, err = maki.audio.decode(bytes)
+  if not audio then
+    return fail("cannot decode " .. path .. ": " .. err)
+  end
+  return {
+    audio = audio,
+    llm_output = string.format(
+      "[audio: %s %s %s %dms]",
+      shorten_path(path),
+      audio:media_type(),
+      format_size(buffer.len(bytes)),
+      audio:duration_ms()
+    ),
+  }
+end
+
+local function read_media(path, kind, size, ctx)
+  if ctx:nested() then
+    return fail("Call read directly with path only to receive " .. kind .. " input.")
+  end
+  if kind == "image" then
+    local disabled = ctx:config("disabled_tools", {})
+    if table.find(disabled, "view_image") then
+      return fail("Image reading is disabled by configuration.")
+    end
+    if not ctx:supports_vision() then
+      return fail("The current model does not support image input.")
+    end
+  elseif not ctx:supports_audio() then
+    return fail("The current model does not support audio input.")
+  end
+
+  local max_bytes = kind == "image" and MAX_IMAGE_BYTES or MAX_AUDIO_BYTES
+  local too_large = kind == "image" and "Image exceeds the 50 MiB input limit."
+    or "Audio exceeds the 50 MiB data URL limit."
+  if size > max_bytes then
+    return fail(too_large)
+  end
+  local bytes, err = maki.fs.read_bytes(path, { len = max_bytes + 1 })
+  if not bytes then
+    return fail("cannot read " .. path .. ": " .. err)
+  end
+  if buffer.len(bytes) > max_bytes then
+    return fail(too_large)
+  end
+  if kind == "image" then
+    return load_image(path, bytes)
+  end
+  return load_audio(path, bytes)
+end
+
 maki.api.register_prompt_hint({
   slot = "tool_usage",
   content = "- Use **read** directly for small files or known ranges. Locate relevant sections first in large files.",
@@ -396,18 +584,19 @@ maki.api.register_tool({
       },
       limit = {
         type = "integer",
-        description = "Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply.",
-        required = true,
-        hint = "Use limit=0 to request the remaining lines. Compact mode may shorten the output. Use a small positive limit for a slice.",
+        description = "Required for text. Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply.",
       },
     },
   },
 
   header = function(input)
+    if not input.limit then
+      return path_header(input.path)
+    end
     local buf = maki.ui.buf()
     local s = shorten_path(input.path or "")
     local start = input.offset or 1
-    if start > 0 and input.limit and input.limit > 0 then
+    if start > 0 and input.limit > 0 then
       s = s .. ":" .. start .. "-" .. (start + input.limit - 1)
     else
       s = s .. ":" .. start
@@ -419,6 +608,9 @@ maki.api.register_tool({
   restore = function(input, output, is_error, ctx)
     if is_error then
       return nil
+    end
+    if output:match("^%[image: ") or output:match("^%[audio: ") then
+      return { header = path_header(input.path) }
     end
     local lines, start_line, total_lines = {}, nil, nil
     for _, raw in ipairs(maki.split(output, "\n")) do
@@ -453,12 +645,36 @@ maki.api.register_tool({
       return { llm_output = "error: path is required", is_error = true }
     end
     local path = maki.fs.abspath(raw)
-    local meta = maki.fs.metadata(path)
+    local meta, meta_err = maki.fs.metadata(path)
     if not meta then
-      return { llm_output = "error: path not found: " .. path, is_error = true }
+      return fail(meta_err or "error: path not found: " .. path)
     end
     if meta.is_dir then
       return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+    end
+    local probe, err = maki.fs.read_bytes(path, { len = PROBE_BYTES })
+    if not probe then
+      return fail("cannot read " .. path .. ": " .. err)
+    end
+    local head = buffer.tostring(probe)
+    local kind = media_kind(head)
+    if kind then
+      local result = read_media(path, kind, meta.size, ctx)
+      result.header = path_header(raw)
+      return result
+    end
+    -- Sparse logs can have entire lines of NUL padding after a text header.
+    local binary = head:find("^[^\n]*%z") or head:sub(1, 5) == "%PDF-" or head:sub(1, 4) == "PK\003\004"
+    if binary or not input.limit then
+      local ext = path:lower():match("%.(%w+)$")
+      if ext == "pcm" then
+        return fail("Wrap raw PCM in a WAV container before reading audio.")
+      elseif IMAGE_EXT[ext] or AUDIO_EXT[ext] then
+        return fail("Unrecognized or damaged media file: " .. path .. ". For text, supply limit.")
+      elseif binary then
+        return fail("Unsupported binary file: " .. path)
+      end
+      return fail("invalid parameter 'limit': required. " .. LIMIT_HINT)
     end
     return read_file(path, input.offset or 1, input.limit, ctx)
   end,

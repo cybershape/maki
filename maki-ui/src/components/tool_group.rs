@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 use maki_agent::agent::tool_dispatch::MCP_SUMMARY_PREFIX;
 use maki_agent::mcp::{internal_tool_name, is_wire_name};
 use maki_agent::tools::schema::TOOLCALL_REASON_FIELD;
-use maki_agent::tools::{BASH_TOOL_NAME, TASK_TOOL_NAME};
+use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
 use maki_agent::{BufferSnapshot, SpanStyle, ToolOutput};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -184,6 +184,38 @@ fn shorten_path(path: &str) -> String {
     normalized
 }
 
+pub(crate) fn media_summary(
+    tool: &str,
+    input: &Value,
+    output: Option<&ToolOutput>,
+) -> Option<String> {
+    let media_read = tool == READ_TOOL_NAME
+        && (input.get("limit").is_none()
+            || matches!(
+                output,
+                Some(ToolOutput::Audio { .. } | ToolOutput::Image { .. })
+            ));
+    if !media_read && tool != "view_image" {
+        return None;
+    }
+    let path = input
+        .get("path")
+        .or_else(|| input.get("file_path"))?
+        .as_str()?;
+    if path.is_empty() {
+        return None;
+    }
+    let path = shorten_path(path);
+    match input
+        .get(TOOLCALL_REASON_FIELD)
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(reason) if !reason.is_empty() => Some(format!("{reason}{REASON_SEP}{path}")),
+        _ => Some(path),
+    }
+}
+
 pub fn format_compact_summary(
     tool_name: &str,
     raw_input: Option<&Value>,
@@ -210,9 +242,16 @@ pub fn format_compact_summary(
         return default_summary.to_string();
     };
 
+    if let Some(summary) = media_summary(tool_name, input, None) {
+        return summary;
+    }
     match tool_name {
-        "read" => {
-            let path = input.get("path").and_then(Value::as_str).map(shorten_path);
+        READ_TOOL_NAME => {
+            let path = input
+                .get("path")
+                .or_else(|| input.get("file_path"))
+                .and_then(Value::as_str)
+                .map(shorten_path);
             if let Some(p) = path.filter(|s| !s.is_empty()) {
                 let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1);
                 let orig_summary = if let Some(limit) = input
@@ -273,18 +312,6 @@ pub fn format_compact_summary(
         }
         "list_dir" => {
             let path = input.get("path").and_then(Value::as_str).map(shorten_path);
-            if let Some(p) = path.filter(|s| !s.is_empty()) {
-                format!("{reason}{REASON_SEP}{p}")
-            } else {
-                reason.to_string()
-            }
-        }
-        "view_image" => {
-            let path = input
-                .get("path")
-                .or_else(|| input.get("file_path"))
-                .and_then(Value::as_str)
-                .map(shorten_path);
             if let Some(p) = path.filter(|s| !s.is_empty()) {
                 format!("{reason}{REASON_SEP}{p}")
             } else {
@@ -2244,7 +2271,9 @@ mod tests {
     }
 
     #[test_case("read", Some(serde_json::json!({"path": "src/main.rs", "offset": 10, "limit": 20, "toolcall_reason": "reading main"})), "fallback", "reading main · src/main.rs:10-29" ; "read_with_offset_and_limit")]
-    #[test_case("read", Some(serde_json::json!({"path": "src/main.rs", "offset": 5, "toolcall_reason": "reading main"})), "fallback", "reading main · src/main.rs:5" ; "read_with_offset_only")]
+    #[test_case("read", Some(serde_json::json!({"path": "src/main.rs", "offset": 5, "limit": 0, "toolcall_reason": "reading main"})), "fallback", "reading main · src/main.rs:5" ; "read_to_end")]
+    #[test_case("read", Some(serde_json::json!({"path": "clip.ogg", "toolcall_reason": "listen"})), "fallback", "listen · clip.ogg" ; "read_audio_without_lines")]
+    #[test_case("read", Some(serde_json::json!({"file_path": "logo.png", "offset": 3, "toolcall_reason": "inspect"})), "fallback", "inspect · logo.png" ; "read_image_alias_without_limit")]
     #[test_case("write", Some(serde_json::json!({"path": "src/lib.rs", "toolcall_reason": "writing lib"})), "fallback", "writing lib · src/lib.rs" ; "write_with_path")]
     #[test_case("edit", Some(serde_json::json!({"path": "src/app.rs", "toolcall_reason": "editing app"})), "fallback", "editing app · src/app.rs" ; "edit_with_path")]
     #[test_case("multiedit", Some(serde_json::json!({"path": "src/app.rs", "toolcall_reason": "multiediting app"})), "fallback", "multiediting app · src/app.rs" ; "multiedit_with_path")]
@@ -2424,7 +2453,7 @@ mod tests {
         assert!(children[0].raw_input.is_none());
         assert_eq!(children[1].name.as_ref(), "read");
         assert_eq!(children[1].count, 1);
-        assert_eq!(children[1].summary, "reading entry point · src/main.rs:1");
+        assert_eq!(children[1].summary, "reading entry point · src/main.rs");
     }
 
     #[test]

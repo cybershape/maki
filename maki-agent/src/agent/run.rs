@@ -15,7 +15,7 @@ use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, FactSource, IMAGE_PLACEHOLDER, ImageSource, InputTransformation,
     Message, Model, RepetitionChannel, RequestOptions, Role, StopReason, StreamResponse,
-    accept_sent_images, forgive_refused_images, model_registry, refuse_sent_images,
+    accept_sent_media, forgive_refused_media, model_registry, refuse_sent_media,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts, ReasoningFrame};
 
@@ -92,7 +92,7 @@ const MODEL_BINDING_MISMATCH: &str = "model_binding_mismatch";
 const MAX_LOGGED_PATHS: usize = 5;
 const THINKING_DROPPED: &str =
     "The prompt changed under earlier reasoning, so it was dropped to keep the session going.";
-const IMAGES_WITHHELD: &str = "The server refused the request, retrying without its images:";
+const MEDIA_WITHHELD: &str = "The server refused the request, retrying without the affected media:";
 
 pub fn tool_retry_prompt(message: &Message) -> Option<&str> {
     if message.role != Role::User || message.display_text.as_deref() != Some("") {
@@ -695,6 +695,14 @@ impl<'h> Agent<'h> {
     /// (a run start, an interrupt switching modes, a model switch, a
     /// compaction) has to remember to tell it.
     fn tell_changes(&mut self) {
+        // Discovery can change a model's inputs without replacing the model slot.
+        if let Some(inputs) = self
+            .prompt_facts
+            .as_mut()
+            .and_then(|facts| facts.input_modalities.as_mut())
+        {
+            self.model.input_modalities().clone_into(inputs);
+        }
         // Plan mode is in no rendered prompt, so only the agent knows it.
         let now = LiveFacts {
             plan: self.mode.plan_path().map(Path::to_path_buf),
@@ -874,7 +882,7 @@ impl<'h> Agent<'h> {
             Ok(answered) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
-                accept_sent_images(&self.model, &compiled);
+                accept_sent_media(&self.model, &compiled);
                 self.history
                     .note_sent(self.opts, answered.output_budget, answered.sent_at);
                 answered
@@ -1185,12 +1193,9 @@ impl<'h> Agent<'h> {
 
     /// A server that refuses a body refuses it again on every later turn, and
     /// the session is stuck. Each server explains the cause in its own words,
-    /// but images are the usual reason (a model that claims vision it lacks,
-    /// a format it cannot read, a size limit), and they are the one part of a
-    /// request we can drop without breaking it. So we blame images this model
-    /// never took, newest first, and retry without them. Only the wire loses
-    /// them, history keeps the pixels. Each round blames at least one more
-    /// image, so this ends. Once a retry is refused with nothing left to
+    /// so retry without media this model has never accepted, newest first.
+    /// History keeps the originals. Each round withholds at least one more
+    /// block, so this ends. Once a retry is refused with nothing left to
     /// blame, our guess was wrong, so we take the blame back and show the
     /// real error.
     fn recover_refused_body(
@@ -1198,15 +1203,15 @@ impl<'h> Agent<'h> {
         compiled: &[Message],
         err: AgentError,
     ) -> Result<TurnOutcome, AgentError> {
-        let withheld = refuse_sent_images(&self.model, compiled);
+        let withheld = refuse_sent_media(&self.model, compiled);
         if withheld == 0 {
-            let restored = forgive_refused_images(&self.model, compiled);
+            let restored = forgive_refused_media(&self.model, compiled);
             error!(error = %err, model = %self.model.id, self.num_turns, restored, "stream_message failed");
             return Err(err);
         }
-        warn!(session = ?self.session_id, model = %self.model.id, withheld, error = %err, "server refused a request with images, retrying without them");
+        warn!(session = ?self.session_id, model = %self.model.id, withheld, error = %err, "server refused a request with media, retrying without them");
         self.event_tx.send(AgentEvent::Notice {
-            text: format!("{IMAGES_WITHHELD} {}", err.user_message()),
+            text: format!("{MEDIA_WITHHELD} {}", err.user_message()),
         })?;
         Ok(TurnOutcome::Continue)
     }
@@ -1739,14 +1744,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use maki_providers::model::FastSupport;
+    use maki_providers::model::{FastSupport, ModelInfo};
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::{Canned, isolated_home, serve};
     use maki_providers::{
         CompactionMark, ContentBlock, Effort, FastPricing, ImageMediaType, Message, Model,
         ModelPricing, ProviderEvent, RequestOptions, ResolvedAuth, ResponsesProvider, Role,
         StopReason, StreamResponse, TaskAnswer, TaskEnd, TaskSettled, ThinkingConfig,
-        ThinkingSupport, Timeouts, TokenUsage, adapt_images_for_model,
+        ThinkingSupport, Timeouts, TokenUsage, adapt_media_for_model,
     };
     use maki_storage::StateDir;
     use maki_storage::frame::{FactsUpdate, PlanChange};
@@ -1774,7 +1779,7 @@ mod tests {
     };
     use crate::mcp::test_support::{pending_stub_session, stub_session};
     use crate::mcp::tool_names;
-    use crate::prompt::{PromptId, Slot, SlotEntry};
+    use crate::prompt::{INPUT_MODALITIES_LABEL, PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::template::Vars;
     use crate::tools::RequestTools;
@@ -3768,6 +3773,126 @@ mod tests {
         assert!(updates[0].contains(says));
     }
 
+    const TEXT_INPUT: &str = "text";
+    const IMAGE_INPUT: &str = "text, image";
+    const AUDIO_INPUT: &str = "text, audio";
+    const ALL_INPUTS: &str = "text, image, audio";
+
+    fn discover_inputs(model: &Model, image: bool, audio: bool) {
+        let mut info = ModelInfo::id_only(model.id.clone());
+        info.supports_vision = Some(image);
+        info.supports_audio = Some(audio);
+        model_registry::set_known_models(&model.provider, vec![info]);
+    }
+
+    fn rendered_prompt(agent: &mut Agent<'_>) {
+        let prompts = Arc::clone(&agent.prompt_slots);
+        agent.context = sync_builder(move |model, _| {
+            let tools = RequestTools::assembled(
+                serde_json::json!([{"name": "read"}]),
+                &AgentConfig::default(),
+                model,
+            );
+            RunContext::render(&Vars::new(), "", &prompts, model, tools)
+        });
+    }
+
+    async fn run_with_prompt(h: &mut Harness) {
+        let responses = vec![text_response(StopReason::EndTurn)];
+        let (_, events) = h.run(default_input(), responses, rendered_prompt).await;
+        assert!(!announced_rebuild(&events));
+    }
+
+    #[tokio::test]
+    async fn initial_input_modalities_follow_the_model() {
+        let mut tools = None;
+        for (image, audio, expected) in [
+            (false, false, TEXT_INPUT),
+            (true, false, IMAGE_INPUT),
+            (true, true, ALL_INPUTS),
+            (false, true, AUDIO_INPUT),
+        ] {
+            let mut h = Harness::new(Vec::new());
+            h.model.provider = "initial-inputs".into();
+            h.model.id = "group/gpt-astra".into();
+            discover_inputs(&h.model, image, audio);
+            run_with_prompt(&mut h).await;
+            let requests = h.requests.lock().unwrap();
+            let request = &requests[0];
+            let line = format!(
+                "- Model: {}\n- {INPUT_MODALITIES_LABEL} {expected}",
+                h.model.spec()
+            );
+            assert!(request.system.trim_end().ends_with(&line));
+            assert_eq!(request.system.matches(INPUT_MODALITIES_LABEL).count(), 1);
+            assert!(updates(&h.history).is_empty());
+            assert_eq!(
+                &request.tools,
+                tools.get_or_insert_with(|| request.tools.clone())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn input_modalities_change_in_both_directions_without_a_rebuild() {
+        let mut h = Harness::new(Vec::new());
+        h.model.provider = "changing-inputs".into();
+        discover_inputs(&h.model, false, false);
+        run_with_prompt(&mut h).await;
+        for (rename, image, audio, expected) in [
+            (true, true, false, Some(IMAGE_INPUT)),
+            (false, true, true, Some(ALL_INPUTS)),
+            (false, false, true, Some(AUDIO_INPUT)),
+            (false, false, false, Some(TEXT_INPUT)),
+            (true, false, false, None),
+        ] {
+            let from = h.history.len();
+            if rename {
+                h.model.id.push_str("-next");
+            }
+            discover_inputs(&h.model, image, audio);
+            run_with_prompt(&mut h).await;
+            h.restart(h.history.len());
+            run_with_prompt(&mut h).await;
+            let expected_update = FactsUpdate {
+                model: rename.then(|| h.model.spec()),
+                input_modalities: expected.map(str::to_owned),
+                ..FactsUpdate::default()
+            };
+            assert_eq!(appended_updates(&h.history, from), [expected_update]);
+            let message = *updates(&h.history).last().unwrap();
+            assert_eq!(message.contains(&h.model.spec()), rename);
+            let lines: Vec<_> = message
+                .lines()
+                .filter_map(|line| line.strip_prefix(INPUT_MODALITIES_LABEL))
+                .map(str::trim)
+                .collect();
+            assert_eq!(lines, expected.as_slice());
+        }
+        h.assert_append_only();
+    }
+
+    #[tokio::test]
+    async fn missing_input_modalities_are_told_once_even_after_a_rewind() {
+        let mut h = Harness::new(Vec::new());
+        h.model.supports_vision_override = Some(false);
+        h.run_in(AgentMode::Build).await;
+        let before = h.history.len();
+        h.world
+            .change(|f| f.input_modalities = Some(TEXT_INPUT.into()));
+        for _ in 0..2 {
+            h.restart(before);
+            h.run_in(AgentMode::Build).await;
+            h.restart(h.history.len());
+            h.run_in(AgentMode::Build).await;
+            h.assert_append_only();
+            let messages = updates(&h.history);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].contains(&format!("{INPUT_MODALITIES_LABEL} {TEXT_INPUT}")));
+            h.requests.lock().unwrap().truncate(1);
+        }
+    }
+
     #[tokio::test]
     async fn plan_mode_round_trip_is_appended() {
         let mut h = Harness::new(Vec::new());
@@ -3924,6 +4049,7 @@ mod tests {
             date: ORIGIN_DATE.into(),
             cwd: ORIGIN_CWD.into(),
             model: default_model().spec(),
+            input_modalities: None,
             instructions: ORIGIN_INSTRUCTIONS.into(),
             hints: BTreeMap::from([(MEMORY_HINT.into(), ORIGIN_HINT.into())]),
         }
@@ -4092,10 +4218,18 @@ mod tests {
     #[tokio::test]
     async fn rewind_past_an_update_before_a_rebuild_tells_it_again() {
         let mut h = Harness::new(Vec::new());
-        h.world.change(|f| *f = origin_facts());
+        h.model.supports_vision_override = Some(false);
+        h.world.change(|f| {
+            *f = origin_facts();
+            f.input_modalities = Some(TEXT_INPUT.into());
+        });
         h.run_in(AgentMode::Build).await;
         let before_update = h.history.len();
-        h.world.change(|f| f.cwd = HERE_CWD.into());
+        h.model.supports_vision_override = Some(true);
+        h.world.change(|f| {
+            f.cwd = HERE_CWD.into();
+            f.input_modalities = Some(IMAGE_INPUT.into());
+        });
         h.run_in(AgentMode::Build).await;
         *h.world.tool.lock().unwrap() = RELOADED_TOOL;
         h.world.change(|f| f.cwd = ELSEWHERE_CWD.into());
@@ -4106,7 +4240,10 @@ mod tests {
 
         assert_eq!(
             appended_updates(&h.history, before_update),
-            vec![cwd_moved()],
+            vec![FactsUpdate {
+                input_modalities: Some(IMAGE_INPUT.into()),
+                ..cwd_moved()
+            }],
             "{TOLD_WHAT_MOVED_MSG}"
         );
     }
@@ -4157,8 +4294,15 @@ mod tests {
     #[tokio::test]
     async fn compaction_refreshes_the_frame() {
         let mut h = Harness::new(Vec::new());
+        h.model.supports_vision_override = Some(false);
+        h.world
+            .change(|f| f.input_modalities = Some(TEXT_INPUT.into()));
         h.run_in(AgentMode::Build).await;
-        h.world.change(|f| f.date = NEXT_DATE.into());
+        h.model.supports_vision_override = Some(true);
+        h.world.change(|f| {
+            f.date = NEXT_DATE.into();
+            f.input_modalities = Some(IMAGE_INPUT.into());
+        });
         let replies = (0..3).map(|_| thought_response()).collect();
         h.run(default_input(), replies, with_compact).await;
 
@@ -4166,6 +4310,7 @@ mod tests {
         assert_append_only(&requests[0], &requests[1]);
         let after = requests.last().unwrap();
         assert!(after.system.contains(NEXT_DATE));
+        assert!(after.system.contains(IMAGE_INPUT));
         assert!(
             !after.thinking().iter().any(is_signed),
             "{STALE_THINKING_MSG}"
@@ -4451,6 +4596,10 @@ mod tests {
     #[tokio::test]
     async fn change_waits_while_an_answer_is_continued() {
         let mut h = Harness::new(Vec::new());
+        h.model.provider = "continued-inputs".into();
+        discover_inputs(&h.model, false, false);
+        h.world
+            .change(|f| f.input_modalities = Some(TEXT_INPUT.into()));
         h.run_in(AgentMode::Build).await;
         h.world.change(|f| f.date = NEXT_DATE.into());
         let builder = h.world.builder();
@@ -4461,7 +4610,12 @@ mod tests {
         );
         agent.context = builder;
         agent.refresh_frame().await.unwrap();
-
+        agent.model_sync = Some(Arc::new(ArcSwap::from_pointee(ModelSlot {
+            model: h.model.clone(),
+            provider: Arc::clone(&agent.provider),
+        })));
+        discover_inputs(&h.model, false, true);
+        agent.sync_model().await;
         agent.prepare_request().await.unwrap();
         assert!(matches!(
             agent.history.as_slice().last().unwrap().role,
@@ -4470,6 +4624,14 @@ mod tests {
         agent.history.push(Message::user(PENDING_PROMPT.into()));
         agent.prepare_request().await.unwrap();
         assert!(agent.history.as_slice().last().unwrap().is_context_update());
+        agent.prepare_request().await.unwrap();
+        assert_eq!(
+            appended_updates(agent.history, 0),
+            [FactsUpdate {
+                input_modalities: Some(AUDIO_INPUT.into()),
+                ..date_moved(NEXT_DATE)
+            }]
+        );
     }
 
     /// The filter comes from the frame. Without one no tool may run under
@@ -5285,11 +5447,11 @@ mod tests {
         assert_eq!(
             has_event(&drain_events(&mut event_rx), |e| matches!(
                 e,
-                AgentEvent::Notice { text } if text.starts_with(IMAGES_WITHHELD)
+                AgentEvent::Notice { text } if text.starts_with(MEDIA_WITHHELD)
             )),
             notices
         );
-        let next = adapt_images_for_model(&default_model(), history.as_slice()).await;
+        let next = adapt_media_for_model(&default_model(), history.as_slice()).await;
         assert_eq!(
             carries_image(&next, BAD_PNG),
             !recovers,
@@ -5326,7 +5488,7 @@ mod tests {
             assert!(agent.run(input).await.is_ok());
         }
 
-        let next = adapt_images_for_model(&switched, history.as_slice()).await;
+        let next = adapt_media_for_model(&switched, history.as_slice()).await;
         assert!(carries_image(&next, GOOD_PNG));
         assert!(!carries_image(&next, BAD_PNG));
     }

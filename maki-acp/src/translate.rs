@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
@@ -5,7 +6,7 @@ use agent_client_protocol_schema::v1::{
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{READ_TOOL_NAME, ToolRegistry};
 use maki_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
 use maki_agent::{DisplayItem, DoneReason, display_order};
 use maki_providers::{ContentBlock as MsgBlock, Message, Role as MsgRole};
@@ -13,6 +14,7 @@ use tokio::fs;
 
 const MIN_FENCE_LEN: usize = 3;
 const WRITE_TOOL: &str = "write";
+const LEGACY_IMAGE_TOOL: &str = "view_image";
 /// One task pumps every session update, so reading a giant file to render a
 /// diff nobody can read would stall the whole stream.
 const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
@@ -23,14 +25,14 @@ const NOTICE_ID_PREFIX: &str = "notice-";
 /// File-level tools report a location so the client can follow along. Directory
 /// scoped tools (glob, grep, list) and commands (bash) target no single file.
 const FILE_TOOLS: &[&str] = &[
-    "read",
+    READ_TOOL_NAME,
     "write",
     "edit",
     "multiedit",
     "edit_lines",
     "insert_lines",
     "index",
-    "view_image",
+    LEGACY_IMAGE_TOOL,
 ];
 
 /// Zed renders tool output as markdown, so bare text loses its newlines.
@@ -248,7 +250,7 @@ fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 /// 0-based (Zed uses it as a buffer row), but tool inputs are 1-based.
 fn input_line(tool: &str, raw_input: &serde_json::Value) -> Option<u32> {
     let key = match tool {
-        "read" => "offset",
+        READ_TOOL_NAME if raw_input.get("limit").is_some() => "offset",
         "edit_lines" => "start",
         // insert_lines writes *after* `line`, so the new text's 0-based row
         // is the raw value itself, and 0 (insert at the top) is valid.
@@ -276,6 +278,18 @@ fn as_number(v: &serde_json::Value) -> Option<u32> {
 /// client is following. Paths are already absolute (the plugins abspath them),
 /// so resolve_path is a no-op here; it only guards against a relative slip.
 fn done_locations(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Vec<ToolCallLocation> {
+    // A media read ignores any requested line range. Replace a provisional
+    // text location once the handler has identified the file.
+    if event.tool.as_ref() == READ_TOOL_NAME
+        && matches!(
+            event.output.as_ref(),
+            ToolOutput::Audio { .. } | ToolOutput::Image { .. }
+        )
+        && let Some(call) = &event.call
+        && let Some(path) = input_path(&call.input).and_then(|p| resolve_path(p, cwd, home))
+    {
+        return vec![ToolCallLocation::new(path)];
+    }
     if event.is_error || FILE_TOOLS.contains(&&*event.tool) {
         return Vec::new();
     }
@@ -380,6 +394,28 @@ pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> Sessi
 /// A replayed card is named by its observation's place in history, which
 /// a live card's random id can never take.
 pub fn replay_history(messages: &[Message], cwd: &Path, home: Option<&Path>) -> Vec<SessionUpdate> {
+    // Media blocks follow all the text results in their turn and carry no
+    // tool id. Use the read captions to distinguish them in mixed batches.
+    let media: HashSet<_> = messages
+        .iter()
+        .filter(|msg| {
+            msg.content
+                .iter()
+                .any(|block| matches!(block, MsgBlock::Image { .. } | MsgBlock::Audio { .. }))
+        })
+        .flat_map(|msg| &msg.content)
+        .filter_map(|block| match block {
+            MsgBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if content.starts_with("[audio: ") || content.starts_with("[image: ") => {
+                Some(tool_use_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     let mut updates = Vec::new();
     for item in display_order(messages) {
         match item {
@@ -388,7 +424,7 @@ pub fn replay_history(messages: &[Message], cwd: &Path, home: Option<&Path>) -> 
             }
             DisplayItem::Message(msg) => match msg.role {
                 MsgRole::User => replay_user(msg, &mut updates),
-                MsgRole::Assistant => replay_assistant(msg, &mut updates, cwd, home),
+                MsgRole::Assistant => replay_assistant(msg, &mut updates, cwd, home, &media),
             },
         }
     }
@@ -404,6 +440,12 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
             ContentBlock::Text(TextContent::new(text.to_string())),
         )));
     }
+    // Tool media accompanies its text result in the same user-role message.
+    // Only actual user attachments should appear as new user messages.
+    let tool_results = msg
+        .content
+        .iter()
+        .any(|b| matches!(b, MsgBlock::ToolResult { .. }));
     for block in &msg.content {
         match block {
             MsgBlock::ToolResult {
@@ -412,7 +454,17 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
                 is_error,
                 ..
             } => updates.push(replay_tool_result(tool_use_id, content, *is_error)),
-            MsgBlock::Image { source } => {
+            MsgBlock::Audio { source } if !tool_results => {
+                let summary = format!(
+                    "[audio: {} {}ms]",
+                    source.media_type.as_str(),
+                    source.duration_ms
+                );
+                updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(summary)),
+                )));
+            }
+            MsgBlock::Image { source } if !tool_results => {
                 updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
                     ContentBlock::Image(ImageContent::new(
                         source.data.to_string(),
@@ -430,6 +482,7 @@ fn replay_assistant(
     updates: &mut Vec<SessionUpdate>,
     cwd: &Path,
     home: Option<&Path>,
+    media: &HashSet<&str>,
 ) {
     for block in &msg.content {
         match block {
@@ -438,7 +491,13 @@ fn replay_assistant(
             MsgBlock::ToolUse {
                 id, name, input, ..
             } => {
-                updates.push(replay_tool_call(id, name, input, cwd, home));
+                let mut locations = tool_locations(name, Some(input), cwd, home);
+                if name == READ_TOOL_NAME && media.contains(id.as_str()) {
+                    for location in &mut locations {
+                        location.line = None;
+                    }
+                }
+                updates.push(replay_tool_call(id, name, input, locations));
             }
             _ => {}
         }
@@ -449,14 +508,18 @@ fn replay_tool_call(
     id: &str,
     name: &str,
     input: &serde_json::Value,
-    cwd: &Path,
-    home: Option<&Path>,
+    locations: Vec<ToolCallLocation>,
 ) -> SessionUpdate {
+    let kind = if name == LEGACY_IMAGE_TOOL {
+        ToolKind::Read
+    } else {
+        tool_kind(name)
+    };
     let call = ToolCall::new(ToolCallId::from(id.to_string()), name.to_string())
-        .kind(tool_kind(name))
+        .kind(kind)
         .status(ToolCallStatus::Pending)
         .raw_input(input.clone())
-        .locations(tool_locations(name, Some(input), cwd, home));
+        .locations(locations);
     SessionUpdate::ToolCall(call)
 }
 
@@ -481,7 +544,9 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use maki_providers::{ImageMediaType, ImageSource};
+    use maki_agent::CallRecord;
+    use maki_agent::types::tool_results;
+    use maki_providers::{AudioMediaType, AudioSource, ImageMediaType, ImageSource};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -651,6 +716,69 @@ mod tests {
         let json = updates_json(&[msg]);
         assert_eq!(json[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(json[0]["status"], "failed");
+    }
+
+    #[test_case(READ_TOOL_NAME, true ; "audio")]
+    #[test_case(READ_TOOL_NAME, false ; "image")]
+    #[test_case(LEGACY_IMAGE_TOOL, false ; "legacy_image")]
+    fn media_result_shows_only_the_summary_on_its_card(name: &str, audio: bool) {
+        const DATA: &str = "Y2xpcA==";
+        const PATH: &str = "clip";
+        let output = if audio {
+            ToolOutput::Audio {
+                source: AudioSource::new(AudioMediaType::Ogg, Arc::from(DATA), 100),
+                text: "[audio: clip audio/ogg 4B 100ms]".into(),
+            }
+        } else {
+            ToolOutput::Image {
+                source: ImageSource::new(ImageMediaType::Png, Arc::from(DATA)),
+                text: "[image: clip 4B 1x1]".into(),
+            }
+        };
+        let summary = output.as_text();
+        let input = json!({"file_path": PATH, "offset": 7, "limit": 9});
+        let mut event = done_event(name, output, false, None);
+        event.call = Some(Box::new(CallRecord {
+            input: input.clone(),
+            duration: Default::default(),
+        }));
+        let live = serde_json::to_value(tool_done(&event, Path::new(CWD), None)).unwrap();
+        assert_eq!(live["rawOutput"], summary);
+        assert_eq!(live["content"][0]["content"]["text"], fenced(&summary));
+        assert!(!live.to_string().contains(DATA));
+
+        let call = assistant(vec![MsgBlock::tool_use(&event.id, name, input)]);
+        let result = tool_results(vec![event]).next().unwrap();
+        let replay = updates_json(&[call, result]);
+        assert_eq!(replay.len(), 2);
+        assert_eq!(
+            replay[0]["locations"],
+            json!([{"path": format!("{CWD}/{PATH}")}])
+        );
+        assert_eq!(replay[1]["content"], live["content"]);
+        assert!(!replay.iter().any(|u| u.to_string().contains(DATA)));
+        if name == LEGACY_IMAGE_TOOL {
+            assert_eq!(replay[0]["kind"], "read");
+        } else {
+            assert_eq!(live["locations"], replay[0]["locations"]);
+        }
+    }
+
+    #[test]
+    fn media_replay_audio_attachment_shows_only_metadata() {
+        let msg = Message {
+            role: MsgRole::User,
+            content: vec![MsgBlock::Audio {
+                source: AudioSource::new(AudioMediaType::Mp3, Arc::from("Y2xpcA=="), 120),
+            }],
+            ..Default::default()
+        };
+        let replay = updates_json(&[msg]);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(
+            replay[0]["content"],
+            json!({"type": "text", "text": "[audio: audio/mpeg 120ms]"})
+        );
     }
 
     #[test]

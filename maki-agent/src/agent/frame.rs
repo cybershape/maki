@@ -26,9 +26,8 @@ use sha2::{Digest, Sha256};
 use strum::IntoEnumIterator;
 
 use super::history::History;
-use super::instructions::build_system_prompt;
 use crate::mcp::McpSession;
-use crate::prompt::{PromptId, ResolvedPrompts, Slot, SlotKind};
+use crate::prompt::{INPUT_MODALITIES_LABEL, PromptId, ResolvedPrompts, Slot, SlotKind};
 use crate::template::Vars;
 use crate::tools::{BoxFuture, RequestTools, ToolRegistry};
 
@@ -61,13 +60,17 @@ impl RunContext {
         tools: RequestTools,
     ) -> Self {
         let slots = slots.for_tools(ToolRegistry::global(), &|name| tools.is_enabled(name));
-        let system = build_system_prompt(vars, instructions, &slots, model, &tools);
+        let (system, input_modalities) =
+            slots.render_for_model(PromptId::System, vars, instructions, model, &|name| {
+                tools.is_enabled(name)
+            });
         Self {
             system,
             facts: Some(PromptFacts {
                 date: vars.apply("{date}").into_owned(),
                 cwd: vars.apply("{cwd}").into_owned(),
                 model: model.spec(),
+                input_modalities: input_modalities.map(str::to_owned),
                 instructions: if slots.renders_instructions(PromptId::System) {
                     instructions.to_owned()
                 } else {
@@ -372,6 +375,11 @@ fn inherited_facts(start: &LiveFacts, facts: Option<&PromptFacts>) -> FactsUpdat
     FactsUpdate {
         date: differs(&held.date, &stated.date),
         model: differs(&held.model, &stated.model),
+        input_modalities: held
+            .input_modalities
+            .as_ref()
+            .zip(stated.input_modalities.as_ref())
+            .and_then(|(old, new)| differs(old, new)),
         cwd: differs(&held.cwd, &stated.cwd),
         ..FactsUpdate::default()
     }
@@ -408,6 +416,9 @@ pub(crate) fn context_update(
     }
     if let Some(model) = &update.model {
         parts.push(format!("You are now running as {model}."));
+    }
+    if let Some(modalities) = &update.input_modalities {
+        parts.push(format!("{INPUT_MODALITIES_LABEL} {modalities}"));
     }
     if let Some(cwd) = &update.cwd {
         parts.push(format!("Working directory is now {cwd}."));
@@ -471,6 +482,7 @@ mod tests {
                 date: DATE.into(),
                 cwd: "/repo".into(),
                 model: "responses/opus-5-5".into(),
+                input_modalities: Some("text".into()),
                 instructions: "\n\nProject instructions:\nbe nice".into(),
                 hints: BTreeMap::from([(HINT_KEY.into(), "tags: a, b".into())]),
             }),
@@ -704,6 +716,32 @@ mod tests {
         }
     }
 
+    #[test_case("{model} | {input_modalities}", true ; "declared")]
+    #[test_case("{environment} {{instructions}}", false ; "omitted")]
+    fn input_modalities_track_only_template_variables(template: &str, declared: bool) {
+        let mut slots = ResolvedPrompts::default();
+        slots.set_template(PromptId::System, template.into());
+        let model = model(NATIVE_MODEL);
+        let ctx = RunContext::render(
+            &Vars::new().set("{environment}", "env"),
+            "{input_modalities}",
+            &slots,
+            &model,
+            RequestTools::default(),
+        );
+        let inputs = model.input_modalities();
+        let expected = if declared {
+            format!("{NATIVE_MODEL} | {inputs}")
+        } else {
+            "env {input_modalities}".into()
+        };
+        assert_eq!(ctx.system, expected);
+        assert_eq!(
+            ctx.facts.unwrap().input_modalities.as_deref(),
+            declared.then_some(inputs)
+        );
+    }
+
     fn host_context(host: &HostPrompt) -> RunContext {
         host.context(
             &Vars::new(),
@@ -728,6 +766,10 @@ mod tests {
         let rendered = host_context(&HostPrompt::default());
         let base = base.unwrap_or(&rendered.system);
         assert_eq!(context.system, format!("{base}{tail}"));
+        assert_eq!(
+            context.facts.is_some(),
+            !HostPrompt::new(replace, append).replaces()
+        );
     }
 
     /// The text is not stored with the session, so a resume with other text

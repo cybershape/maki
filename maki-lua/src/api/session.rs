@@ -3,8 +3,8 @@
 //! directly to the agent mailbox so synchronous callbacks can use it.
 //!
 //! Transcripts cross into Lua in the serde shape of [`Message`], the same
-//! document `maki session export` prints. The one difference is an image
-//! block's `source`, which is a `maki.image.Image` sharing the payload.
+//! document `maki session export` prints. Image and audio sources are handles
+//! sharing the payload.
 
 use std::collections::{HashMap, HashSet};
 use std::iter::repeat;
@@ -24,6 +24,7 @@ use serde_json::{Map, Value as JsonValue, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{spawn_blocking, yield_now};
 
+use crate::api::audio::LuaAudio;
 use crate::api::image::LuaImage;
 use crate::api::util::command::{
     NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_reachable, ui_roundtrip,
@@ -57,6 +58,7 @@ const CONTENT_KEY: &str = "content";
 const SOURCE_KEY: &str = "source";
 const TYPE_KEY: &str = "type";
 const BLOCK_IMAGE: &str = "image";
+const BLOCK_AUDIO: &str = "audio";
 const CURRENT_WINDOW_ID: &str = "current";
 const WINDOW_KEY: &str = "window";
 const ID_KEY: &str = "id";
@@ -324,7 +326,7 @@ async fn session_export(
     from_disk(lua, id, |stored| Ok(SessionExport::stored(stored))).await
 }
 
-/// The serde shape, nulls as `maki.NIL`. An image block is built around a
+/// The serde shape, nulls as `maki.NIL`. A media block is built around a
 /// handle on its payload, which is never copied, not even into JSON.
 pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
     let envelope = message.with_content(Vec::new());
@@ -340,16 +342,22 @@ pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
 }
 
 fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
-    let ContentBlock::Image { source } = block else {
-        let json = serde_json::to_value(block).map_err(mlua::Error::external)?;
-        return json_to_lua_exact(lua, &json);
+    let (kind, handle) = match block {
+        ContentBlock::Image { source } => (
+            BLOCK_IMAGE,
+            lua.create_userdata(LuaImage::from_source(source.clone()))?,
+        ),
+        ContentBlock::Audio { source } => {
+            (BLOCK_AUDIO, lua.create_userdata(LuaAudio(source.clone()))?)
+        }
+        _ => {
+            let json = serde_json::to_value(block).map_err(mlua::Error::external)?;
+            return json_to_lua_exact(lua, &json);
+        }
     };
     let table = lua.create_table_with_capacity(0, 2)?;
-    table.set(TYPE_KEY, BLOCK_IMAGE)?;
-    table.set(
-        SOURCE_KEY,
-        lua.create_userdata(LuaImage::from_source(source.clone()))?,
-    )?;
+    table.set(TYPE_KEY, kind)?;
+    table.set(SOURCE_KEY, handle)?;
     Ok(Value::Table(table))
 }
 
@@ -448,6 +456,7 @@ async fn export(
 /// { type = "tool_use", id, name, input, thought_signature? }
 /// { type = "tool_result", tool_use_id, content, is_error?, loaded_tools? }
 /// { type = "image", source = maki.image.Image }
+/// { type = "audio", source = maki.audio.Audio }
 /// ```
 ///
 /// `signature`, `thought_signature`, `data` and `loaded_tools` are opaque:
@@ -1075,8 +1084,8 @@ fn headless_cwd(lua: &Lua) -> Result<String, String> {
 /// stored as given and resolved when the session opens, falling back with a
 /// warning like any resume.
 ///
-/// Image sources may be a `maki.image.Image` or the
-/// `{ type = "base64", media_type, data }` table `maki.json` gives. An empty
+/// Image and audio sources accept handles or their `maki.json` representations.
+/// An empty
 /// table where a list belongs (`messages`, a message's `content`) is refused,
 /// since nothing tells it from an empty object: copy with `maki.deepcopy`,
 /// which keeps the tag. Fields `new` does not know are ignored.
@@ -1336,7 +1345,9 @@ mod tests {
         publish_live_session,
     };
     use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
-    use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
+    use maki_providers::{
+        AudioMediaType, AudioSource, ImageMediaType, ImageSource, MessageKind, Role,
+    };
     use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
     use maki_storage::sessions::{SessionClaim, StoredMode, StoredSubagent, StoredThinking};
     use tempfile::TempDir;
@@ -1979,7 +1990,10 @@ mod tests {
                 display_text: Some(String::new()),
                 content: vec![
                     image(),
-                    ContentBlock::Unknown(json!({ "type": "audio", "id": 1 })),
+                    ContentBlock::Audio {
+                        source: AudioSource::new(AudioMediaType::Ogg, "T2dnUw==".into(), 120),
+                    },
+                    ContentBlock::Unknown(json!({ "type": "future_block", "id": 1 })),
                 ],
                 ..Default::default()
             },

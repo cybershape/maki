@@ -17,7 +17,7 @@ use maki_agent::agent::HostPrompt;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
-use maki_agent::tools::test_support::stub_seed;
+use maki_agent::tools::test_support::{stub_ctx, stub_seed};
 use maki_agent::tools::{
     DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, RequestTools, Tool,
     ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach,
@@ -38,12 +38,13 @@ use maki_lua::{
     PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason,
     UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
 };
-use maki_providers::Timeouts;
+use maki_providers::model_registry::set_known_models;
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
+use maki_providers::{AudioMediaType, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
 #[cfg(unix)]
 use rustix::process::{Pid, test_kill_process_group};
@@ -7469,16 +7470,183 @@ fn call_tool_flattens_image_output_with_not_visible_note() {
 }
 
 #[test]
-fn view_image_tool_returns_image_output() {
+fn read_requires_fs_read_before_registration() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let err = load_source_as_bundled(
+        &host,
+        "read",
+        include_str!("../../plugins/read/init.lua"),
+        BundledLoad {
+            permissions: PluginPermissions::denied(),
+            ..BundledLoad::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(TOOL_PERMISSION_NOT_GRANTED),
+        "{err}"
+    );
+    assert!(reg.get("read").is_none());
+}
+
+fn media_ctx() -> ToolContext {
+    const PROVIDER: &str = "read-audio-test";
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let model = Arc::make_mut(&mut ctx.model);
+    model.provider = Arc::from(PROVIDER);
+    model.supports_vision_override = Some(true);
+    set_known_models(
+        PROVIDER,
+        vec![ModelInfo {
+            supports_audio: Some(true),
+            ..ModelInfo::id_only(model.id.clone())
+        }],
+    );
+    ctx
+}
+
+fn read_with_ctx(
+    reg: &ToolRegistry,
+    ctx: &ToolContext,
+    input: Value,
+) -> Result<ToolOutput, String> {
+    let inv = reg.get("read").unwrap().tool.parse(&input).unwrap();
+    runtime().block_on(inv.execute(ctx)).output
+}
+
+#[test_case::test_case("sound.WAV", "wav", AudioMediaType::Wav, ToolAudience::MAIN ; "main")]
+#[test_case::test_case("sound", "mp3", AudioMediaType::Mp3, ToolAudience::RESEARCH_SUB ; "extensionless_subagent")]
+#[test_case::test_case("sound.png", "m4a", AudioMediaType::M4a, ToolAudience::GENERAL_SUB ; "wrong_extension_subagent")]
+#[test_case::test_case("sound.webm", "webm", AudioMediaType::Webm, ToolAudience::MAIN ; "webm")]
+#[test_case::test_case("sound.ogg", "ogg", AudioMediaType::Ogg, ToolAudience::MAIN ; "ogg")]
+fn read_audio_uses_calling_model_and_actual_format(
+    name: &str,
+    ext: &str,
+    mime: AudioMediaType,
+    audience: ToolAudience,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use maki_agent::{ToolDoneEvent, types::tool_results};
+    use maki_providers::{adapt_media_for_model, build_body};
+    use std::fs;
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/audio/tone")
+        .with_extension(ext);
+    let bytes = fs::read(fixture).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let mut ctx = media_ctx();
+    ctx.audience = audience;
+    Arc::make_mut(&mut ctx.model).supports_vision_override = Some(false);
+    ctx.config.disabled_tools.push("view_image".into());
+    let input = json!({"path": path});
+    let output = read_with_ctx(&reg, &ctx, input.clone()).unwrap();
+    let done = ToolDoneEvent::new("read-1".into(), "read".into(), output, false);
+    let history: Vec<_> = tool_results(vec![done]).collect();
+    let messages = runtime().block_on(adapt_media_for_model(&ctx.model, &history));
+    let body = build_body(&ctx.model, &messages, "", &json!([]), false);
+    let items = body["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let caption = items[0]["output"].as_str().unwrap();
+    assert!(
+        caption.contains(name) && caption.contains(mime.as_str()) && caption.contains("ms"),
+        "{caption}"
+    );
+    let part = &items[1]["content"][0];
+    assert_eq!(part["type"], "input_audio");
+    let prefix = format!("data:{};base64,", mime.as_str());
+    let payload = part["audio_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&prefix)
+        .unwrap();
+    assert_eq!(STANDARD.decode(payload).unwrap(), bytes);
+    assert_eq!(body.to_string().matches(payload).count(), 1);
+
+    ctx.model = stub_ctx(&AgentMode::Build).model;
+    let err = read_with_ctx(&reg, &ctx, input).unwrap_err();
+    assert!(err.contains("does not support audio"), "{err}");
+}
+
+#[test_case::test_case(false, ToolAudience::MAIN, "does not support image" ; "text_only_main")]
+#[test_case::test_case(false, ToolAudience::GENERAL_SUB, "does not support image" ; "text_only_subagent")]
+#[test_case::test_case(true, ToolAudience::RESEARCH_SUB, "disabled by configuration" ; "legacy_opt_out")]
+fn read_image_disabled_keeps_text(opt_out: bool, audience: ToolAudience, expected: &str) {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.png");
+    let mut ctx = media_ctx();
+    ctx.audience = audience;
+    if opt_out {
+        ctx.config.disabled_tools.push("view_image".to_owned());
+    } else {
+        Arc::make_mut(&mut ctx.model).supports_vision_override = Some(false);
+    }
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    let err = read_with_ctx(&reg, &ctx, json!({"path": path})).unwrap_err();
+    assert!(err.contains(expected), "{err}");
+    std::fs::write(&path, "plain text").unwrap();
+    let out = read_with_ctx(&reg, &ctx, json!({"path": path, "limit": 1})).unwrap();
+    assert!(matches!(out, ToolOutput::Plain(s) if s.text == "1: plain text"));
+}
+
+#[test_case::test_case("sound.WAV", b"RIFF\0\0\0\0WAVE", "cannot decode" ; "truncated_wav")]
+#[test_case::test_case("image", b"\x89PNG\r\n\x1a\n", "not an image" ; "truncated_png")]
+#[test_case::test_case("sound.PCM", b"\0\0", "WAV container" ; "pcm")]
+#[test_case::test_case("other", b"data\0", "Unsupported binary" ; "binary")]
+fn read_media_rejects_invalid_input(name: &str, content: &[u8], expected: &str) {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, content).unwrap();
+    let err = read_with_ctx(&reg, &media_ctx(), json!({"path": path, "limit": 1})).unwrap_err();
+    assert!(err.contains(expected), "{err}");
+}
+
+#[test_case::test_case(b"RIFF\0\0\0\0WAVE", AudioMediaType::Wav.max_raw_bytes() as u64, "data URL limit" ; "audio")]
+#[test_case::test_case(b"\x89PNG\r\n\x1a\n", 50 * 1024 * 1024, "input limit" ; "image")]
+fn read_media_rejects_oversize_before_decode(header: &[u8], limit: u64, expected: &str) {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversize");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(header).unwrap();
+    file.set_len(limit + 1).unwrap();
+    let err = read_with_ctx(&reg, &media_ctx(), json!({"path": path})).unwrap_err();
+    assert!(err.contains(expected), "{err}");
+}
+
+#[test_case::test_case(b"RIFF\0\0\0\0WAVE" ; "audio")]
+#[test_case::test_case(b"\x89PNG\r\n\x1a\n" ; "image")]
+fn nested_read_media_requests_direct_call(header: &[u8]) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media");
+    std::fs::write(&path, header).unwrap();
+    let src = perm_tool_src(
+        "nested_read",
+        &format!(
+            r#"local _, err = maki.agent.call_tool(ctx, "read", {{ path = {path:?} }})
+           return err or "missing error""#
+        ),
+    );
+    host.load_source("read_caller", &src).unwrap();
+    let out = exec_tool_in(&reg, "nested_read", json!({}), Some(Arc::clone(&reg))).unwrap();
+    assert!(out.contains("Call read directly"), "{out}");
+}
+
+#[test]
+fn read_image_tool_returns_image_output() {
     use base64::Engine as _;
 
     let (reg, _host) = builtins_host();
 
-    // The code_execution bridge flattens output to text, so view_image is
-    // pointless from the interpreter.
-    let audience = reg.get("view_image").unwrap().tool.audience();
-    assert!(audience.contains(maki_agent::tools::ToolAudience::MAIN));
-    assert!(!audience.contains(maki_agent::tools::ToolAudience::INTERPRETER));
+    assert!(reg.get("view_image").is_none());
+    let audience = reg.get("read").unwrap().tool.audience();
+    assert!(audience.contains(ToolAudience::MAIN | ToolAudience::INTERPRETER));
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.png");
@@ -7486,10 +7654,10 @@ fn view_image_tool_returns_image_output() {
     img.save_with_format(&path, image::ImageFormat::Png)
         .unwrap();
 
-    let out = exec_tool_output(
+    let out = read_with_ctx(
         &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
+        &media_ctx(),
+        json!({ "file_path": path, "offset": -1, "limit": 1 }),
     )
     .unwrap();
     let maki_agent::ToolOutput::Image { source, text } = out else {
@@ -7502,21 +7670,6 @@ fn view_image_tool_returns_image_output() {
         .decode(&*source.data)
         .unwrap();
     assert_eq!(decoded, std::fs::read(&path).unwrap());
-}
-
-#[test]
-fn view_image_tool_rejects_non_image() {
-    let (reg, _host) = builtins_host();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("notes.txt");
-    std::fs::write(&path, "plain text").unwrap();
-    let err = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap_err();
-    assert!(err.contains("not an image"), "got: {err}");
 }
 
 fn probe_output(data: &str) -> (image::ImageFormat, u32, u32) {
@@ -7533,7 +7686,7 @@ fn probe_output(data: &str) -> (image::ImageFormat, u32, u32) {
 }
 
 #[test]
-fn view_image_downscales_oversized_png_with_honest_caption() {
+fn read_image_downscales_oversized_png_with_honest_caption() {
     let (reg, _host) = builtins_host();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wide.png");
@@ -7541,12 +7694,7 @@ fn view_image_downscales_oversized_png_with_honest_caption() {
         .save_with_format(&path, image::ImageFormat::Png)
         .unwrap();
 
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
+    let out = read_with_ctx(&reg, &media_ctx(), json!({ "path": path })).unwrap();
     let maki_agent::ToolOutput::Image { source, text } = out else {
         panic!("expected Image output, got {out:?}");
     };
@@ -7562,7 +7710,7 @@ fn view_image_downscales_oversized_png_with_honest_caption() {
 }
 
 #[test]
-fn view_image_oversized_gif_reencodes_to_png_first_frame() {
+fn read_image_oversized_gif_reencodes_to_png_first_frame() {
     let (reg, _host) = builtins_host();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("banner.gif");
@@ -7570,12 +7718,7 @@ fn view_image_oversized_gif_reencodes_to_png_first_frame() {
         .save_with_format(&path, image::ImageFormat::Gif)
         .unwrap();
 
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
+    let out = read_with_ctx(&reg, &media_ctx(), json!({ "path": path })).unwrap();
     let maki_agent::ToolOutput::Image { source, text } = out else {
         panic!("expected Image output, got {out:?}");
     };
@@ -7588,7 +7731,7 @@ fn view_image_oversized_gif_reencodes_to_png_first_frame() {
 }
 
 #[test]
-fn view_image_small_gif_passes_through_unchanged() {
+fn read_image_small_gif_passes_through_unchanged() {
     use base64::Engine as _;
 
     let (reg, _host) = builtins_host();
@@ -7598,12 +7741,7 @@ fn view_image_small_gif_passes_through_unchanged() {
         .save_with_format(&path, image::ImageFormat::Gif)
         .unwrap();
 
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
+    let out = read_with_ctx(&reg, &media_ctx(), json!({ "path": path })).unwrap();
     let maki_agent::ToolOutput::Image { source, text } = out else {
         panic!("expected Image output, got {out:?}");
     };
@@ -7706,7 +7844,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// The read tool requires limit. offset defaults to the first line.
+/// Reading text requires limit. offset defaults to the first line.
 mod read_tool_params {
     use super::*;
 
@@ -7729,18 +7867,15 @@ mod read_tool_params {
     }
 
     #[test]
-    fn missing_limit_fails_parse() {
+    fn missing_limit_fails_only_at_execution_for_text() {
         let (reg, _host) = builtins_host();
-        let entry = reg.get("read").expect("read registered");
-        let err = entry
-            .tool
-            .parse(&serde_json::json!({ "path": "/tmp/foo.txt", "offset": 1 }))
-            .err()
-            .expect("missing limit should fail");
-        assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "plain text").unwrap();
+        let err = exec_tool(&reg, "read", json!({ "path": path, "offset": 1 })).unwrap_err();
+        assert!(err.contains(MISSING_LIMIT_ERR), "got: {err}");
         assert!(
-            err.to_string()
-                .contains("Use limit=0 to request the remaining lines"),
+            err.contains("Use limit=0 to request the remaining lines"),
             "the hint must explain how to request the remaining lines: {err}"
         );
     }

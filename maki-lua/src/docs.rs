@@ -69,6 +69,8 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::r#async::SEMAPHORE_DOCS,
         &api::r#async::PERMIT_DOCS,
         &api::r#async::TASK_DOCS,
+        &api::audio::DOCS,
+        &api::audio::AUDIO_DOCS,
         &api::base64::DOCS,
         &api::env::DOCS,
         &api::r#fn::DOCS,

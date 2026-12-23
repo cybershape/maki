@@ -262,6 +262,13 @@ fn convert_input(
                                 "content": [{"type": "input_image", "image_url": source.to_data_url()}]
                             }));
                         }
+                        ContentBlock::Audio { source } => {
+                            input.push(json!({
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_audio", "audio_url": source.to_data_url()}]
+                            }));
+                        }
                         ContentBlock::ToolResult {
                             tool_use_id,
                             content,
@@ -305,6 +312,7 @@ fn convert_input(
                         }
                         ContentBlock::ToolResult { .. }
                         | ContentBlock::Image { .. }
+                        | ContentBlock::Audio { .. }
                         | ContentBlock::RedactedThinking { .. }
                         | ContentBlock::ReasoningEffort { .. }
                         | ContentBlock::Unknown(_) => {}
@@ -648,12 +656,12 @@ fn parse_model_info(m: &Value) -> Option<ModelInfo> {
         .or_else(|| m["max_tokens"].as_u64())
         .and_then(|v| u32::try_from(v).ok());
 
-    let supports_vision = m
+    let inputs = m
         .get("modalities")
         .and_then(|mod_val| mod_val.get("input"))
         .or_else(|| m.get("input_modalities"))
-        .and_then(Value::as_array)
-        .map(|modalities| modalities.iter().any(|modality| modality == "image"));
+        .and_then(Value::as_array);
+    let supports = |kind: &str| inputs.map(|types| types.iter().any(|value| value == kind));
 
     let pricing = m.get("pricing").and_then(parse_pricing);
     let reasoning_flag = m.get("reasoning").and_then(Value::as_bool);
@@ -709,7 +717,8 @@ fn parse_model_info(m: &Value) -> Option<ModelInfo> {
         max_output_tokens,
         pricing,
         supports_thinking,
-        supports_vision,
+        supports_vision: supports("image"),
+        supports_audio: supports("audio"),
         provider_info: None,
         extra: Some(m.clone()),
         effort,
@@ -1665,6 +1674,7 @@ mod tests {
     use crate::error::ToolReceiveTimeout;
     use crate::providers::sse_events;
     use crate::test_support::{Canned, serve, sse_body, sse_event};
+    use crate::{AudioMediaType, AudioSource};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
     const BAD_REQUEST_MESSAGE: &str = "Invalid value for 'model'";
@@ -3754,6 +3764,91 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ids
         );
+    }
+
+    #[test_case(json!({"modalities":{"input":["text","image","audio"]}}), Some(true), Some(true); "all")]
+    #[test_case(json!({"input_modalities":["text","audio"]}), Some(false), Some(true); "audio_without_image")]
+    #[test_case(json!({"modalities":{"input":["text","image"]},"input_modalities":["audio"]}), Some(true), Some(false); "nested_first")]
+    #[test_case(json!({"modalities":{"input":["text"]}}), Some(false), Some(false); "text_only")]
+    #[test_case(json!({"modalities":{"input":"audio"}}), None, None; "invalid")]
+    #[test_case(json!({}), None, None; "unknown")]
+    fn discovered_inputs_survive_cache(mut row: Value, vision: Option<bool>, audio: Option<bool>) {
+        row["id"] = json!("group/gpt-astra");
+        let info = parse_model_info(&row).unwrap();
+        let cached: ModelInfo =
+            serde_json::from_value(serde_json::to_value(info).unwrap()).unwrap();
+        assert_eq!(
+            (cached.supports_vision, cached.supports_audio),
+            (vision, audio)
+        );
+        assert!(cached.extra.is_none());
+    }
+
+    #[test_case(AudioMediaType::Wav, "audio/wav"; "wav")]
+    #[test_case(AudioMediaType::Mp3, "audio/mpeg"; "mp3")]
+    #[test_case(AudioMediaType::M4a, "audio/mp4"; "m4a")]
+    #[test_case(AudioMediaType::Webm, "audio/webm"; "webm")]
+    #[test_case(AudioMediaType::Ogg, "audio/ogg"; "ogg")]
+    fn audio_tool_output_on_wire(media_type: AudioMediaType, mime: &str) {
+        const PAYLOAD: &str = "YXVkaW8=";
+        const CAPTION: &str = "[audio: clip]";
+        let message = Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::tool_result("read-1", CAPTION, false),
+                ContentBlock::Audio {
+                    source: AudioSource::new(media_type, PAYLOAD.into(), 1000),
+                },
+            ],
+            ..Default::default()
+        };
+        let restored: Message =
+            serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        assert_eq!(restored.content, message.content);
+        assert!(!format!("{restored:?}").contains(PAYLOAD));
+        let items = convert_input(&[restored], false, None, None);
+        assert_eq!(
+            items,
+            [
+                json!({"type":"function_call_output", "call_id":"read-1", "output":CAPTION}),
+                json!({"type":"message","role":"user","content":[{"type":"input_audio", "audio_url":format!("data:{mime};base64,{PAYLOAD}")}]}),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_audio_prefix_forces_full_replay() {
+        const BASE: &str = "test";
+        let mut body = json!({"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,YQ=="}]}]});
+        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None).unwrap();
+        let reply = Message {
+            role: Role::Assistant,
+            ..Message::user("heard".into())
+        };
+        let previous = prefix.finish("resp_1".into(), &reply, false).unwrap();
+        let input = body["input"].as_array_mut().unwrap();
+        input.extend(convert_input(
+            &[reply, Message::user("again".into())],
+            false,
+            None,
+            None,
+        ));
+        let mut same = body.clone();
+        assert!(
+            InputPrefix::prepare(&mut same, BASE, Some(&previous))
+                .unwrap()
+                .1
+                .is_some()
+        );
+        body["input"][0]["content"][0] = json!({"type":"input_text", "text":"audio omitted"});
+        let original = body.clone();
+        assert!(
+            InputPrefix::prepare(&mut body, BASE, Some(&previous))
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(body, original);
     }
 
     #[test]

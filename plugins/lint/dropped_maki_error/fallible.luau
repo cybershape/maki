@@ -11,6 +11,7 @@ return {
   ["maki.agent.system_prompt"] = true,
   ["maki.agent.tools"] = true,
   ["maki.api.run_command"] = true,
+  ["maki.audio.decode"] = true,
   ["maki.base64.decode"] = true,
   ["maki.fn.jobattach"] = true,
   ["maki.fn.jobfind"] = true,

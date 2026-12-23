@@ -227,6 +227,8 @@ function Runner.run(sess, prepared, ctx, backgrounded)
     end
     system, err = maki.agent.system_prompt(ctx, {
       prompt_id = prepared.prompt_id,
+      spec = prepared.options.model_spec,
+      dynamic = true,
       instructions = true,
       tools = tool_defs,
     })

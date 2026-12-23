@@ -58,6 +58,16 @@ pub fn discovered(provider: &str, model_id: &str) -> Option<ModelInfo> {
     read().discovered(provider, model_id).cloned()
 }
 
+pub(crate) fn discovered_modalities(
+    provider: &str,
+    model_id: &str,
+) -> (Option<bool>, Option<bool>) {
+    read()
+        .discovered(provider, model_id)
+        .map(|info| (info.supports_vision, info.supports_audio))
+        .unwrap_or_default()
+}
+
 pub fn discovery_complete(provider: &str) -> bool {
     read().known_models.contains_key(provider)
 }

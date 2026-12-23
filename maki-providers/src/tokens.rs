@@ -15,6 +15,7 @@ const CHARS_PER_TOKEN: usize = 4;
 /// this. Counting nothing understated exactly the transcripts most likely to
 /// overflow.
 const TOKENS_PER_IMAGE: u32 = 1_500;
+const AUDIO_MS_PER_TOKEN: u64 = 100;
 
 /// Counts message content only. The system prompt and the tool schemas, a five
 /// figure baseline on a full tool set, are not in here, so this must never
@@ -23,21 +24,26 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
     if messages.is_empty() {
         return 0;
     }
-    let (total_bytes, images) =
-        messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .fold((0usize, 0u32), |(bytes, images), block| match block {
-                ContentBlock::Text { text } => (bytes + text.len(), images),
-                ContentBlock::ToolResult { content, .. } => (bytes + content.len(), images),
-                ContentBlock::ToolUse { input, .. } => (bytes + json_len(input), images),
-                ContentBlock::Thinking { thinking, .. } => (bytes + thinking.len(), images),
-                ContentBlock::Image { .. } => (bytes, images + 1),
-                ContentBlock::RedactedThinking { .. }
-                | ContentBlock::ReasoningEffort { .. }
-                | ContentBlock::Unknown(_) => (bytes, images),
-            });
-    (total_bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32 + images * TOKENS_PER_IMAGE
+    let mut bytes = 0;
+    let mut media_tokens = 0u64;
+    for block in messages.iter().flat_map(|m| &m.content) {
+        match block {
+            ContentBlock::Text { text } => bytes += text.len(),
+            ContentBlock::ToolResult { content, .. } => bytes += content.len(),
+            ContentBlock::ToolUse { input, .. } => bytes += json_len(input),
+            ContentBlock::Thinking { thinking, .. } => bytes += thinking.len(),
+            ContentBlock::Image { .. } => media_tokens += u64::from(TOKENS_PER_IMAGE),
+            ContentBlock::Audio { source } => {
+                media_tokens =
+                    media_tokens.saturating_add(source.duration_ms.div_ceil(AUDIO_MS_PER_TOKEN))
+            }
+            ContentBlock::RedactedThinking { .. }
+            | ContentBlock::ReasoningEffort { .. }
+            | ContentBlock::Unknown(_) => {}
+        }
+    }
+    let text_tokens = (bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32;
+    text_tokens.saturating_add(u32::try_from(media_tokens).unwrap_or(u32::MAX))
 }
 
 /// [`estimate_message_tokens`] plus the system prompt and the serialized tool
@@ -317,6 +323,20 @@ mod tests {
         let without = estimate_prompt_tokens(&messages, "", &json!([]));
         assert_eq!(estimate_prompt_tokens(&messages, "", &deferred), without);
         assert!(estimate_prompt_tokens(&messages, "", &eager) > without);
+    }
+
+    #[test]
+    fn audio_estimate_uses_duration_instead_of_encoded_bytes() {
+        use crate::{AudioMediaType, AudioSource};
+        let estimate = |duration, size| {
+            let source = AudioSource::new(AudioMediaType::Wav, "a".repeat(size).into(), duration);
+            estimate_message_tokens(&[Message {
+                content: vec![ContentBlock::Audio { source }],
+                ..Default::default()
+            }])
+        };
+        assert_eq!(estimate(1000, TEXT_BYTES), estimate(1000, 4));
+        assert_eq!(estimate(1001, TEXT_BYTES), estimate(1000, TEXT_BYTES) + 1);
     }
 
     #[test]

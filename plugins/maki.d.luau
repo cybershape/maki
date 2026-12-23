@@ -11,7 +11,7 @@ declare maki: {
   NIL: any,
   agent: {
     resolve_model: @checked (ctx: any, opts: any) -> (any, string?),
-    system_prompt: @checked (ctx: any, opts: any) -> (string?, string?),
+    system_prompt: @checked (ctx: any, opts: any) -> (any, string?),
     tools: @checked (ctx: any, opts: any) -> (any, string?),
     delegation: @checked (ctx: any, opts: any) -> (any, string?),
     callable_tools: @checked (ctx: any) -> (any, string?),
@@ -50,6 +50,9 @@ declare maki: {
     gather: @checked (fns: any) -> (any),
     semaphore: @checked (n: number) -> (any),
     on_cancel: @checked (fn: any) -> (),
+  },
+  audio: {
+    decode: @checked (bytes: buffer) -> (any, string?),
   },
   base64: {
     encode: @checked (data: string | buffer) -> (string),

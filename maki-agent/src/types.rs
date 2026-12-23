@@ -9,8 +9,8 @@ use std::time::Duration;
 use futures::FutureExt;
 use maki_config::ToolKey;
 use maki_providers::{
-    AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
-    TokenUsage, add_cost,
+    AgentError, AudioSource, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason,
+    TaskEnd, TokenUsage, add_cost,
 };
 use maki_storage::usage::UsageLog;
 use serde::de::Deserializer;
@@ -275,8 +275,12 @@ pub enum ToolOutput {
     Instructions {
         blocks: Vec<InstructionBlock>,
     },
+    Audio {
+        source: AudioSource,
+        text: String,
+    },
     Image {
-        source: maki_providers::ImageSource,
+        source: ImageSource,
         /// Caption for the tool_result block, e.g. "[image: slack.jpeg 222KB]";
         /// the pixels ride separately as a `ContentBlock::Image`.
         text: String,
@@ -322,8 +326,9 @@ impl ToolOutput {
             Self::Plain(text) | Self::Markdown(text) if !text.text.is_empty() => {
                 Some(counted(text.text.lines().count(), "line", "lines"))
             }
-            Self::Image { text, .. } => Some(
+            Self::Image { text, .. } | Self::Audio { text, .. } => Some(
                 text.strip_prefix("[image: ")
+                    .or_else(|| text.strip_prefix("[audio: "))
                     .and_then(|t| t.strip_suffix(']'))
                     .unwrap_or(text)
                     .to_string(),
@@ -518,7 +523,9 @@ impl ToolOutput {
                 }
                 out
             }
-            Self::Batch { text } | Self::Image { text, .. } => text.clone(),
+            Self::Batch { text } | Self::Image { text, .. } | Self::Audio { text, .. } => {
+                text.clone()
+            }
             Self::Instructions { blocks } => {
                 let mut out = String::new();
                 append_instructions(&mut out, blocks);
@@ -612,7 +619,7 @@ impl ToolDoneEvent {
 pub fn tool_results(results: Vec<ToolDoneEvent>) -> impl Iterator<Item = Message> {
     let mut instructions = Vec::new();
     let mut content = Vec::with_capacity(results.len());
-    let mut images = Vec::new();
+    let mut media = Vec::new();
     let mut receipts = Vec::new();
     for r in results {
         if r.backgrounded {
@@ -627,15 +634,19 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> impl Iterator<Item = Message
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
-        if let ToolOutput::Image { source, .. } = r.output.as_ref() {
-            images.push(ContentBlock::Image {
+        match r.output.as_ref() {
+            ToolOutput::Image { source, .. } => media.push(ContentBlock::Image {
                 source: source.clone(),
-            });
+            }),
+            ToolOutput::Audio { source, .. } => media.push(ContentBlock::Audio {
+                source: source.clone(),
+            }),
+            _ => {}
         }
     }
     // Anthropic wants every tool_result before other content in the user
-    // message, so images go after all results.
-    content.extend(images);
+    // message, so media go after all results.
+    content.extend(media);
     iter::once(Message {
         role: Role::User,
         content,
@@ -1921,7 +1932,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_appends_images_after_all_results() {
+    fn tool_results_appends_media_after_all_results() {
+        use maki_providers::AudioMediaType;
+        const CAPTION: &str = "[audio: clip.wav]";
         let image = |data: &str| ToolOutput::Image {
             source: maki_providers::ImageSource::new(
                 maki_providers::ImageMediaType::Png,
@@ -1942,17 +1955,23 @@ mod tests {
 
         let msg = tool_results(vec![
             done("t1", image("aGVsbG8=")),
-            done("t2", ToolOutput::Plain("ok".into())),
+            done(
+                "t2",
+                ToolOutput::Audio {
+                    source: AudioSource::new(AudioMediaType::Wav, Arc::from("YXVkaW8="), 500),
+                    text: CAPTION.into(),
+                },
+            ),
             done("t3", image("aW1n")),
         ])
         .next()
         .unwrap();
-        assert_eq!(msg.content.len(), 5);
+        assert_eq!(msg.content.len(), 6);
         assert!(
             matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")
         );
         assert!(
-            matches!(&msg.content[1], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t2")
+            matches!(&msg.content[1], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t2" && content == CAPTION)
         );
         assert!(
             matches!(&msg.content[2], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t3")
@@ -1961,7 +1980,10 @@ mod tests {
             matches!(&msg.content[3], ContentBlock::Image { source } if &*source.data == "aGVsbG8=")
         );
         assert!(
-            matches!(&msg.content[4], ContentBlock::Image { source } if &*source.data == "aW1n")
+            matches!(&msg.content[4], ContentBlock::Audio { source } if &*source.data == "YXVkaW8=")
+        );
+        assert!(
+            matches!(&msg.content[5], ContentBlock::Image { source } if &*source.data == "aW1n")
         );
     }
 

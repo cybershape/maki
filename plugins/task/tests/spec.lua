@@ -422,7 +422,9 @@ case("a_delegated_foreground_run_uses_the_parent_model_and_tool_list", function(
     allowed = opts.only
     return {}
   end
-  maki.agent.system_prompt = function()
+  maki.agent.system_prompt = function(_, opts)
+    eq(opts.spec, spec.model_spec)
+    eq(opts.dynamic, true)
     return "system"
   end
   local out = runner.run(

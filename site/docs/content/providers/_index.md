@@ -165,6 +165,14 @@ The first request sends the full input. When the history still matches the last 
 
 Maki keeps the latest response ID in memory for the current session. Reloading the session or changing earlier messages makes the next request send the full input. If the server reports that the previous response is missing before Maki emits any output, Maki discards the ID and retries once with the full input.
 
+### Media input
+
+Use [`read`](../tools/#read) with just `path` for an image or audio file. Text reads still require `limit`. Image and audio support are independent. Maki tells the agent which inputs the current model accepts and updates that list when capabilities change.
+
+For Responses models, Maki enables audio only when model discovery lists `audio` in `modalities.input` or its fallback `input_modalities`. Maki sends the original WAV, MP3, M4A, WebM or Ogg file as an inline `input_audio` item. Wrap raw PCM in WAV first. Each clip can last up to 20 minutes. The complete data URL, including the MIME prefix and Base64 data, must fit in 50 MiB.
+
+When you switch to a model that cannot use a media type, Maki sends a text placeholder for that media. The session keeps the original data for models that support it.
+
 ### Model fields
 
 | Field | Type | Default | Notes |
@@ -177,7 +185,7 @@ Maki keeps the latest response ID in memory for the current session. Reloading t
 | `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` its only wire effect is that the `disabled` block is never sent |
 | `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking` |
 | `use_developer_message` | bool | false | Send the system prompt as the first `developer` message in Responses API `input`. With `use_previous_response_id`, later turns inherit it. By default, Maki sends top-level `instructions` on each turn for every model, including GPT-6.2 |
-| `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
+| `supports_vision` | bool | protocol default | When false, Maki disables image attachments and image reads |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
 | `pricing_cache_write` / `pricing_cache_read` | f64 | 0 | USD per 1M tokens |
 | `pricing_fast_input` / `pricing_fast_output` | f64 | unset | Fast-mode pricing when the provider supports it |
@@ -351,7 +359,7 @@ A row matches every model id that starts with one of its `prefixes`, and the lon
 | `max_output_tokens` | number | provider's | Max completion tokens |
 | `supports_thinking` | bool | unset | |
 | `requires_thinking` | bool | `false` | For APIs that reject a request with thinking off. Implies `supports_thinking` and raises thinking to minimal effort when off |
-| `supports_vision` | bool | unset | When false, image input and `view_image` are off for this model |
+| `supports_vision` | bool | unset | When false, Maki disables image attachments and image reads for this model |
 | `supports_tool_examples` | bool | unset | |
 | `pricing` | table | unset | `input`, `output`, `cache_write`, `cache_read`, in dollars per 1M tokens. Unset reads the rates models.dev lists for this model under the provider's slug, or its `base`. Without them the price is unknown |
 | `thinking_fields` | table | unset | How this model spells each thinking mode on the wire |

@@ -950,6 +950,13 @@ impl MessagesPanel {
                         detail.partial_args = String::new();
                         detail.output = Some(Arc::clone(&event.output));
                         detail.live_output = None;
+                        if let Some(input) = entry.raw_input.as_ref()
+                            && let Some(summary) =
+                                tool_group::media_summary(&entry.name, input, Some(&event.output))
+                        {
+                            entry.summary = summary;
+                            detail.render_header = None;
+                        }
                         if let Some(note) = event
                             .annotation
                             .as_deref()
@@ -1019,7 +1026,15 @@ impl MessagesPanel {
         let Some(msg) = self.find_tool_msg_mut(&event.id) else {
             return;
         };
-        truncate_to_header(&mut msg.text);
+        if let Some(input) = msg.tool_raw_input.as_deref()
+            && let Some(summary) =
+                tool_group::media_summary(&event.tool, input, Some(&event.output))
+        {
+            msg.text = summary;
+            msg.render_header = None;
+        } else {
+            truncate_to_header(&mut msg.text);
+        }
         let done_annotation = event
             .annotation
             .as_deref()

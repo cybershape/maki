@@ -19,6 +19,9 @@ pub struct PromptFacts {
     pub date: String,
     pub cwd: String,
     pub model: String,
+    /// Absent in older frames and templates that omit the model's inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
     /// Prompt hint content keyed by `plugin/slot`.
@@ -56,6 +59,8 @@ pub struct FactsUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -92,6 +97,9 @@ impl LiveFacts {
                 value.clone_into(field);
             }
         }
+        if update.input_modalities.is_some() {
+            prompt.input_modalities.clone_from(&update.input_modalities);
+        }
         for (key, content) in &update.hints {
             match content {
                 Some(content) => prompt.hints.insert(key.clone(), content.clone()),
@@ -116,6 +124,9 @@ impl LiveFacts {
         let changed = |told: &String, now: &String| (told != now).then(|| now.clone());
         update.date = changed(&told.date, &now.date);
         update.model = changed(&told.model, &now.model);
+        if told.input_modalities != now.input_modalities {
+            update.input_modalities.clone_from(&now.input_modalities);
+        }
         update.cwd = changed(&told.cwd, &now.cwd);
         update.instructions = changed(&told.instructions, &now.instructions);
         for (key, content) in &now.hints {
@@ -157,7 +168,7 @@ pub struct StoredFrame {
     /// until an update corrects it, and a rewind can't take that update's
     /// reason away. Updates stay out of it because they live in the
     /// transcript, and a rewind that cuts one must take back what it told.
-    /// Only date, cwd and model: the prompt states the rest in full and
+    /// Only date, cwd, model and its inputs: the prompt states the rest in full and
     /// nothing in the transcript points back at it.
     #[serde(default, skip_serializing_if = "FactsUpdate::is_empty")]
     pub inherited: FactsUpdate,
@@ -232,6 +243,7 @@ mod tests {
             date: "2026-10-02".into(),
             cwd: "/repo".into(),
             model: "anthropic/claude-opus-5-5".into(),
+            input_modalities: None,
             instructions: "be nice".into(),
             hints: BTreeMap::from([(HINT.into(), "tags: a".into())]),
         }
@@ -268,6 +280,7 @@ mod tests {
 
     #[test_case(|f: &mut LiveFacts| f.plan = Some(PLAN_PATH.into()) ; "plan_entered")]
     #[test_case(|f: &mut LiveFacts| f.prompt.as_mut().unwrap().date = "2026-10-03".into() ; "date")]
+    #[test_case(|f: &mut LiveFacts| f.prompt.as_mut().unwrap().input_modalities = Some("text".into()) ; "legacy_to_text_only")]
     #[test_case(|f: &mut LiveFacts| f.prompt.as_mut().unwrap().instructions.clear() ; "instructions_gone")]
     #[test_case(|f: &mut LiveFacts| { f.prompt.as_mut().unwrap().hints.insert(HINT.into(), "tags: b".into()); } ; "hint_changed")]
     #[test_case(|f: &mut LiveFacts| f.prompt.as_mut().unwrap().hints.clear() ; "hint_removed")]

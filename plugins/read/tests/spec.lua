@@ -1,6 +1,4 @@
--- Exercises the maki.image / maki.base64 primitives view_image is built
--- from. The full tool path is covered by the view_image tests in
--- maki-lua/tests/plugin_host.rs.
+-- The full read tool path is covered by maki-lua/tests/plugin_host.rs.
 
 local failures = {}
 

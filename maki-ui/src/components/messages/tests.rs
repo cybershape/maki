@@ -16,7 +16,7 @@ use maki_agent::{
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
-use maki_providers::ImageMediaType;
+use maki_providers::{AudioMediaType, AudioSource, ImageMediaType};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
@@ -212,6 +212,38 @@ fn tool_images_survive_snapshot_rebuilds(loaded: bool) {
         (0, false),
         "{NO_FALLBACK_ROW}"
     );
+}
+
+#[test_case(false ; "regular")]
+#[test_case(true ; "compact")]
+fn media_read_replaces_a_provisional_line_range(compact: bool) {
+    const ID: &str = "audio-tool";
+    const PATH: &str = "clip";
+    const DATA: &str = "YXVkaW8=";
+    const SUMMARY: &str = "clip audio/wav 5B 50ms";
+    let mut panel = panel_with_tools(&[]);
+    panel.compact_tools = compact;
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({"path": PATH, "limit": 2})),
+        summary: format!("{PATH}:1-2"),
+        ..start(ID, "read")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "read".into(),
+        output: Arc::new(ToolOutput::Audio {
+            source: AudioSource::new(AudioMediaType::Wav, Arc::from(DATA), 50),
+            text: format!("[audio: {SUMMARY}]"),
+        }),
+        ..done(ID)
+    });
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains(PATH), "{screen}");
+    assert!(!screen.contains(":1-2"));
+    assert!(!screen.contains(DATA));
+    if !compact {
+        assert!(screen.contains(SUMMARY), "{screen}");
+    }
 }
 
 #[test]
@@ -4226,7 +4258,7 @@ fn compact_code_execution_children_come_from_state() {
     assert_eq!(entry.summary, "run script · 3 lines · 2 tools");
     assert_eq!(entry.children.len(), 2);
     assert_eq!(entry.children[0].name.as_ref(), "read");
-    assert_eq!(entry.children[0].summary, "reading main · src/main.rs:1");
+    assert_eq!(entry.children[0].summary, "reading main · src/main.rs");
     assert_eq!(entry.children[0].status, ToolStatus::Success);
     assert_eq!(entry.children[1].name.as_ref(), "bash");
     assert_eq!(entry.children[1].status, ToolStatus::Error);

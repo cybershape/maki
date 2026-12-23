@@ -379,7 +379,8 @@ impl HighlightRequest {
             | ToolOutput::ReadDir(_)
             | ToolOutput::TodoList(_)
             | ToolOutput::Batch { .. }
-            | ToolOutput::Image { .. } => None,
+            | ToolOutput::Image { .. }
+            | ToolOutput::Audio { .. } => None,
         });
         if input.is_none() && output.is_none() {
             return None;

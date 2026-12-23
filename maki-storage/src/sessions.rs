@@ -3991,6 +3991,7 @@ mod tests {
                 date: "2026-10-02".into(),
                 cwd: "/project".into(),
                 model: "m".into(),
+                input_modalities: Some("text, audio".into()),
                 instructions: " \n".into(),
                 hints: BTreeMap::from([("memory/tags".into(), "rust, cache".into())]),
             }),

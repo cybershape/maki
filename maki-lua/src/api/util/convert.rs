@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use mlua::{FromLua, IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use serde_json::{Number, Value as JsonValue};
 
+use crate::api::audio::LuaAudio;
 use crate::api::image::LuaImage;
 
 pub(crate) const NIL_TOOL_RESULT_ERR: &str = "tool returned nil without an error message";
@@ -234,7 +235,7 @@ fn element(lua: &Lua, value: &JsonValue, null_is_nil: bool, luanil: &Luanil) -> 
 ///
 /// Symmetric counterpart to [`json_to_lua`]. We avoid mlua's `from_value`
 /// for the same `arbitrary_precision` reason documented above. Both nil and
-/// `maki.NIL` become null, and a `maki.image.Image` its storage shape. This is
+/// `maki.NIL` become null, and media handles take their storage shape. This is
 /// the only Lua → JSON conversion, so `maki.json.encode` and every host reader
 /// agree. Anything else JSON cannot hold (functions, threads, other userdata,
 /// buffers, tables that contain themselves) is an error, never a silent null.
@@ -352,6 +353,9 @@ fn within_template(
             let json = table_to_json(lua, tbl, template, ancestors);
             ancestors.pop();
             json?
+        }
+        Value::UserData(ud) if ud.is::<LuaAudio>() => {
+            serde_json::to_value(&ud.borrow::<LuaAudio>()?.0).map_err(mlua::Error::external)?
         }
         Value::UserData(ud) if ud.is::<LuaImage>() => {
             serde_json::to_value(ud.borrow::<LuaImage>()?.to_source())

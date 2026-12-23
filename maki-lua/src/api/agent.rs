@@ -1,6 +1,7 @@
 //! `maki.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
 use std::pin::pin;
@@ -11,6 +12,8 @@ use futures::future::join_all;
 use maki_agent::agent::{LoadedInstructions, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+use maki_agent::prompt::{PromptId, ResolvedPrompts};
+use maki_agent::template::Vars;
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
@@ -27,17 +30,19 @@ use maki_agent::{
     ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
+use maki_providers::model::ModelError;
 use maki_providers::provider;
 use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
+use maki_storage::frame::PromptFacts;
 use maki_storage::id::MakiId;
 use maki_storage::now_epoch;
 use maki_storage::sessions::{Effort, StoredThinking};
 use mlua::{
-    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserDataRef,
-    Value as LuaValue,
+    Either as LuaEither, Function, IntoLuaMulti, Lua, Result as LuaResult, Table, UserData,
+    UserDataRef, Value as LuaValue,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -48,7 +53,9 @@ use tracing::info;
 use super::herdr::Worker;
 use crate::HERDR_CHILD_PLUGIN;
 use crate::api::session::{not_live, required_session};
-use crate::api::tool::{audiences_to_lua, format_name, manifest_keys, mcp_js_names, parse_audience};
+use crate::api::tool::{
+    audiences_to_lua, format_name, manifest_keys, mcp_js_names, parse_audience,
+};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
@@ -110,9 +117,19 @@ fn dispatch_ctx<'a>(ctx: &'a LuaCtx, method: &str) -> Result<&'a AgentContext, S
         .ok_or_else(|| ctx.cap_err(&format!("maki.agent.{method}")))
 }
 
-/// What the config and the model take away from `base`, the same for a
-/// subagent's tools as for the hints in its prompt.
-fn config_filter(base: ToolFilter, agent: &AgentContext, model: &Model) -> ToolFilter {
+async fn model_for_spec(
+    agent: &AgentContext,
+    spec: Option<String>,
+) -> Result<Arc<Model>, ModelError> {
+    match spec {
+        Some(spec) => Model::from_spec_with_policy(&spec, &agent.model_policy)
+            .await
+            .map(Arc::new),
+        None => Ok(Arc::clone(&agent.model)),
+    }
+}
+
+fn config_filter(base: ToolFilter, agent: &AgentContext) -> ToolFilter {
     let disabled: Vec<&str> = agent
         .config
         .disabled_tools
@@ -120,7 +137,6 @@ fn config_filter(base: ToolFilter, agent: &AgentContext, model: &Model) -> ToolF
         .map(String::as_str)
         .collect();
     base.excluding(&disabled)
-        .excluding(maki_agent::tools::capability_exclusions(model))
 }
 
 fn required_opts(opts: Option<Table>) -> LuaResult<Table> {
@@ -654,6 +670,39 @@ async fn resolve_model(
     Ok((Some(tbl), None))
 }
 
+struct SessionPrompt {
+    id: PromptId,
+    slots: Arc<ResolvedPrompts>,
+    vars: Vars,
+    instructions: String,
+}
+
+impl UserData for SessionPrompt {}
+
+impl SessionPrompt {
+    fn context(self, tools: RequestTools) -> RunContextBuilder {
+        Arc::new(move |model, _| {
+            let (system, inputs) = self.slots.render_for_model(
+                self.id,
+                &self.vars,
+                &self.instructions,
+                model,
+                &|name| tools.is_enabled(name),
+            );
+            Box::pin(ready(RunContext {
+                system,
+                facts: Some(PromptFacts {
+                    model: model.spec(),
+                    input_modalities: inputs.map(str::to_owned),
+                    ..PromptFacts::default()
+                }),
+                tools: tools.clone(),
+                authored: String::new(),
+            }))
+        })
+    }
+}
+
 /// Build a system prompt from the parent's resolved prompt catalogue.
 /// Plugin template and section replacements apply. Environment variables like
 /// `{cwd}` are substituted automatically. Use this when you need a ready-made
@@ -663,6 +712,10 @@ async fn resolve_model(
 /// @param opts table Required fields:
 ///   `prompt_id` (string) - one of `"research"`, `"general"`, `"system"`.
 /// Optional fields:
+///   `dynamic` (boolean?) - return a single-use prompt for `sess:prompt`'s `setup.system`
+///     that tracks the session model's input capabilities.
+///   `spec` (string?) - model to use for `{model}` and `{input_modalities}`.
+///     Defaults to the caller's model.
 ///   `instructions` (string|boolean?) - text inserted at the template's
 ///     `{{instructions}}` marker.
 ///     `true` loads project instruction files.
@@ -670,7 +723,7 @@ async fn resolve_model(
 ///   `tools` (table[]?) - the definitions the session will get, as returned
 ///     by `maki.agent.tools`. A plugin's hints are dropped when none of its
 ///     tools are in it. Without it, the hints follow the config.
-/// @return (string?, string?) The assembled prompt string, or `(nil, err)` on failure.
+/// @return (string|userdata|nil, string?) Prompt text or a dynamic prompt, or `(nil, err)` on failure.
 /// @example
 /// local prompt, err = maki.agent.system_prompt(ctx, {
 ///   prompt_id = "research",
@@ -679,36 +732,37 @@ async fn resolve_model(
 /// })
 /// if err then error(err) end
 #[lua_fn]
-async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<String>> {
-    let (slots, instructions_config, filter) = {
+async fn system_prompt(
+    lua: Lua,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Table,
+) -> LuaResult<Pair<LuaValue>> {
+    let (slots, instructions_config, filter, model) = {
         let agent_ctx = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
+        let model = try_pair!(model_for_spec(agent_ctx, opts.opt("spec")?).await);
         let slots = Arc::clone(&agent_ctx.prompt_slots);
         let instructions_config = agent_ctx.config.instructions.clone();
         let filter = match opts.opt::<LuaValue>("tools")? {
             Some(tools) => match lua_to_json(&lua, &tools)? {
-                defs @ JsonValue::Array(_) => Arc::clone(
-                    RequestTools::assembled(defs, &agent_ctx.config, &agent_ctx.model).filter(),
-                ),
+                defs @ JsonValue::Array(_) => {
+                    Arc::clone(RequestTools::assembled(defs, &agent_ctx.config, &model).filter())
+                }
                 _ => return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR)),
             },
-            None => Arc::new(config_filter(
-                (*agent_ctx.tool_filter).clone(),
-                agent_ctx,
-                &agent_ctx.model,
-            )),
+            None => Arc::new(config_filter((*agent_ctx.tool_filter).clone(), agent_ctx)),
         };
-        (slots, instructions_config, filter)
+        (slots, instructions_config, filter, model)
     };
     let prompt_id_str: String = opts.get("prompt_id")?;
     let prompt_id = match prompt_id_str.as_str() {
-        "research" => maki_agent::prompt::PromptId::Research,
-        "general" => maki_agent::prompt::PromptId::General,
-        "system" => maki_agent::prompt::PromptId::System,
+        "research" => PromptId::Research,
+        "general" => PromptId::General,
+        "system" => PromptId::System,
         other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
     };
 
     let vars = maki_agent::template::env_vars();
-    let instructions_val: LuaValue = opts.get("instructions")?;
+    let instructions_val = opts.opt::<LuaValue>("instructions")?.unwrap_or_default();
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
             let cwd = vars.apply("{cwd}").into_owned();
@@ -729,11 +783,22 @@ async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaRe
             .ok_or(NO_REGISTRY_ERR)
     );
     let is_enabled = |name: &str| filter.matches(name);
-    let slots = slots.for_tools(&registry, &is_enabled);
-    Ok((
-        Some(slots.render_with_tools(prompt_id, &vars, &instructions, &is_enabled)),
-        None,
-    ))
+    let filtered = slots.for_tools(&registry, &is_enabled);
+    if opts.opt_bool("dynamic") == Some(true) {
+        let prompt = SessionPrompt {
+            id: prompt_id,
+            slots: match filtered {
+                Cow::Borrowed(_) => slots,
+                Cow::Owned(filtered) => Arc::new(filtered),
+            },
+            vars,
+            instructions,
+        };
+        return Ok((Some(LuaValue::UserData(lua.create_userdata(prompt)?)), None));
+    }
+    let (system, _) =
+        filtered.render_for_model(prompt_id, &vars, &instructions, &model, &is_enabled);
+    Ok((Some(LuaValue::String(lua.create_string(system)?)), None))
 }
 
 /// Get the list of tool definitions for a given audience. Pass the result
@@ -756,7 +821,7 @@ async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaRe
 ///   `only` (string[]?) - include only these tool names.
 ///   `except` (string[]?) - exclude these tool names.
 ///   `workflow` (boolean?) - use workflow-mode descriptions. Default: `false`.
-///   `spec` (string?) - evaluate capability exclusions against this model spec.
+///   `spec` (string?) - model to use when rendering tool examples.
 ///   `mcp` (boolean?) - describe tools as if MCP is reachable. Default: `false`.
 ///     Match what you pass to `maki.agent.session()`, or the descriptions
 ///     advertise MCP tools the session cannot call.
@@ -806,13 +871,9 @@ async fn tools(
     let spec_str: Option<String> = opts.opt("spec")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
 
-    let parsed = match spec_str {
-        Some(spec) => Model::from_spec_with_policy(&spec, &agent.model_policy)
-            .await
-            .ok(),
-        None => None,
-    };
-    let model = parsed.as_ref().unwrap_or(&agent.model);
+    let model = model_for_spec(&agent, spec_str)
+        .await
+        .unwrap_or_else(|_| Arc::clone(&agent.model));
 
     let base = match (only, except) {
         (Some(o), _) => ToolFilter::Only(o),
@@ -820,7 +881,7 @@ async fn tools(
         _ => ToolFilter::All,
     };
     let has_mcp = mcp_enabled && agent.mcp.is_some();
-    let filter = config_filter(base, &agent, model);
+    let filter = config_filter(base, &agent);
     let filter = if !has_mcp {
         filter.excluding(&["library_help"])
     } else {
@@ -2302,7 +2363,7 @@ async fn prompt(
         if s.subagent_info.get().is_some() || !s.history.as_slice().is_empty() {
             return Ok(err_pair(SESSION_ALREADY_PROMPTED_ERR));
         }
-        let system: String = setup.get("system")?;
+        let system: LuaEither<String, mlua::AnyUserData> = setup.get("system")?;
         let defs = lua_to_json(&lua, &setup.get::<LuaValue>("tools")?)?;
         let JsonValue::Array(mut defs) = defs else {
             return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR));
@@ -2323,7 +2384,10 @@ async fn prompt(
         );
         s.tools =
             RequestTools::assembled(JsonValue::Array(defs), &s.params.config, &s.params.model);
-        s.context = fixed_context(system, s.tools.clone());
+        s.context = match system {
+            LuaEither::Left(text) => fixed_context(text, s.tools.clone()),
+            LuaEither::Right(prompt) => prompt.take::<SessionPrompt>()?.context(s.tools.clone()),
+        };
     }
     // The user can lower the effort while a monitor sits idle, so we ask the
     // seed again on every prompt. Plan mode is left out on purpose. Each write
@@ -2587,7 +2651,7 @@ fn call_local_tool(
 mod tests {
     use futures::FutureExt;
     use futures::future::select;
-    use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
+    use maki_agent::prompt::{Slot, SlotEntry};
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
     use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
@@ -2599,7 +2663,7 @@ mod tests {
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
-        StreamResponse, TokenUsage,
+        StreamResponse, TokenUsage, model_registry,
     };
     use maki_storage::id::SessionRef;
     use maki_storage::sessions::Effort;
@@ -2969,6 +3033,49 @@ mod tests {
         }
     }
 
+    #[test_case(PromptId::Research, false ; "research")]
+    #[test_case(PromptId::General, false ; "general")]
+    #[test_case(PromptId::System, false ; "system")]
+    #[test_case(PromptId::General, true ; "custom")]
+    #[tokio::test]
+    async fn subagent_prompt_uses_the_child_model(id: PromptId, custom: bool) {
+        let lua = Lua::new();
+        lua.set_app_data(Arc::new(ToolRegistry::new()));
+        let child = Model::from_spec(COMBO_SUB_SPEC).unwrap();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        ctx.model = Arc::new(Model {
+            supports_vision_override: Some(!child.supports_vision()),
+            ..Model::from_spec(SESSION_SPEC).unwrap()
+        });
+        if custom {
+            Arc::make_mut(&mut ctx.prompt_slots)
+                .set_template(id, "{model} | {input_modalities}".into());
+        }
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("prompt_id", id.to_string()).unwrap();
+        opts.set("spec", COMBO_SUB_SPEC).unwrap();
+        let (system, error) = system_prompt(lua.clone(), ctx.borrow().unwrap(), opts)
+            .await
+            .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let system = system.unwrap().as_string().unwrap().to_string_lossy();
+        let modalities = child.input_modalities();
+        if custom {
+            assert_eq!(system, format!("{COMBO_SUB_SPEC} | {modalities}"));
+        } else {
+            let mut lines = system
+                .lines()
+                .skip_while(|line| !line.starts_with("- Model:"));
+            assert_eq!(lines.next().unwrap(), format!("- Model: {COMBO_SUB_SPEC}"));
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("- Supported input modalities: {modalities}")
+            );
+            assert_eq!(system.matches("Supported input modalities:").count(), 1);
+        }
+    }
+
     #[test_case(&[], None, true ; "tool_enabled")]
     #[test_case(&[HINTED_TOOL], None, false ; "tool_disabled")]
     #[test_case(&[], Some(&[HINTED_TOOL]), true ; "tool_sent")]
@@ -3011,7 +3118,8 @@ mod tests {
             .unwrap();
 
         assert!(error.is_none(), "{error:?}");
-        assert_eq!(system.unwrap().contains(TOOL_HINT), hinted);
+        let system = system.unwrap().as_string().unwrap().to_string_lossy();
+        assert_eq!(system.contains(TOOL_HINT), hinted);
     }
 
     #[test_case("research", &["task_message", "read"] ; "research_message_only")]
@@ -3051,11 +3159,68 @@ mod tests {
             .await
             .unwrap();
         assert!(error.is_none(), "{error:?}");
-        let system = system.unwrap();
+        let system = system.unwrap().as_string().unwrap().to_string_lossy();
         assert_eq!(system.contains(TOOL_HINT), names.contains(&"task_message"));
         for tool in ["batch", "code_execution", "multiedit"] {
             assert_eq!(system.contains(tool), names.contains(&tool), "{system}");
         }
+    }
+
+    #[tokio::test]
+    async fn subagent_prompt_tracks_rediscovery_without_replacing_the_system() {
+        let lua = Lua::new();
+        lua.set_app_data(SpawnedTasks::default());
+        let (sent, requests) = channel();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        ctx.provider = Arc::new(PromptRecorder(sent));
+        let model = Arc::make_mut(&mut ctx.model);
+        model.provider = "dynamic-child".into();
+        model.supports_vision_override = Some(false);
+        let sess = native_session(&lua, &ctx).await;
+        let caller = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("prompt_id", "research").unwrap();
+        opts.set("dynamic", true).unwrap();
+        let (system, error) = system_prompt(lua.clone(), caller.borrow().unwrap(), opts)
+            .await
+            .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let setup = lua.create_table().unwrap();
+        setup.set("system", system.unwrap()).unwrap();
+        setup
+            .set("tools", json_to_lua(&lua, &json!([])).unwrap())
+            .unwrap();
+        for (audio, setup) in [(false, Some(setup)), (true, None), (true, None)] {
+            let mut info = ModelInfo::id_only(ctx.model.id.clone());
+            info.supports_audio = Some(audio);
+            model_registry::set_known_models(&ctx.model.provider, vec![info]);
+            let (_, error) = prompt(
+                lua.clone(),
+                sess.borrow().unwrap(),
+                CHILD_REQUEST.into(),
+                setup,
+            )
+            .await
+            .unwrap();
+            assert!(error.is_none(), "{error:?}");
+        }
+        let first = requests.try_recv().unwrap();
+        assert!(first.contains("Supported input modalities: text\n"));
+        assert_eq!(requests.try_recv().unwrap(), first);
+        assert_eq!(requests.try_recv().unwrap(), first);
+        session_state(&sess, |s| {
+            let updates: Vec<_> = s
+                .history
+                .as_slice()
+                .iter()
+                .filter_map(Message::facts_update)
+                .collect();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].input_modalities.as_deref(), Some("text, audio"));
+        });
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
     }
 
     #[test_case("research", PromptId::Research ; "research_child")]

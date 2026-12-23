@@ -11,7 +11,7 @@ use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, ScrollPos};
 use crate::components::tool_display::append_annotation;
-use crate::components::tool_group::CompactHover;
+use crate::components::tool_group::{self, CompactHover};
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
@@ -981,13 +981,12 @@ pub fn history_to_display(
                     }
                     continue;
                 }
-                let images = user_images(msg);
-                let text = msg.user_text();
+                let (text, images) = user_content(msg);
                 if text.is_some() || !images.is_empty() {
                     seal_last_group(&mut display);
                     let mut dmsg = DisplayMessage::with_images(
                         DisplayRole::User,
-                        text.unwrap_or_default().to_owned(),
+                        text.unwrap_or_default(),
                         images,
                     );
                     dmsg.created_at = msg.created_at;
@@ -1113,12 +1112,28 @@ pub fn history_to_display(
                             // reason. MCP and `tool_search` have none, and no
                             // schema of their own declares the field, so the
                             // stored value is the one we asked the model for.
-                            let summary = if tool_call.is_none() {
-                                toolcall_reason(input)
-                            } else {
-                                None
-                            }
-                            .unwrap_or_else(|| reg.resolve_header(name, input));
+                            let stored = tool_outputs.get(id.as_str());
+                            let is_bg_bash = tool_group::is_background_bash(name, Some(input));
+                            let grouped = compact_tools && !is_bg_bash;
+                            let summary =
+                                tool_group::media_summary(name, input, stored.map(Arc::as_ref))
+                                    .unwrap_or_else(|| {
+                                        let header = if tool_call.is_none() {
+                                            toolcall_reason(input)
+                                        } else {
+                                            None
+                                        }
+                                        .unwrap_or_else(|| reg.resolve_header(name, input));
+                                        if grouped {
+                                            tool_group::format_compact_summary(
+                                                name,
+                                                Some(input),
+                                                &header,
+                                            )
+                                        } else {
+                                            header
+                                        }
+                                    });
                             let (status, result_text) = results
                                 .get(id.as_str())
                                 .map(|(err, text)| {
@@ -1130,7 +1145,6 @@ pub fn history_to_display(
                                     (s, Some(&**text))
                                 })
                                 .unwrap_or((ToolStatus::Success, None));
-                            let stored = tool_outputs.get(id.as_str());
                             let (text, truncated_lines, tool_output, mut annotation) =
                                 build_loaded_tool(
                                     static_name,
@@ -1144,23 +1158,10 @@ pub fn history_to_display(
                             {
                                 append_annotation(&mut annotation, &ta);
                             }
-                            let is_bg_bash = crate::components::tool_group::is_background_bash(
-                                static_name,
-                                Some(input),
-                            );
-                            if compact_tools && !is_bg_bash {
-                                let summary = crate::components::tool_group::format_compact_summary(
-                                    static_name,
-                                    Some(input),
-                                    &summary,
-                                );
-                                let is_question =
-                                    static_name == crate::components::tool_group::QUESTION_TOOL;
+                            if grouped {
+                                let is_question = static_name == tool_group::QUESTION_TOOL;
                                 let children = if is_question && status != ToolStatus::Error {
-                                    crate::components::tool_group::question_children(
-                                        Some(input),
-                                        stored.map(|o| &**o),
-                                    )
+                                    tool_group::question_children(Some(input), stored.map(|o| &**o))
                                 } else {
                                     Vec::new()
                                 };
@@ -1287,7 +1288,9 @@ pub(crate) fn restore_item_for(
     let stored = msg.tool_output.as_deref()?;
     // Rust draws structured outputs like a diff in full, and a Lua snapshot
     // would swap that for a poorer text view.
-    if stored.structured_display_text().is_some() {
+    if matches!(stored, ToolOutput::Audio { .. } | ToolOutput::Image { .. })
+        || stored.structured_display_text().is_some()
+    {
         return None;
     }
     let output = stored.as_text();
@@ -1342,23 +1345,29 @@ fn build_loaded_tool(
     }
 }
 
-/// Images the user attached. A tool result also rides in a user message, and
-/// its images already render under the tool itself, so those stay out.
-fn user_images(msg: &Message) -> Vec<ImageSource> {
-    if msg
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
-    {
-        return Vec::new();
+/// Tool media travels in a user message but already renders under its tool.
+fn user_content(msg: &Message) -> (Option<String>, Vec<ImageSource>) {
+    let mut text = msg.user_text().map(str::to_owned);
+    let mut images = Vec::new();
+    for block in &msg.content {
+        match block {
+            ContentBlock::ToolResult { .. } => return (text, Vec::new()),
+            ContentBlock::Image { source } => images.push(source.clone()),
+            ContentBlock::Audio { source } => {
+                let text = text.get_or_insert_default();
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[audio: {} {}ms]",
+                    source.media_type.as_str(),
+                    source.duration_ms
+                ));
+            }
+            _ => {}
+        }
     }
-    msg.content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Image { source } => Some(source.clone()),
-            _ => None,
-        })
-        .collect()
+    (text, images)
 }
 
 fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
@@ -1475,7 +1484,9 @@ mod tests {
         TurnCompleteEvent, TurnTiming,
     };
     use maki_config::UiConfig;
-    use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled, TokenUsage};
+    use maki_providers::{
+        AudioMediaType, AudioSource, ImageMediaType, TaskAnswer, TaskEnd, TaskSettled, TokenUsage,
+    };
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
@@ -2178,6 +2189,77 @@ mod tests {
             history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), false);
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
+    }
+
+    #[test]
+    fn history_media_audio_attachment_keeps_only_metadata() {
+        let mut message = Message::user(USER_TEXT.to_owned());
+        message.content.push(ContentBlock::Audio {
+            source: AudioSource::new(AudioMediaType::Wav, Arc::from(IMAGE_DATA), 100),
+        });
+        let display = history_to_display(
+            &[message],
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+        );
+        assert_eq!(display.len(), 1);
+        assert_eq!(
+            display[0].text,
+            format!("{USER_TEXT}\n[audio: audio/wav 100ms]")
+        );
+        assert!(display[0].images.is_empty());
+    }
+
+    #[test_case("read", false ; "image")]
+    #[test_case("view_image", false ; "legacy_image")]
+    #[test_case("read", true ; "audio")]
+    fn history_media_stays_on_its_tool(name: &str, audio: bool) {
+        const PATH: &str = "attachment";
+        const SUMMARY: &str = "inspect · attachment";
+        let (output, block) = if audio {
+            let source = AudioSource::new(AudioMediaType::Wav, Arc::from(IMAGE_DATA), 100);
+            (
+                ToolOutput::Audio {
+                    source: source.clone(),
+                    text: "[audio: attachment audio/wav 4B 100ms]".into(),
+                },
+                ContentBlock::Audio { source },
+            )
+        } else {
+            (
+                ToolOutput::Image {
+                    source: image(),
+                    text: "[image: attachment 4B 1x1]".into(),
+                },
+                ContentBlock::Image { source: image() },
+            )
+        };
+        let input =
+            serde_json::json!({"file_path": PATH, "limit": 3, "toolcall_reason": "inspect"});
+        let mut messages = tool_use_pair(name, input, &output.as_text(), false);
+        messages[1].content.push(block);
+        let annotation = output.annotation();
+        let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
+        let limits = ToolOutputLines::default();
+        let display = history_to_display(&messages, &outputs, &limits, false);
+        assert_eq!(display.len(), 1);
+        assert_eq!(display[0].text, SUMMARY);
+        assert_eq!(display[0].annotation, annotation);
+        assert!(Arc::ptr_eq(
+            display[0].tool_output.as_ref().unwrap(),
+            &outputs["t1"]
+        ));
+        assert!(restore_item_for(&display[0], limits, RESTORE_THEME_GEN).is_none());
+        let compact = history_to_display(&messages, &outputs, &limits, true);
+        let DisplayRole::ToolGroup(group) = &compact[0].role else {
+            panic!("expected group")
+        };
+        let GroupEntry::Tool(entry) = &group.entries[0] else {
+            panic!("expected tool")
+        };
+        assert_eq!(entry.summary, SUMMARY);
+        assert_eq!(entry.detail.as_ref().unwrap().annotation, annotation);
     }
 
     #[test]

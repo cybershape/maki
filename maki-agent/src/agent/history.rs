@@ -617,7 +617,7 @@ fn remove_orphaned_tool_results_tracked(
         if had_results && !kept_results {
             messages[i]
                 .content
-                .retain(|b| !matches!(b, ContentBlock::Image { .. }));
+                .retain(|b| !matches!(b, ContentBlock::Image { .. } | ContentBlock::Audio { .. }));
         }
         changed |= messages[i].content.len() != content_len;
 
@@ -1049,7 +1049,11 @@ mod tests {
             ),
         };
         let mut orphaned = make_tool_result_msg(&["orphan"]);
+        use maki_providers::{AudioMediaType, AudioSource};
         orphaned.content.push(image_block.clone());
+        orphaned.content.push(ContentBlock::Audio {
+            source: AudioSource::new(AudioMediaType::Mp3, "YQ==".into(), 1000),
+        });
         let history = History::restored(vec![Message::user("go".into()), orphaned]);
         assert_eq!(history.len(), 1);
 

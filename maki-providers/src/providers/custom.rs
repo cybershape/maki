@@ -165,15 +165,9 @@ fn model_from_def(
             .is_some_and(|e| e.send_off == Some(false) && !e.supported.is_empty());
     let vision_source = if row.supports_vision.is_some() {
         FactSource::Config
-    } else if discovered.and_then(|d| d.supports_vision).is_some() {
-        FactSource::Discovery
     } else {
         FactSource::Default
     };
-    row.supports_vision = row
-        .supports_vision
-        .or_else(|| discovered.and_then(|d| d.supports_vision))
-        .or(Some(true));
 
     let declared_pricing = row.pricing.take();
     let _using_discovered_pricing = declared_pricing.is_none();
@@ -616,6 +610,33 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(expected_output));
     }
 
+    #[test]
+    fn custom_modalities_follow_refresh_and_stay_provider_local() {
+        const ID: &str = "group/gpt-astra";
+        const SLUG: &str = "custom-modalities";
+        let def = responses_def(ID);
+        let model = model_from_def(&def, &RESPONSES_SPEC, SLUG, ID);
+        let other = model_from_def(&def, &RESPONSES_SPEC, "other-modalities", ID);
+        let publish = |vision, audio| {
+            model_registry::set_known_models(
+                SLUG,
+                vec![ModelInfo {
+                    supports_vision: Some(vision),
+                    supports_audio: Some(audio),
+                    ..ModelInfo::id_only(ID.into())
+                }],
+            )
+        };
+        publish(false, false);
+        assert_eq!(model.input_modalities(), "text");
+        let cached = model_from_def(&def, &RESPONSES_SPEC, SLUG, ID);
+        publish(true, true);
+        assert_eq!(cached.input_modalities(), "text, image, audio");
+        assert_eq!(other.input_modalities(), "text, image");
+        publish(false, true);
+        assert_eq!(model.input_modalities(), "text, audio");
+    }
+
     #[test_case(Some(true), Some(false), None, true ; "declared_outranks_discovery")]
     #[test_case(None, Some(false), None, false ; "text_only_discovery_turns_vision_off")]
     #[test_case(None, Some(true), None, true ; "image_discovery_keeps_vision_on")]
@@ -726,6 +747,7 @@ mod tests {
                 }),
                 supports_thinking: Some(true),
                 supports_vision: Some(true),
+                supports_audio: None,
                 provider_info: None,
                 extra: None,
                 effort: Some(crate::model::ModelEffort {

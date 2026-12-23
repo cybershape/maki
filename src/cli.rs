@@ -309,11 +309,16 @@ impl Cli {
                 .map(|t| normalize_tool_name(t))
                 .collect::<Result<Vec<_>>>()?;
         }
-        agent.disabled_tools.extend(
-            self.disallowed_tools
-                .iter()
-                .filter_map(|t| normalize_tool_name(t).ok()),
-        );
+        agent
+            .disabled_tools
+            .extend(
+                self.disallowed_tools
+                    .iter()
+                    .filter_map(|t| match t.as_str() {
+                        "ViewImage" | "view_image" => Some("view_image".to_owned()),
+                        _ => normalize_tool_name(t).ok(),
+                    }),
+            );
         Ok(())
     }
 
@@ -696,6 +701,17 @@ mod tests {
     #[test_case("code_execution", "code_execution"; "snake_passthrough")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
         assert_eq!(normalize_tool_name(input).unwrap(), expected);
+    }
+
+    #[test_case("ViewImage"; "legacy_camel")]
+    #[test_case("view_image"; "legacy_snake")]
+    fn disallowing_legacy_image_tool_keeps_read(name: &str) {
+        let mut agent = AgentConfig::default();
+        Cli::try_parse_from(["maki", "--disallowed-tools", name])
+            .unwrap()
+            .apply_tool_flags(&mut agent)
+            .unwrap();
+        assert_eq!(agent.disabled_tools, ["view_image"]);
     }
 
     #[test]

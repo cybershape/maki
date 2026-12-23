@@ -48,6 +48,7 @@ lua_class! {
 /// Turn a Lua value into a JSON string. Tables, strings, numbers,
 /// booleans, nil, and `maki.NIL` (which becomes null) all work. A
 /// `maki.image.Image` becomes `{ type = "base64", media_type, data }`.
+/// `maki.audio.Audio` becomes `{ media_type, data, duration_ms }` with Base64 data.
 /// Functions, threads, other userdata, and tables that contain themselves
 /// cannot be encoded.
 ///

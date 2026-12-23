@@ -1,6 +1,7 @@
 pub(crate) mod action;
 pub(crate) mod agent;
 pub(crate) mod r#async;
+pub(crate) mod audio;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
 pub(crate) mod env;
@@ -107,6 +108,7 @@ pub(crate) fn create_maki_global(
     )?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;
+    maki.set("audio", audio::create_audio_table(lua)?)?;
     maki.set("image", image::create_image_table(lua)?)?;
     maki.set("json", json::create_json_table(lua)?)?;
     maki.set("yaml", yaml::create_yaml_table(lua)?)?;

@@ -6,7 +6,7 @@ use crate::agent::tool_dispatch;
 use super::{CallOrigin, ToolContext};
 
 pub const IMAGE_NOT_VISIBLE_NOTE: &str =
-    "image pixels are not visible from here; call the view_image tool directly";
+    "image pixels are not visible from here. Call read directly";
 
 pub async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, String> {
     ctx.deadline.check()?;
@@ -22,6 +22,9 @@ pub fn flatten(done: &crate::ToolDoneEvent) -> Result<String, String> {
         // The pixels are dropped here; say so instead of implying they were seen.
         ToolOutput::Image { text, .. } if !done.is_error => {
             format!("{text} ({IMAGE_NOT_VISIBLE_NOTE})")
+        }
+        ToolOutput::Audio { text, .. } if !done.is_error => {
+            format!("{text} (audio is unavailable here. Call read directly)")
         }
         out => out.as_text(),
     };

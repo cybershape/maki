@@ -180,6 +180,8 @@ pub struct ModelInfo {
     pub supports_thinking: Option<bool>,
     #[serde(default)]
     pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
     /// Store of additional metadata from the provider.
     #[serde(skip)]
     pub provider_info: Option<Arc<dyn Any + Send + Sync>>,
@@ -377,7 +379,6 @@ pub struct ModelEntry {
     pub supports_thinking: Option<bool>,
     #[serde(default)]
     pub requires_thinking: bool,
-    /// Gates vision-only tools (`view_image`) and image blocks at request time.
     #[serde(default)]
     pub supports_vision: Option<bool>,
     /// Whether the model can load deferred tools (see
@@ -988,29 +989,40 @@ impl Model {
 
     /// [`Self::supports_vision`], and what decided it.
     pub fn vision_with_source(&self) -> (bool, FactSource) {
+        let (vision, _) = model_registry::discovered_modalities(&self.provider, &self.id);
+        self.resolve_vision(vision)
+    }
+
+    fn resolve_vision(&self, discovered: Option<bool>) -> (bool, FactSource) {
         if let Some(vision) = self.supports_vision_override {
             return (vision, self.sources.vision);
         }
-        let discovered = |slug: &str| {
-            model_registry::discovered(slug, &self.id)
-                .and_then(|d| d.supports_vision)
-                .map(|vision| (vision, FactSource::Discovery))
-        };
-        let family_default = (self.family.supports_vision(), FactSource::Default);
-        if let Some(found) = discovered(&self.provider) {
-            return found;
+        if let Some(vision) = discovered {
+            return (vision, FactSource::Discovery);
         }
-        let Some(spec) = ProviderRegistry::for_slug(&self.provider) else {
+        let family_default = (self.family.supports_vision(), FactSource::Default);
+        let Some(spec) = ProviderRegistry::get(&self.provider) else {
             return family_default;
         };
-        discovered(spec.slug)
-            .or_else(|| {
-                let sources = ModelSources::resolve(spec, &self.id);
-                sources
-                    .pick(|entry| entry.supports_vision)
-                    .or_else(|| Some((sources.like.as_ref()?.supports_vision?, FactSource::Like)))
-            })
+        let sources = ModelSources::resolve(spec, &self.id);
+        sources
+            .pick(|entry| entry.supports_vision)
+            .or_else(|| Some((sources.like.as_ref()?.supports_vision?, FactSource::Like)))
             .unwrap_or(family_default)
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        model_registry::discovered_modalities(&self.provider, &self.id).1 == Some(true)
+    }
+
+    pub fn input_modalities(&self) -> &'static str {
+        let (vision, audio) = model_registry::discovered_modalities(&self.provider, &self.id);
+        match (self.resolve_vision(vision).0, audio == Some(true)) {
+            (false, false) => "text",
+            (true, false) => "text, image",
+            (false, true) => "text, audio",
+            (true, true) => "text, image, audio",
+        }
     }
 
     pub fn supports_tool_examples(&self) -> bool {

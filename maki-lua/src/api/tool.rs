@@ -27,6 +27,7 @@ use maki_config::{
     CompatibilityAgent, CompatibilityConfig, Effect, PermissionRule, ToolKey, ToolOutputLines,
 };
 use maki_lua_macro::{lua_fn, lua_table};
+use maki_providers::AudioSource;
 use mlua::{
     Function, Lua, LuaSerdeExt, LuaString, MultiValue, RegistryKey, Result as LuaResult, Table,
     Value as LuaValue,
@@ -36,6 +37,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
+use crate::api::audio::LuaAudio;
 use crate::api::image::LuaImage;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
 use crate::api::slot::permission_list;
@@ -892,6 +894,9 @@ fn register_prompt(
 /// "full" when code such as `code_execution` made the call. Apply output limits
 /// only in compact mode.
 ///
+/// `ctx:supports_vision()` and `ctx:supports_audio()` report the calling
+/// model's input capabilities. Outside a handler they return `(nil, err)`.
+///
 /// `ctx:context_usage()` returns `{ size, window }` for the agent that made
 /// the call: the tokens in its context and its context window, as they were
 /// when the call started. A subagent gets its own numbers. Outside a handler,
@@ -919,6 +924,7 @@ fn register_prompt(
 ///                                diff_before (string)  Before text of the diff.
 ///                                diff_after  (string)  After text of the diff.
 ///                                image       (maki.image.Image|table) An Image, or { media_type: string, data: string } base64 image.
+///                                audio       (maki.audio.Audio) Audio returned by `maki.audio.decode`. A result may include either `image` or `audio`.
 ///                                state       (any)     Serializable state forwarded to restore.
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
@@ -2017,6 +2023,11 @@ pub(crate) struct DiffPayload {
     pub after: String,
 }
 
+enum ToolMedia {
+    Image(ImageSource),
+    Audio(AudioSource),
+}
+
 pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
     pub snapshot: Option<BufferSnapshot>,
@@ -2026,10 +2037,7 @@ pub(crate) struct ToolCallReply {
     pub annotation: Option<String>,
     pub written_path: Option<String>,
     pub diff: Option<DiffPayload>,
-    /// Set via `image = <maki.image.Image>` or
-    /// `image = { media_type = "image/png", data = <base64> }` in the handler
-    /// return. It becomes `ToolOutput::Image` with `llm_output` as caption.
-    pub image: Option<ImageSource>,
+    media: Option<ToolMedia>,
     pub state: Option<Value>,
     /// Set when `result` is the receipt of a call that moved to the
     /// background.
@@ -2044,15 +2052,18 @@ impl ToolCallReply {
             annotation,
             written_path,
             diff,
-            image,
+            media,
             state,
             moved,
             ..
         } = self;
         let error_state = if result.is_err() { state.clone() } else { None };
         let output = result.map(|s| {
-            if let Some(source) = image {
-                ToolOutput::Image { source, text: s }
+            if let Some(media) = media {
+                match media {
+                    ToolMedia::Image(source) => ToolOutput::Image { source, text: s },
+                    ToolMedia::Audio(source) => ToolOutput::Audio { source, text: s },
+                }
             } else if let Some(diff) = diff {
                 ToolOutput::Diff {
                     summary: s,
@@ -2098,10 +2109,8 @@ impl ToolCallReply {
             before: t.get::<String>("diff_before").ok().unwrap_or_default(),
             after: t.get::<String>("diff_after").ok().unwrap_or_default(),
         });
-        // A malformed image fails the call; dropping it silently would leave
-        // a caption claiming pixels the model never receives.
-        let image = match extract_image(t) {
-            Ok(image) => image,
+        let media = match extract_media(t) {
+            Ok(media) => media,
             Err(e) => {
                 result = Err(e);
                 None
@@ -2122,7 +2131,7 @@ impl ToolCallReply {
             annotation,
             written_path,
             diff,
-            image,
+            media,
             state,
             moved: None,
         }
@@ -2155,7 +2164,7 @@ impl ToolCallReply {
             annotation: None,
             written_path: None,
             diff: None,
-            image: None,
+            media: None,
             state: None,
             moved: None,
         }
@@ -2186,6 +2195,22 @@ pub(crate) fn extract_format(t: &mlua::Table) -> LuaOutputFormat {
         LUA_FORMAT_PLAIN => LuaOutputFormat::Plain,
         _ => LuaOutputFormat::default(),
     }
+}
+
+fn extract_media(t: &Table) -> Result<Option<ToolMedia>, String> {
+    let image = extract_image(t)?;
+    let Some(audio) = t.opt::<LuaValue>("audio").map_err(|err| err.to_string())? else {
+        return Ok(image.map(ToolMedia::Image));
+    };
+    if image.is_some() {
+        return Err("tool result cannot contain both image and audio".into());
+    }
+    let handle = audio
+        .as_userdata()
+        .filter(|value| value.is::<LuaAudio>())
+        .ok_or("tool 'audio' field must be a maki.audio.Audio")?;
+    let source = handle.borrow::<LuaAudio>().map_err(|err| err.to_string())?;
+    Ok(Some(ToolMedia::Audio(source.0.clone())))
 }
 
 fn extract_image(t: &mlua::Table) -> Result<Option<ImageSource>, String> {
@@ -2331,12 +2356,14 @@ mod tests {
     #[test_case::test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png", data = "!!!not base64!!!" } }"#,
         "not valid base64" ; "data_not_base64")]
-    fn malformed_image_reply_fails_the_call(src: &str, expected: &str) {
+    #[test_case::test_case(r#"{ llm_output = "c", audio = "not audio" }"#, "must be a maki.audio.Audio" ; "audio_requires_handle")]
+    #[test_case::test_case(r#"{ llm_output = "c", audio = true, image = { media_type = "image/png", data = "aGVsbG8=" } }"#, "both image and audio" ; "conflicting_media")]
+    fn malformed_media_reply_fails_the_call(src: &str, expected: &str) {
         let lua = Lua::new();
         let val: LuaValue = lua.load(format!("return {src}")).eval().unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &val);
-        assert!(reply.image.is_none());
-        let err = reply.result.expect_err("malformed image must error");
+        assert!(reply.media.is_none());
+        let err = reply.result.expect_err("malformed media must error");
         assert!(err.contains(expected), "got: {err}");
     }
 
@@ -2349,7 +2376,7 @@ mod tests {
         reply_table.set("image", LuaValue::NULL).unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply_table));
         assert_eq!(reply.result.as_deref(), Ok(CAPTION));
-        assert!(reply.image.is_none());
+        assert!(reply.media.is_none());
     }
 
     #[test]
@@ -2364,7 +2391,9 @@ mod tests {
             .unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply_table));
         assert_eq!(reply.result.as_deref(), Ok(CAPTION));
-        let image = reply.image.expect("an Image return must carry the image");
+        let Some(ToolMedia::Image(image)) = reply.media else {
+            panic!("an Image return must carry the image")
+        };
         assert!(Arc::ptr_eq(&image.data, &source.data));
         assert_eq!(image.media_type, ImageMediaType::Png);
     }

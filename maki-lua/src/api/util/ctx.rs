@@ -403,6 +403,20 @@ impl UserData for LuaCtx {
 
         methods.add_method("nested", |_, this, ()| Ok(this.nested));
 
+        methods.add_method("supports_vision", |_, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("supports_vision"));
+            };
+            Ok((Some(agent.model.supports_vision()), None))
+        });
+
+        methods.add_method("supports_audio", |_, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("supports_audio"));
+            };
+            Ok((Some(agent.model.supports_audio()), None))
+        });
+
         methods.add_method("restore_reason", |_, this, ()| {
             let Some(reason) = this.restore_reason() else {
                 return Ok(this.cap_err_pair("restore_reason"));

@@ -352,7 +352,7 @@ pub(crate) async fn stream_with_retry(
     // first request of a session full of screenshots, and it all happens
     // before anything below can observe a cancel.
     let adapted = cancel
-        .race(maki_providers::adapt_images_for_model(model, messages))
+        .race(maki_providers::adapt_media_for_model(model, messages))
         .await
         .map_err(|_| StreamError::Cancelled {
             streamed: String::new(),

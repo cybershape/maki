@@ -776,25 +776,22 @@ fn batch_child_restore_sees_the_chat_and_reason() {
     }
 }
 
-const VIEW_IMAGE_SRC: &str = include_str!("../../plugins/view_image/init.lua");
-const IMAGE_PATH: &str = "/tmp/diagram.png";
-
-#[test]
-fn header_only_tool_emits_header_snapshot_on_restore() {
+#[test_case("/tmp/diagram.png", "[image: /tmp/diagram.png 1KB 4x2]" ; "image")]
+#[test_case("/tmp/sound", "[audio: /tmp/sound audio/wav 1KB 20ms]" ; "audio")]
+fn read_media_restores_path_without_line_numbers(path: &str, caption: &str) {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source("view_image", VIEW_IMAGE_SRC).unwrap();
-
+    load_source_as_bundled(&host, "read", READ_SRC, BundledLoad::default()).unwrap();
     let r = restore(
         &host,
-        "view_image",
-        json!({ "path": IMAGE_PATH }),
-        "",
+        "read",
+        json!({ "path": path, "offset": 4, "limit": 2 }),
+        caption,
         None,
         Vec::new(),
     );
 
     assert!(r.body.is_empty());
-    assert_eq!(r.header, IMAGE_PATH);
+    assert_eq!(r.header, path);
 }
 
 #[test]
