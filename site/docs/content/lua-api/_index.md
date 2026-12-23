@@ -1906,7 +1906,7 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
-  - `model_spec` (`string?`) model spec string to use instead of the parent model.
+  - `model_spec` (`string?`) model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
