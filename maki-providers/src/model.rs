@@ -26,8 +26,8 @@ use crate::types::{
 };
 use maki_config::combo;
 use maki_config::providers::{
-    ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
-    is_local_server,
+    ModelDef, ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
+    is_local_endpoint, is_local_server,
 };
 use url::Url;
 
@@ -471,6 +471,7 @@ impl ModelEntry {
                 self.supports_thinking,
                 self.requires_thinking,
             ),
+            use_developer_message: false,
             supports_vision_override: self.supports_vision,
             supports_fast_override: None,
             supports_deferred_tools_override: self.supports_deferred_tools,
@@ -615,16 +616,9 @@ fn deferral_endpoint(
 /// and leaves auth wiring alone.
 fn local_thinking_overlay(
     slug: &str,
-    model_id: &str,
+    declared: Option<&ModelDef>,
 ) -> (Option<ThinkingSupport>, Option<Box<ThinkingFields>>) {
-    if !maki_config::providers::is_local_endpoint(slug) {
-        return (None, None);
-    }
-    let config = maki_config::providers::ProvidersConfig::load();
-    let Some(declared) = config
-        .get(slug)
-        .and_then(|def| def.models.iter().find(|m| m.id == model_id))
-    else {
+    let Some(declared) = declared.filter(|_| is_local_endpoint(slug)) else {
         return (None, None);
     };
     let supports = declared
@@ -780,6 +774,7 @@ pub struct Model {
     /// that stream through a native provider chosen at runtime. `None` falls
     /// back to discovery, then the provider spec.
     pub thinking_override: Option<ThinkingSupport>,
+    pub use_developer_message: bool,
     pub supports_vision_override: Option<bool>,
     pub supports_fast_override: Option<FastSupport>,
     pub supports_deferred_tools_override: Option<bool>,
@@ -855,7 +850,15 @@ impl Model {
             .map(|tokens| (tokens, FactSource::Discovery))
             .or_else(|| sources.pick(|entry| entry.context_window))
             .unwrap_or((base.fallback_context_window, FactSource::Default));
-        let (overlay_thinking, overlay_fields) = local_thinking_overlay(slug, model_id);
+        let config = if is_local_endpoint(slug) {
+            ProvidersConfig::load()
+        } else {
+            ProvidersConfig::load_or_default()
+        };
+        let declared = config
+            .get(slug)
+            .and_then(|def| def.models.iter().find(|row| row.id == model_id));
+        let (overlay_thinking, overlay_fields) = local_thinking_overlay(slug, declared);
         // Curated files never set these, only a plugin's rows do.
         let (thinking_override, thinking_source) = match overlay_thinking {
             Some(thinking) => (Some(thinking), FactSource::Config),
@@ -880,6 +883,7 @@ impl Model {
                 .and_then(|e| e.supports_tool_examples)
                 .or_else(|| like.and_then(|like| like.supports_tool_examples)),
             thinking_override,
+            use_developer_message: declared.is_some_and(|row| row.use_developer_message),
             supports_vision_override: None,
             supports_fast_override: discovered
                 .is_some_and(|info| {
@@ -2330,6 +2334,7 @@ mod tests {
             family: ModelFamily::Gpt,
             supports_tool_examples_override: None,
             thinking_override: Some(support),
+            use_developer_message: false,
             supports_vision_override: None,
             supports_fast_override: None,
             supports_deferred_tools_override: None,

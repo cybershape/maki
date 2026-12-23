@@ -824,6 +824,7 @@ pub(crate) fn test_model() -> maki_providers::Model {
         family: maki_providers::ModelFamily::Gpt,
         supports_tool_examples_override: None,
         thinking_override: None,
+        use_developer_message: false,
         supports_vision_override: Some(true),
         supports_fast_override: None,
         supports_deferred_tools_override: None,

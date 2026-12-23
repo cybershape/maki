@@ -65,6 +65,8 @@ pub struct ModelDef {
     pub requires_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_fields: Option<ThinkingFields>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_developer_message: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,6 +256,8 @@ pub struct ProviderDef {
     pub top_p: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_previous_response_id: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discover_models: bool,
     /// Extra HTTP headers sent with every request to this provider. Values
@@ -708,11 +712,10 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
     ignored
 }
 
-/// A built-in reads `context_window` off a model row and ignores the rest of
-/// it. A row that states only a window is not a warning.
 fn row_sets_ignored_builtin_field(row: &ModelDef) -> bool {
     let mut probe = row.clone();
     probe.context_window = None;
+    probe.use_developer_message = false;
     !row_states_nothing(&probe)
 }
 
@@ -866,6 +869,14 @@ mod tests {
     }
 
     const EMPTY_PROVIDER_DEF_TOML: &str = "";
+
+    #[test_case(EMPTY_PROVIDER_DEF_TOML, false; "omitted")]
+    #[test_case("use_previous_response_id = false", false; "disabled")]
+    #[test_case("use_previous_response_id = true", true; "enabled")]
+    fn previous_response_id_requires_opt_in(config: &str, expected: bool) {
+        let def: ProviderDef = toml::from_str(config).unwrap();
+        assert_eq!(def.use_previous_response_id, expected);
+    }
 
     #[test]
     fn provider_def_enable_free_models_defaults_none() {
@@ -1107,6 +1118,7 @@ tier = "strong"
     #[test_case("ollama", THINKING_MODEL, Vec::new() ; "local_slug_reads_thinking_keys")]
     #[test_case("responses", THINKING_MODEL, Vec::new() ; "responses_slug_reads_thinking_keys")]
     #[test_case("responses", WINDOW_MODEL, Vec::new() ; "responses_slug_reads_context_window")]
+    #[test_case("responses", r#"models = [{ id = "m", use_developer_message = true }]"#, Vec::new() ; "responses_reads_developer_message")]
     #[test_case("anthropic", THINKING_MODEL, vec!["models"] ; "other_builtins_keep_their_catalog")]
     #[test_case("anthropic", WINDOW_MODEL, Vec::new() ; "builtin_reads_a_context_row")]
     #[test_case("ollama", WINDOW_MODEL, vec!["models.context_window"] ; "local_slug_drops_a_context_row")]
@@ -1144,6 +1156,7 @@ tier = "strong"
             supports_thinking: Some(true),
             requires_thinking: Some(true),
             thinking_fields: Some(ThinkingFields::default()),
+            use_developer_message: true,
             supports_vision: Some(true),
             pricing_input: Some(1.0),
             pricing_output: Some(1.0),

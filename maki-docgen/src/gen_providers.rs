@@ -62,7 +62,7 @@ You can also set `base_url` for a built-in provider in `~/.config/maki/providers
 base_url = "http://xxxx:1234/v1"
 ```
 
-The built-in provider still owns the slug, so `api_key_env`, `discover_models` and `protocol` are ignored with a warning, and so is a `models` entry except its `context_window`. Use a custom slug if you need the rest. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API.
+The built-in provider still owns the slug, so `api_key_env`, `discover_models` and `protocol` are ignored with a warning, and so is a `models` entry except its `context_window` and `use_developer_message`. Use a custom slug if you need the rest. `ollama` and `llama-cpp` read `protocol` values `openai` and `openai-responses` to pick the chat or Responses API.
 
 ### Self-signed certificates
 
@@ -188,6 +188,7 @@ id = "smart-v1"
 context_window = 200000
 max_output_tokens = 32000
 supports_thinking = true
+use_developer_message = true
 supports_vision = false
 ```
 
@@ -205,6 +206,7 @@ supports_vision = false
 | `default_model` | string | Used after login when no model is saved yet. On a custom entry it is also the startup fallback when no built-in or plugin provider is available. Without it, startup picks the first declared model |
 | `top_p` | f64 | Nucleus sampling probability, sent as `top_p` in the request body for OpenAI-compatible, Anthropic, Bedrock and Google providers. Claude and GPT models reject it while thinking is on, and Claude Opus 4.7, Claude 5 and later always do, so it is dropped there. Never sent to Copilot or over the OpenAI responses path. Only sent when set, so the provider's own default applies otherwise. Must be in `(0, 1]` |
 | `parallel_tool_calls` | bool | Set `false` to request at most one function call per Responses API turn. Set `true` to allow multiple calls. Omit the field to use the provider default |
+| `use_previous_response_id` | bool | Allow the Responses API to store responses and [reuse previous input](#reusing-responses-api-input). Defaults to `false` |
 | `discover_models` | bool | When true, also probe the provider's model list endpoint (default false) |
 | `enable_free_models` | bool | Opencode only. Show free catalog models (default false) |
 | `subsidised_by` | string | Name of the flat subscription prepaying this provider (e.g. `"Max"`). Models bill $0 and show the published list price beside it as a reference. The list-price fallback needs `protocol = "anthropic"` |
@@ -212,6 +214,14 @@ supports_vision = false
 | `context_window` | u32 | Ceiling in tokens for this provider's models without a row. Replaces the global `context_window`. See [window size](/docs/context/#window-size) |
 | `models` | array | Declared models for custom providers (see below) |
 | `overrides` | table | Aperture only. Per-upstream model overrides (see below) |
+
+### Reusing Responses API input
+
+By default, Maki sends the full `input` with `store: false`. Set `use_previous_response_id = true` in the provider section of `providers.toml` to let the server store responses (`store: true`) for the main conversation.
+
+The first request sends the full input. When the history still matches the last successful response, Maki sends its `previous_response_id` and only the new input items. This reduces the amount of data sent. The provider may still bill for earlier input tokens.
+
+Maki keeps the latest response ID in memory for the current session. Reloading the session or changing earlier messages makes the next request send the full input. If the server reports that the previous response is missing before Maki emits any output, Maki discards the ID and retries once with the full input.
 
 ### Model fields
 
@@ -224,6 +234,7 @@ supports_vision = false
 | `supports_thinking` | bool | protocol default | |
 | `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` its only wire effect is that the `disabled` block is never sent |
 | `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking` |
+| `use_developer_message` | bool | false | Send the system prompt as the first `developer` message in Responses API `input`. With `use_previous_response_id`, later turns inherit it. By default, Maki sends top-level `instructions` on each turn for every model, including GPT-6.2 |
 | `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
 | `pricing_cache_write` / `pricing_cache_read` | f64 | 0 | USD per 1M tokens |

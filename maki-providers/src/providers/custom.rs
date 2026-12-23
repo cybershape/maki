@@ -193,6 +193,7 @@ fn model_from_def(
     }
     row.pricing = Some(pricing);
     let mut model = row.to_model(slug, base, model_id.to_string());
+    model.use_developer_message = def_model.is_some_and(|row| row.use_developer_message);
     model.subsidised_by = subsidy_source.map(Arc::from);
     if let Some(d) = discovered {
         if d.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
@@ -507,6 +508,7 @@ mod tests {
                     supports_thinking: None,
                     requires_thinking: None,
                     thinking_fields: None,
+                    use_developer_message: true,
                     supports_vision: None,
                     pricing_input: None,
                     pricing_output: None,
@@ -524,6 +526,7 @@ mod tests {
         assert_eq!(model.id, "test-model");
         assert_eq!(model.provider.as_ref(), "custom-gw");
         assert_eq!(model.context_window, 64000);
+        assert!(model.use_developer_message);
     }
 
     #[test]

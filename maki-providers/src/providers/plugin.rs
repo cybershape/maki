@@ -28,8 +28,8 @@ use crate::provider::{BoxFuture, Provider};
 use crate::spec::{BASES, ProviderRegistry, ProviderSpec};
 use crate::types::ThinkingFallback;
 use crate::{
-    AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
-    ThinkingConfig,
+    AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, ResponseChain,
+    StreamResponse, ThinkingConfig,
 };
 
 use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
@@ -1310,6 +1310,31 @@ impl Provider for PluginProvider {
         session_id: Option<&'a SessionRef>,
         reasoning_frame: Option<&'a ReasoningFrame>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.stream_turn(
+            model,
+            messages,
+            system,
+            tools,
+            event_tx,
+            opts,
+            session_id,
+            reasoning_frame,
+            None,
+        )
+    }
+
+    fn stream_turn<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
+        opts: RequestOptions,
+        session_id: Option<&'a SessionRef>,
+        reasoning_frame: Option<&'a ReasoningFrame>,
+        mut chain: Option<&'a mut ResponseChain>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let result = async {
                 self.entry.ensure_auth().await?;
@@ -1326,7 +1351,7 @@ impl Provider for PluginProvider {
                     let attempt = async {
                         let result = self
                             .inner
-                            .stream_message_with_reasoning_frame(
+                            .stream_turn(
                                 model,
                                 messages,
                                 system,
@@ -1335,6 +1360,7 @@ impl Provider for PluginProvider {
                                 opts,
                                 session_id,
                                 reasoning_frame,
+                                chain.as_deref_mut(),
                             )
                             .await;
                         drop(tx);

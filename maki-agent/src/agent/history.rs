@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::mem;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use maki_providers::{
-    CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, RequestOptions, Role,
+    CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, RequestOptions,
+    ResponseChain, Role,
 };
 use maki_storage::auth::now_millis;
 use maki_storage::frame::{LiveFacts, ReasoningFrame, StoredFrame};
@@ -148,6 +150,7 @@ pub(crate) struct SentPrefix<'a> {
 /// compares it with the session at the one place it is read, so no edit has
 /// to remember to forget it.
 struct SentRequest {
+    chain: ResponseChain,
     /// Held, so its identity is the identity of the system prefix.
     frame: Arc<StoredFrame>,
     /// Held, so a wire that grew since is another allocation.
@@ -263,6 +266,7 @@ impl History {
             return;
         };
         self.sent = Some(SentRequest {
+            chain: ResponseChain::default(),
             frame: Arc::clone(frame),
             wire: Arc::clone(&live.wire),
             model: live.model.clone(),
@@ -272,6 +276,21 @@ impl History {
             output_budget,
             at,
         });
+    }
+
+    pub(crate) fn take_response_chain(&mut self, model: &Model) -> ResponseChain {
+        if self.sent_prefix(model).is_some()
+            && let Some(sent) = &mut self.sent
+        {
+            return mem::take(&mut sent.chain);
+        }
+        ResponseChain::default()
+    }
+
+    pub(crate) fn commit_response_chain(&mut self, chain: ResponseChain) {
+        if let Some(sent) = &mut self.sent {
+            sent.chain = chain;
+        }
     }
 
     /// What the live prompt cache holds for `model`. `None` before the first

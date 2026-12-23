@@ -226,6 +226,7 @@ pub struct ResolvedAuth {
     /// credentials reach (aperture routes, catalog sub-providers) sends it.
     pub top_p: Option<f64>,
     pub parallel_tool_calls: Option<bool>,
+    pub use_previous_response_id: bool,
 }
 
 impl ResolvedAuth {
@@ -240,11 +241,13 @@ impl ResolvedAuth {
             config_headers: Vec::new(),
             top_p: None,
             parallel_tool_calls: None,
+            use_previous_response_id: false,
         };
         if let Some(def) = maki_config::providers::ProvidersConfig::load().get(slug) {
             auth.apply_config_headers(slug, &def.headers)?;
             auth.top_p = def.top_p;
             auth.parallel_tool_calls = def.parallel_tool_calls;
+            auth.use_previous_response_id = def.use_previous_response_id;
         }
         Ok(auth)
     }
@@ -301,6 +304,7 @@ impl ResolvedAuth {
             config_headers: Vec::new(),
             top_p: None,
             parallel_tool_calls: None,
+            use_previous_response_id: false,
         }
     }
 
@@ -352,6 +356,7 @@ impl ResolvedAuth {
             config_headers: Vec::new(),
             top_p: None,
             parallel_tool_calls: None,
+            use_previous_response_id: false,
         }
     }
 

@@ -22,7 +22,10 @@ use crate::model_registry::{discovery_complete, has_live_models, set_known_model
 
 use crate::providers::{KeyRotation, Timeouts, custom, plugin};
 use crate::spec::{Owner, ProviderRegistry, ProviderSpec, RESPONSES_SPEC};
-use crate::{AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse};
+use crate::{
+    AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, ResponseChain,
+    StreamResponse,
+};
 
 /// A headless run waits for its listing, so a hung endpoint must not hold up
 /// the first turn for as long as a stalled stream may take.
@@ -60,6 +63,31 @@ pub trait Provider: Send + Sync {
         _reasoning_frame: Option<&'a ReasoningFrame>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         self.stream_message(model, messages, system, tools, event_tx, opts, session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_turn<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
+        opts: RequestOptions,
+        session_id: Option<&'a SessionRef>,
+        reasoning_frame: Option<&'a ReasoningFrame>,
+        _chain: Option<&'a mut ResponseChain>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.stream_message_with_reasoning_frame(
+            model,
+            messages,
+            system,
+            tools,
+            event_tx,
+            opts,
+            session_id,
+            reasoning_frame,
+        )
     }
 
     /// The models this provider serves right now. A failed listing must return

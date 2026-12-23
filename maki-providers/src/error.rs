@@ -162,6 +162,8 @@ pub enum AgentError {
         /// The server said `x-should-retry: false`.
         retry_refused: bool,
     },
+    #[error("previous response not found")]
+    PreviousResponseNotFound { output_started: bool },
     #[error("{message}")]
     Config { message: String },
     #[error("tool error in {tool}: {message}")]
@@ -217,6 +219,7 @@ pub enum ErrorProjection {
         thinking_unbound: bool,
         retry_refused: bool,
     },
+    PreviousResponseNotFound,
     Config,
     Tool,
     /// The kind is all anyone reads off an io error.
@@ -255,6 +258,7 @@ impl AgentError {
                 thinking_unbound: self.is_thinking_unbound(),
                 retry_refused: *retry_refused,
             },
+            Self::PreviousResponseNotFound { .. } => ErrorProjection::PreviousResponseNotFound,
             Self::Config { .. } => ErrorProjection::Config,
             Self::Tool { .. } => ErrorProjection::Tool,
             Self::Io(e) => ErrorProjection::Io(e.kind()),
@@ -333,6 +337,7 @@ impl AgentError {
             Self::NoData { .. } | Self::ToolReceiveTimeout(_) | Self::RepetitionLoop { .. } => None,
             Self::Api { .. }
             | Self::Config { .. }
+            | Self::PreviousResponseNotFound { .. }
             | Self::Tool { .. }
             | Self::Channel
             | Self::Json(_)
@@ -528,7 +533,9 @@ impl AgentError {
             Self::Http(_) => NETWORK_ERROR_MESSAGE.into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
             Self::NoData { secs } => format!("no data received for {secs}s"),
-            Self::ToolReceiveTimeout(_) | Self::RepetitionLoop { .. } => self.to_string(),
+            Self::ToolReceiveTimeout(_)
+            | Self::RepetitionLoop { .. }
+            | Self::PreviousResponseNotFound { .. } => self.to_string(),
             Self::SystemSleep(_) => "system resumed from sleep, reconnecting".into(),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),

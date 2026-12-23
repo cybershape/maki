@@ -266,6 +266,7 @@ mod tests {
             family: ModelFamily::Gpt,
             supports_tool_examples_override: None,
             thinking_override: None,
+            use_developer_message: false,
             supports_vision_override: None,
             supports_fast_override: None,
             supports_deferred_tools_override: None,

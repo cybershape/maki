@@ -842,6 +842,7 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.prepare_request().await?;
+        let mut chain = self.history.take_response_chain(&self.model);
         let spine = SpineState::from_messages(self.history.as_slice());
         let closed_before = spine.closed.len();
         let compiled = spine.compile_for_model(self.history.as_slice());
@@ -861,6 +862,7 @@ impl<'h> Agent<'h> {
                 output_budget: OutputBudget::Planned(self.config.max_turn_output),
                 session_id: self.session_id.as_ref(),
                 reasoning_frame: self.history.reasoning_frame(),
+                chain: Some(&mut chain),
                 retry: self.timeouts.retry,
             },
             Some(self.gauge),
@@ -974,6 +976,10 @@ impl<'h> Agent<'h> {
                 );
                 return Ok(TurnOutcome::Continue);
             }
+        }
+
+        if has_tools || has_text {
+            self.history.commit_response_chain(chain);
         }
 
         // Everything the turn appended is answered, so a compaction from here
@@ -2285,16 +2291,105 @@ mod tests {
         "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
     ));
 
-    fn responses_provider(url: String) -> ResponsesProvider {
-        let auth = ResolvedAuth::bearer("responses", "test-key")
+    fn responses_provider(url: String, use_previous_response_id: bool) -> ResponsesProvider {
+        let mut auth = ResolvedAuth::bearer("responses", "test-key")
             .unwrap()
             .with_base_url(Some(url));
+        auth.use_previous_response_id = use_previous_response_id;
         ResponsesProvider::new(
             "responses".into(),
             None,
             Arc::new(Mutex::new(auth)),
             Timeouts::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn previous_response_id_follows_only_the_live_history() {
+        const MODEL: &str = "responses/proxy/GpT-6.2-sol";
+        const FIRST: Canned = Canned::sse(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first answer\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"first\"}}\n\n",
+        ));
+        const OTHER: Canned = Canned::sse(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"other answer\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"other\"}}\n\n",
+        ));
+        const SCRIPT: &[Canned] = &[
+            FIRST,
+            OTHER,
+            Canned::json(400, r#"{"error":{"code":"previous_response_not_found"}}"#),
+            Canned::json(503, r#"{"error":{"message":"temporarily unavailable"}}"#),
+            OTHER,
+            FIRST,
+            RESPONSES_DONE,
+        ];
+        let (url, recorded) = serve(SCRIPT);
+        let provider: Arc<dyn Provider> = Arc::new(responses_provider(url, true));
+        let mut main = History::new(Vec::new());
+        let mut other = History::new(Vec::new());
+        for (index, effort) in [
+            Effort::Low,
+            Effort::Low,
+            Effort::High,
+            Effort::High,
+            Effort::Low,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 3 {
+                main =
+                    History::restored(main.as_slice().to_vec()).with_frame(main.frame().cloned());
+            }
+            if index == 4 {
+                main.truncate(2);
+            }
+            let history = if index == 1 { &mut other } else { &mut main };
+            let mut model = Model::from_spec(MODEL).unwrap();
+            model.use_developer_message = true;
+            let (mut agent, _events) = make_agent_with(provider.clone(), model, history);
+            agent.timeouts.retry.base_delay = Duration::ZERO;
+            agent
+                .run(AgentInput {
+                    thinking: ThinkingConfig::Effort(effort),
+                    ..default_input()
+                })
+                .await
+                .unwrap();
+        }
+        let requests = recorded.lock().unwrap();
+        assert_eq!(requests.len(), SCRIPT.len());
+        assert_eq!(requests[3].json(), requests[4].json());
+        for index in [0, 1, 3, 4, 5, 6] {
+            let full = requests[index].json();
+            assert_eq!(full["store"], true);
+            assert!(full.get("previous_response_id").is_none());
+            assert_eq!(full["input"][0]["role"], "developer");
+        }
+        let delta = requests[2].json();
+        assert_eq!(delta["previous_response_id"], "first");
+        assert_eq!(delta["reasoning"]["effort"], "low");
+        assert_eq!(delta["input"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            delta["input"][0],
+            json!({"type":"configuration_update", "reasoning":{"effort":"high"}})
+        );
+        assert_eq!(delta["input"][1]["role"], "user");
+        let full = requests[3].json();
+        assert!(
+            full["input"]
+                .as_array()
+                .unwrap()
+                .ends_with(delta["input"].as_array().unwrap())
+        );
+        assert!(
+            requests[5].json()["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["content"][0]["text"] == "first answer")
+        );
     }
 
     #[tokio::test]
@@ -2322,7 +2417,7 @@ mod tests {
         ];
 
         let (url, recorded) = serve(SCRIPT);
-        let provider: Arc<dyn Provider> = Arc::new(responses_provider(url));
+        let provider: Arc<dyn Provider> = Arc::new(responses_provider(url, false));
         let mut history = History::new(Vec::new());
         let mut before_raise = 0;
         let temp = tempfile::tempdir().unwrap();
@@ -7157,7 +7252,7 @@ mod tests {
             );
         }
         let (url, requests) = serve(SCRIPT);
-        let provider = responses_provider(url);
+        let provider = responses_provider(url, false);
         let (tx, _rx) = unbounded_channel();
         for id in [first, second] {
             let frame = ReasoningFrame {

@@ -489,6 +489,7 @@ mod tests {
             supports_thinking: None,
             requires_thinking: None,
             thinking_fields: None,
+            use_developer_message: false,
             supports_vision: None,
             pricing_input: None,
             pricing_output: None,

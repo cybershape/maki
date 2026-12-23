@@ -1472,6 +1472,7 @@ impl Summarizer<'_> {
                 output_budget: OutputBudget::Planned(SUMMARY_OUTPUT_BUDGET),
                 session_id,
                 reasoning_frame: None,
+                chain: None,
                 retry: self.retry,
             },
             Route::Fork(live) => StreamRequest {
@@ -1484,6 +1485,7 @@ impl Summarizer<'_> {
                 output_budget: OutputBudget::Replayed(live.output_budget),
                 session_id,
                 reasoning_frame: None,
+                chain: None,
                 retry: self.retry.without_waits(),
             },
         }

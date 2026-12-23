@@ -33,7 +33,7 @@ pub use pricing::{model_cost, settle_session};
 pub use providers::custom;
 pub use providers::plugin;
 pub use providers::responses::{
-    ResponsesProvider, append_tool_examples, apply_responses_reasoning, build_body,
+    ResponseChain, ResponsesProvider, append_tool_examples, apply_responses_reasoning, build_body,
     responses_dialect, responses_tool_description,
 };
 pub use providers::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth};

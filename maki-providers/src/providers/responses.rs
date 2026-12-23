@@ -2,12 +2,13 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::{mem, slice};
 
 use futures::TryStreamExt;
 use reqwest::Client;
-use reqwest::header::HeaderMap;
 use serde::de::Error as _;
 use serde_json::{Error as JsonError, Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tracing::{debug, warn};
@@ -35,6 +36,8 @@ use maki_storage::sessions::Effort;
 
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
+const PREVIOUS_RESPONSE_ID: &str = "previous_response_id";
+const PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
 const SERVICE_TIER_FAST: &str = "fast";
 const GPT_6_2_FRAGMENT: &[u8] = b"gpt-6.2";
@@ -75,6 +78,10 @@ pub fn build_body(
     build_body_with_frame(model, messages, system, tools, replay_reasoning, None)
 }
 
+fn developer_prompt<'a>(model: &Model, system: &'a str) -> Option<&'a str> {
+    (model.use_developer_message && !system.trim().is_empty()).then_some(system)
+}
+
 fn build_body_with_frame(
     model: &Model,
     messages: &[Message],
@@ -83,20 +90,21 @@ fn build_body_with_frame(
     replay_reasoning: bool,
     frame: Option<MakiId>,
 ) -> Value {
-    let developer_prompt = is_gpt_6_2(&model.id);
-    let input_prompt = developer_prompt
-        .then_some(system)
-        .filter(|prompt| !prompt.trim().is_empty());
-    let input = convert_input(messages, replay_reasoning, input_prompt, frame);
+    let input = convert_input(
+        messages,
+        replay_reasoning,
+        developer_prompt(model, system),
+        frame,
+    );
     let wire_tools = convert_tools(tools);
 
     let mut body = json!({
         "model": model.id,
-        "input": input,
         "stream": true,
         "store": false,
     });
-    if !developer_prompt {
+    body["input"] = Value::Array(input);
+    if !model.use_developer_message {
         body["instructions"] = json!(system);
     }
     if wire_tools.as_array().is_some_and(|a| !a.is_empty()) {
@@ -197,10 +205,10 @@ fn declared_frame_reasoning(fields: &ThinkingFields, effort: Effort) -> Option<&
     selected
 }
 
-fn can_replay(body: &Value, model: &Model) -> bool {
+fn can_replay(body: &Value, model: &Model, store: bool) -> bool {
     body["model"].as_str() == Some(model.id.as_str())
-        && body["store"] == false
-        && body["previous_response_id"].is_null()
+        && body["store"] == store
+        && body[PREVIOUS_RESPONSE_ID].is_null()
         && body["conversation"].is_null()
         && ["/mode", "/reasoning/mode"].into_iter().all(|path| {
             body.pointer(path)
@@ -219,7 +227,7 @@ fn convert_input(
     replay_reasoning: bool,
     developer_prompt: Option<&str>,
     frame: Option<MakiId>,
-) -> Value {
+) -> Vec<Value> {
     let mut input = Vec::new();
     if let Some(text) = developer_prompt {
         input.push(json!({
@@ -336,7 +344,7 @@ fn convert_input(
         }
     }
 
-    Value::Array(input)
+    input
 }
 
 /// Appends example inputs to a description for protocols without native tool examples.
@@ -430,59 +438,97 @@ fn strip_summary(body: &mut Value) {
     }
 }
 
-/// `headers` are the provider's own for this request: over maki's, under
-/// the credentials.
-pub(crate) async fn do_stream(
-    client: &Client,
-    model: &crate::model::Model,
-    headers: &HeaderMap,
-    body: &Value,
-    event_tx: &UnboundedSender<ProviderEvent>,
-    auth: &ResolvedAuth,
-    timeouts: super::Timeouts,
-) -> Result<StreamResponse, AgentError> {
-    let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
-        message: "Responses API requires a base_url in auth".into(),
-    })?;
-    let mut body = Cow::Borrowed(body);
-    if summary_rejected(base) && has_summary(&body) {
-        strip_summary(body.to_mut());
-    }
-    let result = post_responses(
-        client, model, headers, &body, event_tx, auth, base, timeouts,
-    )
-    .await;
-    match result {
-        Err(err) if has_summary(&body) && err.is_unsupported_reasoning_summary() => {
-            reject_summary(base);
-            strip_summary(body.to_mut());
-            post_responses(
-                client, model, headers, &body, event_tx, auth, base, timeouts,
-            )
-            .await
+#[derive(Default)]
+pub struct ResponseChain {
+    previous: Option<PreviousResponse>,
+}
+
+struct PreviousResponse {
+    id: String,
+    items: usize,
+    digest: [u8; 32],
+}
+
+#[derive(Default)]
+struct InputPrefix {
+    hash: Sha256,
+    items: usize,
+}
+
+impl InputPrefix {
+    fn extend(&mut self, items: &[Value]) -> Result<(), JsonError> {
+        let mut buf = Vec::new();
+        for item in items {
+            buf.clear();
+            serde_json::to_writer(&mut buf, item)?;
+            self.hash.update((buf.len() as u64).to_le_bytes());
+            self.hash.update(&buf);
         }
-        result => result,
+        self.items += items.len();
+        Ok(())
+    }
+
+    fn prepare(
+        body: &mut Value,
+        base: &str,
+        previous: Option<&PreviousResponse>,
+    ) -> Result<(Self, Option<Vec<Value>>), JsonError> {
+        let mut prefix = Self::default();
+        prefix.hash.update(serde_json::to_vec(&(
+            base,
+            &body["model"],
+            &body["instructions"],
+            &body["tools"],
+        ))?);
+        let mut saved = None;
+        if let Some(input) = body["input"].as_array_mut() {
+            if let Some(previous) = previous.filter(|p| p.items < input.len()) {
+                prefix.extend(&input[..previous.items])?;
+                let matches = prefix.hash.clone().finalize().as_slice() == previous.digest;
+                prefix.extend(&input[previous.items..])?;
+                if matches {
+                    let delta = input.split_off(previous.items);
+                    saved = Some(mem::replace(input, delta));
+                    body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
+                }
+            } else {
+                prefix.extend(input)?;
+            }
+        }
+        Ok((prefix, saved))
+    }
+
+    fn finish(
+        mut self,
+        id: String,
+        message: &Message,
+        replay_reasoning: bool,
+    ) -> Result<PreviousResponse, JsonError> {
+        let output = convert_input(slice::from_ref(message), replay_reasoning, None, None);
+        self.extend(&output)?;
+        Ok(PreviousResponse {
+            id,
+            items: self.items,
+            digest: self.hash.finalize().into(),
+        })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn post_responses(
     client: &Client,
-    model: &crate::model::Model,
-    headers: &HeaderMap,
+    model: &Model,
     body: &Value,
     event_tx: &UnboundedSender<ProviderEvent>,
     auth: &ResolvedAuth,
     base: &str,
-    timeouts: super::Timeouts,
-) -> Result<StreamResponse, AgentError> {
+    timeouts: Timeouts,
+) -> Result<(StreamResponse, Option<String>), AgentError> {
     let json_body = serde_json::to_vec(body)?;
 
     let request = auth.finish(
         client
             .post(format!("{base}{RESPONSES_PATH}"))
             .header("content-type", "application/json")
-            .headers(headers.clone())
             .body(json_body),
     )?;
 
@@ -497,9 +543,10 @@ async fn post_responses(
         request,
         timeouts.stream,
         timeouts.low_speed,
-        |body| parse_sse_with_timeout(body, event_tx, timeouts.stream),
+        |body| async move { Ok(parse_response(body, event_tx, timeouts.stream).await) },
     )
     .await
+    .map_err(classify_http_error)?
 }
 
 pub struct ResponsesProvider {
@@ -747,6 +794,74 @@ impl ResponsesProvider {
         self.base_url.clone()
     }
 
+    async fn send_turn(
+        &self,
+        model: &Model,
+        mut body: Value,
+        event_tx: &UnboundedSender<ProviderEvent>,
+        auth: &ResolvedAuth,
+        mut chain: Option<&mut ResponseChain>,
+    ) -> Result<StreamResponse, AgentError> {
+        let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
+            message: "Responses API requires a base_url in auth".into(),
+        })?;
+        let (prefix, mut saved) = if let Some(chain) = chain.as_ref() {
+            let (prefix, saved) = InputPrefix::prepare(&mut body, base, chain.previous.as_ref())?;
+            (Some(prefix), saved)
+        } else {
+            (None, None)
+        };
+        if summary_rejected(base) && has_summary(&body) {
+            strip_summary(&mut body);
+        }
+        let (response, id) = loop {
+            let result = post_responses(
+                &self.client,
+                model,
+                &body,
+                event_tx,
+                auth,
+                base,
+                self.timeouts,
+            )
+            .await;
+            match result {
+                Err(err @ AgentError::PreviousResponseNotFound { output_started }) => {
+                    let Some(mut full) = saved.take() else {
+                        return Err(err);
+                    };
+                    if let Some(chain) = chain.as_deref_mut() {
+                        chain.previous = None;
+                    }
+                    if output_started {
+                        return Err(err);
+                    }
+                    let Some(fields) = body.as_object_mut() else {
+                        return Err(err);
+                    };
+                    fields.remove(PREVIOUS_RESPONSE_ID);
+                    let Some(Value::Array(input)) = fields.get_mut("input") else {
+                        return Err(err);
+                    };
+                    full.append(input);
+                    *input = full;
+                    debug!(model = %model.id, "previous response not found, retrying with full input");
+                }
+                Err(err) if has_summary(&body) && err.is_unsupported_reasoning_summary() => {
+                    reject_summary(base);
+                    strip_summary(&mut body);
+                }
+                other => break other?,
+            }
+        };
+        if let (Some(chain), Some(prefix)) = (chain, prefix) {
+            chain.previous = id
+                .map(|id| prefix.finish(id, &response.message, self.replay_reasoning))
+                .transpose()?;
+        }
+        Ok(response)
+    }
+
     async fn do_list_models(&self, auth: &ResolvedAuth) -> Result<Vec<ModelInfo>, AgentError> {
         let base = self.resolve_url(auth).ok_or_else(|| AgentError::Config {
             message: format!("{} requires a base_url to list models", self.slug),
@@ -807,6 +922,31 @@ impl Provider for ResponsesProvider {
         session_id: Option<&'a SessionRef>,
         reasoning_frame: Option<&'a ReasoningFrame>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.stream_turn(
+            model,
+            messages,
+            system,
+            tools,
+            event_tx,
+            opts,
+            session_id,
+            reasoning_frame,
+            None,
+        )
+    }
+
+    fn stream_turn<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
+        opts: RequestOptions,
+        session_id: Option<&'a SessionRef>,
+        reasoning_frame: Option<&'a ReasoningFrame>,
+        chain: Option<&'a mut ResponseChain>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         let frame_reasoning = reasoning_frame
             .filter(|frame| is_gpt_6_2(&model.id) && frame.model == model.spec())
             .filter(|_| {
@@ -818,7 +958,7 @@ impl Provider for ResponsesProvider {
                                 | "input"
                                 | "reasoning"
                                 | "store"
-                                | "previous_response_id"
+                                | PREVIOUS_RESPONSE_ID
                                 | "conversation"
                                 | "mode"
                                 | "multi_agent"
@@ -846,6 +986,11 @@ impl Provider for ResponsesProvider {
                     .filter(|_| self.body_hook.is_none())
                     .map(|(frame, _)| frame.id),
             );
+            let store = auth.use_previous_response_id && chain.is_some();
+            if store {
+                body["store"] = Value::Bool(true);
+            }
+            let mut compatible = true;
             let discovered = model_registry::discovered(&self.slug, &model.id);
             if self.body_hook.is_some() || frame_reasoning.is_none() {
                 Self::apply_request_reasoning(&mut body, model, opts.thinking, discovered.as_ref());
@@ -858,9 +1003,8 @@ impl Provider for ResponsesProvider {
                 let _ = self.session_id.apply(session, &mut body, &mut auth);
             }
             if let Some(hook) = &self.body_hook {
-                let original = frame_reasoning
-                    .as_ref()
-                    .map(|_| (body["input"].clone(), body.get("reasoning").cloned()));
+                let original = (frame_reasoning.is_some() || store)
+                    .then(|| (body["input"].clone(), body.get("reasoning").cloned()));
                 let ctx = super::codec::RequestCtx {
                     model,
                     opts: &opts,
@@ -868,21 +1012,19 @@ impl Provider for ResponsesProvider {
                     discovered,
                 };
                 body = hook.call(body, &ctx).await?;
-                if let (Some((frame, baseline)), Some((input, reasoning))) =
-                    (frame_reasoning, original)
-                {
-                    if body["input"] == input
-                        && body.get("reasoning") == reasoning.as_ref()
-                        && can_replay(&body, model)
-                    {
+                if let Some((input, reasoning)) = original {
+                    compatible =
+                        body["input"] == input && body.get("reasoning") == reasoning.as_ref();
+                }
+                if let Some((frame, baseline)) = frame_reasoning {
+                    if compatible && can_replay(&body, model, store) {
                         body["reasoning"] = baseline;
-                        body["input"] = convert_input(
+                        body["input"] = Value::Array(convert_input(
                             messages,
                             self.replay_reasoning,
-                            (!effective_system.trim().is_empty())
-                                .then_some(effective_system.as_ref()),
+                            developer_prompt(model, &effective_system),
                             Some(frame.id),
-                        );
+                        ));
                     } else {
                         warn!(provider = %self.slug, model = %model.id, "body hook changed the Responses replay fields; sending its request without frame updates");
                     }
@@ -890,16 +1032,16 @@ impl Provider for ResponsesProvider {
             } else if let Some((_, baseline)) = frame_reasoning {
                 body["reasoning"] = baseline;
             }
-            do_stream(
-                &self.client,
-                model,
-                &reqwest::header::HeaderMap::new(),
-                &body,
-                event_tx,
-                &auth,
-                self.timeouts,
-            )
-            .await
+            let chain = chain.and_then(|chain| {
+                if store && compatible && body["input"].is_array() && can_replay(&body, model, true)
+                {
+                    Some(chain)
+                } else {
+                    chain.previous = None;
+                    None
+                }
+            });
+            self.send_turn(model, body, event_tx, &auth, chain).await
         })
     }
 
@@ -1018,6 +1160,59 @@ fn next_receive_deadline(
         .min_by_key(|(at, _)| *at)
 }
 
+fn previous_response_missing(payload: &Value) -> bool {
+    let error = payload
+        .get("error")
+        .filter(|error| error.is_object())
+        .unwrap_or(payload);
+    if error["code"] == PREVIOUS_RESPONSE_NOT_FOUND || error["type"] == PREVIOUS_RESPONSE_NOT_FOUND
+    {
+        return true;
+    }
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error["detail"].as_str())
+        .or_else(|| error.as_str());
+    message.is_some_and(|message| {
+        missing_response_message(message, error["param"] == PREVIOUS_RESPONSE_ID)
+    })
+}
+
+fn missing_response_message(message: &str, previous_param: bool) -> bool {
+    let message = message.trim().to_ascii_lowercase();
+    (message.starts_with("previous response")
+        || message.starts_with(PREVIOUS_RESPONSE_ID)
+        || (previous_param
+            && (message.starts_with("response") || message.starts_with("not found"))))
+        && (message.contains("not found") || message.contains("does not exist"))
+}
+
+fn classify_http_error(error: AgentError) -> AgentError {
+    if let AgentError::Api {
+        status: 400 | 404,
+        message,
+        ..
+    } = &error
+        && serde_json::from_str::<Value>(message).map_or_else(
+            |_| missing_response_message(message, false),
+            |payload| previous_response_missing(&payload),
+        )
+    {
+        return AgentError::PreviousResponseNotFound {
+            output_started: false,
+        };
+    }
+    error
+}
+
+fn response_id(parsed: &Value) -> Option<String> {
+    parsed["response"]["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_sse_error(data: &str) -> AgentError {
     if let Ok(ev) = serde_json::from_str::<crate::providers::SseErrorPayload>(data) {
         warn!(error_type = %ev.error.r#type, message = %ev.error.message, "SSE error in stream");
@@ -1074,11 +1269,23 @@ pub(crate) async fn parse_sse(
     .await
 }
 
-pub(crate) async fn parse_sse_with_timeout(
-    mut events: SseBody,
+async fn parse_sse_with_timeout(
+    events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
     stream_timeout: Duration,
 ) -> Result<StreamResponse, AgentError> {
+    parse_response(events, event_tx, stream_timeout)
+        .await
+        .map(|(response, _)| response)
+}
+
+async fn parse_response(
+    mut events: SseBody,
+    event_tx: &UnboundedSender<ProviderEvent>,
+    stream_timeout: Duration,
+) -> Result<(StreamResponse, Option<String>), AgentError> {
+    let mut created_id = None;
+    let mut completed_id = None;
     let mut text = String::new();
     let mut reasoning_text = String::new();
     let mut reasoning_id: Option<String> = None;
@@ -1133,14 +1340,13 @@ pub(crate) async fn parse_sse_with_timeout(
         };
         let current_event = event.event.as_deref().map_or("", str::trim);
 
-        if current_event == "error" {
-            return Err(parse_sse_error(data));
-        }
-
         if data == SSE_DONE_SENTINEL {
             break;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(data) else {
+            if current_event == "error" {
+                return Err(parse_sse_error(data));
+            }
             continue;
         };
         let event = if current_event.is_empty() {
@@ -1150,7 +1356,20 @@ pub(crate) async fn parse_sse_with_timeout(
         };
         let mut made_progress = false;
 
+        if (event == "error" && previous_response_missing(&parsed))
+            || (matches!(
+                event,
+                "response.failed" | "response.completed" | "response.done"
+            ) && previous_response_missing(&parsed["response"]))
+        {
+            return Err(AgentError::PreviousResponseNotFound {
+                output_started: !text.is_empty()
+                    || !reasoning_text.is_empty()
+                    || tool_accumulators.iter().any(|tool| tool.announced),
+            });
+        }
         match event {
+            "response.created" => created_id = response_id(&parsed),
             "error" => return Err(parse_sse_error(data)),
 
             "response.output_text.delta" => {
@@ -1337,6 +1556,7 @@ pub(crate) async fn parse_sse_with_timeout(
                 }
                 stop_reason = Some(match status {
                     "completed" => {
+                        completed_id = response_id(&parsed).or(created_id);
                         if tool_accumulators.is_empty() {
                             StopReason::EndTurn
                         } else {
@@ -1397,16 +1617,19 @@ pub(crate) async fn parse_sse_with_timeout(
         content_blocks.push(block);
     }
 
-    Ok(StreamResponse {
-        message: Message {
-            role: Role::Assistant,
-            content: content_blocks,
+    Ok((
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: content_blocks,
+                ..Default::default()
+            },
+            usage,
+            stop_reason,
             ..Default::default()
         },
-        usage,
-        stop_reason,
-        ..Default::default()
-    })
+        completed_id,
+    ))
 }
 
 /// The usage a `response.completed` or `response.incomplete` event carries.
@@ -2097,14 +2320,29 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(start.elapsed(), Duration::from_secs(620));
     }
 
-    #[test_case("gpt-6.2", true ; "exact")]
-    #[test_case("代理-GpT-6.20-preview", true ; "mixed_case_substring")]
-    #[test_case("gpt-6.1-sol", false ; "older_model")]
-    #[test_case("gpt-６.2", false ; "non_ascii_lookalike")]
-    fn build_body_places_system_prompt_before_history(model_id: &str, developer_prompt: bool) {
+    #[test_case("responses/gpt-6.2", false ; "no_implicit_exception")]
+    #[test_case("responses/gpt-6.2-sol", false ; "explicitly_disabled")]
+    #[test_case("responses/proxy/gpt-6.3", true ; "nested_model_id")]
+    #[test_case("responses/proxy/gpt-6.3-extra", false ; "exact_match_only")]
+    #[test_case("custom/proxy/gpt-6.3", false ; "other_provider")]
+    #[test_case("custom/my-model", true ; "custom_model")]
+    fn build_body_places_system_prompt_before_history(spec: &str, developer_prompt: bool) {
         const SYSTEM: &str = "You are a coding agent.";
-
-        let model = Model::from_spec(&format!("responses/{model_id}")).unwrap();
+        const CONFIG: &str = r#"
+            [[responses.models]]
+            id = "gpt-6.2-sol"
+            use_developer_message = false
+            [[responses.models]]
+            id = "proxy/gpt-6.3"
+            use_developer_message = true
+            [[custom.models]]
+            id = "my-model"
+            use_developer_message = true
+        "#;
+        let model = {
+            let _guard = set_override(toml::from_str(CONFIG).unwrap());
+            Model::from_spec(spec).unwrap()
+        };
         let messages = [
             Message::user("hello".to_string()),
             Message {
@@ -2162,15 +2400,16 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(items[3]["output"], "file.txt");
     }
 
-    #[test_case("gpt-6.2", "", None ; "empty_matching_prompt")]
-    #[test_case("gpt-6.2", " \n\t", None ; "blank_matching_prompt")]
-    #[test_case("gpt-6.1-sol", "", Some("") ; "empty_older_prompt")]
+    #[test_case(true, "", None ; "empty_developer_prompt")]
+    #[test_case(true, " \n\t", None ; "blank_developer_prompt")]
+    #[test_case(false, "", Some("") ; "empty_instructions")]
     fn build_body_handles_blank_system_prompt(
-        model_id: &str,
+        enabled: bool,
         system: &str,
         instructions: Option<&str>,
     ) {
-        let model = Model::from_spec(&format!("responses/{model_id}")).unwrap();
+        let mut model = Model::from_spec(FRAME_MODEL).unwrap();
+        model.use_developer_message = enabled;
         let body = build_body(&model, &[], system, &json!([]), false);
 
         assert_eq!(
@@ -2200,7 +2439,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             Timeouts::default(),
         )
         .with_system_prefix(Some(PREFIX.to_string()));
-        let model = Model::from_spec("responses/gpt-6.2").unwrap();
+        let mut model = Model::from_spec(CHAIN_MODEL).unwrap();
+        model.use_developer_message = true;
         let (tx, _rx) = unbounded_channel();
         let _ = provider
             .stream_message(
@@ -2239,6 +2479,324 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             Arc::new(Mutex::new(auth)),
             Timeouts::default(),
         )
+    }
+
+    const STORED: Canned = Canned::sse(concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+    ));
+    const REPLACEMENT: Canned = Canned::sse(concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"again\"}\n\n",
+        "data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}\n\n",
+    ));
+    const MISSING: Canned =
+        Canned::json(400, r#"{"error":{"code":"previous_response_not_found"}}"#);
+    const NOT_FOUND: Canned = Canned::json(
+        404,
+        r#"{"error":{"param":"previous_response_id","message":"Response not found"}}"#,
+    );
+    const PLAIN_MISSING: Canned =
+        Canned::json(404, "Previous response with id 'resp_1' not found.");
+    const SSE_MISSING: Canned =
+        Canned::sse("data: {\"type\":\"error\",\"code\":\"previous_response_not_found\"}\n\n");
+    const FAILED: Canned = Canned::sse(
+        "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"previous_response_not_found\"}}}\n\n",
+    );
+    const FAILED_DONE: Canned = Canned::sse(
+        "event: response.done\ndata: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"previous_response_not_found\"}}}\n\n",
+    );
+    const NO_SUMMARY: Canned = Canned::json(400, r#"{"error":{"param":"reasoning.summary"}}"#);
+    const CHAIN_MODEL: &str = "responses/gpt-6.1-sol";
+
+    fn chain_provider(base: String) -> ResponsesProvider {
+        let config = toml::from_str(
+            "[responses]\nuse_previous_response_id = true\nparallel_tool_calls = false",
+        )
+        .unwrap();
+        let _guard = set_override(config);
+        frame_provider(base)
+    }
+
+    async fn chain_turn(
+        provider: &ResponsesProvider,
+        chain: Option<&mut ResponseChain>,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), AgentError> {
+        let (tx, _rx) = unbounded_channel();
+        messages.push(Message::user(FRAME_USER_TEXT.into()));
+        let result = provider
+            .stream_turn(
+                &Model::from_spec(CHAIN_MODEL).unwrap(),
+                messages,
+                FRAME_PROMPT,
+                &json!([{"name": TOOL_NAME, "description": TOOL_DESCRIPTION}]),
+                &tx,
+                RequestOptions {
+                    thinking: ThinkingConfig::Effort(Effort::High),
+                    fast: true,
+                },
+                None,
+                None,
+                chain,
+            )
+            .await?;
+        messages.push(result.message);
+        Ok(())
+    }
+
+    #[test_case(&[STORED, MISSING, REPLACEMENT, COMPLETE] ; "bad_request")]
+    #[test_case(&[STORED, NOT_FOUND, REPLACEMENT, COMPLETE] ; "not_found")]
+    #[test_case(&[STORED, PLAIN_MISSING, REPLACEMENT, COMPLETE] ; "plain_text")]
+    #[test_case(&[STORED, SSE_MISSING, REPLACEMENT, COMPLETE] ; "sse_error")]
+    #[test_case(&[STORED, FAILED, REPLACEMENT, COMPLETE] ; "failed")]
+    #[test_case(&[STORED, FAILED_DONE, REPLACEMENT, COMPLETE] ; "failed_done")]
+    #[test_case(&[STORED, NO_SUMMARY, MISSING, REPLACEMENT, COMPLETE] ; "summary_rejected_first")]
+    #[test_case(&[STORED, MISSING, NO_SUMMARY, REPLACEMENT, COMPLETE] ; "summary_rejected_last")]
+    #[tokio::test]
+    async fn previous_response_id_recovers_once(script: &'static [Canned]) {
+        let (base, requests) = serve(script);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        for _ in 0..3 {
+            chain_turn(&provider, Some(&mut chain), &mut messages)
+                .await
+                .unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), script.len());
+        for request in requests.iter() {
+            let body = request.json();
+            assert_eq!(body["store"], true);
+            assert_eq!(body["instructions"], FRAME_PROMPT);
+            assert_eq!(body["tools"][0]["name"], TOOL_NAME);
+            assert_eq!(body["parallel_tool_calls"], false);
+            assert_eq!(body["service_tier"], SERVICE_TIER_FAST);
+        }
+        let first = requests[0].json();
+        assert!(first.get(PREVIOUS_RESPONSE_ID).is_none());
+        let delta = requests[1].json();
+        assert_eq!(delta[PREVIOUS_RESPONSE_ID], "resp_1");
+        assert_eq!(delta["input"], first["input"]);
+        let full = requests[script.len() - 2].json();
+        assert!(full.get(PREVIOUS_RESPONSE_ID).is_none());
+        assert_eq!(
+            full["input"],
+            json!(convert_input(&messages[..3], false, None, None))
+        );
+        let next = requests.last().unwrap().json();
+        assert_eq!(next[PREVIOUS_RESPONSE_ID], "resp_2");
+        assert_eq!(next["input"], first["input"]);
+        if script.len() == 5 {
+            assert!(has_summary(&delta));
+            assert!(!has_summary(&full));
+            assert!(!has_summary(&next));
+        }
+    }
+
+    const AFTER_TEXT: Canned = Canned::sse(concat!(
+        "event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n",
+        "event: error\ndata: {\"error\":{\"code\":\"previous_response_not_found\"}}\n\n",
+    ));
+    const AFTER_THINKING: Canned = Canned::sse(concat!(
+        "event: response.reasoning_text.delta\ndata: {\"delta\":\"thinking\"}\n\n",
+        "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"previous_response_not_found\"}}}\n\n",
+    ));
+    const AFTER_TOOL: Canned = Canned::sse(concat!(
+        "event: response.output_item.added\ndata: {\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\"}}\n\n",
+        "event: error\ndata: {\"code\":\"previous_response_not_found\"}\n\n",
+    ));
+    const MODEL_MISSING: Canned = Canned::json(
+        404,
+        r#"{"error":{"code":"model_not_found","message":"Model not found"}}"#,
+    );
+
+    #[test_case(&[STORED, AFTER_TEXT], true ; "after_text")]
+    #[test_case(&[STORED, AFTER_THINKING], true ; "after_thinking")]
+    #[test_case(&[STORED, AFTER_TOOL], true ; "after_tool_start")]
+    #[test_case(&[STORED, MODEL_MISSING], false ; "unrelated_404")]
+    #[test_case(&[STORED, NOT_FOUND, MISSING], true ; "full_request_failed")]
+    #[tokio::test]
+    async fn previous_response_id_stops_on_error(script: &'static [Canned], missing: bool) {
+        let (base, requests) = serve(script);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        let error = chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap_err();
+        assert_eq!(requests.lock().unwrap().len(), script.len());
+        assert_eq!(
+            matches!(error, AgentError::PreviousResponseNotFound { .. }),
+            missing
+        );
+        assert!(!error.is_retryable() && !error.is_body_refused());
+        if missing {
+            assert!(chain.previous.is_none());
+        } else {
+            assert!(matches!(error, AgentError::Api { status: 404, .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_response_id_sends_only_new_tool_results() {
+        const TOOLS: Canned = Canned::sse(concat!(
+            "event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"call_id\":\"a\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"call_id\":\"b\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"id\":\"tools\"}}\n\n",
+        ));
+        let (base, requests) = serve(&[TOOLS, STORED, REPLACEMENT, COMPLETE]);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        chain_turn(&provider, None, &mut Vec::new()).await.unwrap();
+        messages.push(Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::tool_result("a", "one", false),
+                ContentBlock::tool_result("b", "two", false),
+            ],
+            ..Default::default()
+        });
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[1].json()["store"], false);
+        let delta = requests[2].json();
+        assert_eq!(delta[PREVIOUS_RESPONSE_ID], "tools");
+        assert_eq!(
+            delta["input"],
+            json!(convert_input(&messages[2..4], false, None, None))
+        );
+        assert_eq!(delta["input"][0]["call_id"], "a");
+        assert_eq!(delta["input"][1]["call_id"], "b");
+        assert_eq!(requests[3].json()[PREVIOUS_RESPONSE_ID], "resp_2");
+        assert_eq!(requests[3].json()["input"], requests[0].json()["input"]);
+    }
+
+    const TRUNCATED: Canned = Canned::sse(concat!(
+        "event: response.created\ndata: {\"response\":{\"id\":\"partial\"}}\n\n",
+        "event: response.incomplete\ndata: {\"response\":{\"id\":\"partial\"}}\n\n",
+    ));
+    const ABORTED: Canned =
+        Canned::sse("event: response.created\ndata: {\"response\":{\"id\":\"partial\"}}\n\n");
+
+    #[test_case(&[STORED, COMPLETE, COMPLETE], false ; "missing_id")]
+    #[test_case(&[STORED, TRUNCATED, COMPLETE], false ; "incomplete")]
+    #[test_case(&[STORED, ABORTED, COMPLETE], false ; "no_terminal_frame")]
+    #[test_case(&[STORED, REPLACEMENT, COMPLETE], true ; "rewritten_input")]
+    #[tokio::test]
+    async fn previous_response_id_requires_matching_completed_prefix(
+        script: &'static [Canned],
+        edit: bool,
+    ) {
+        let (base, requests) = serve(script);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        for _ in 0..2 {
+            chain_turn(&provider, Some(&mut chain), &mut messages)
+                .await
+                .unwrap();
+        }
+        if edit {
+            messages[1] = Message::user("changed".into());
+        }
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let full = requests[2].json();
+        assert!(full.get(PREVIOUS_RESPONSE_ID).is_none());
+        assert_eq!(
+            full["input"],
+            json!(convert_input(&messages[..5], false, None, None))
+        );
+    }
+
+    struct ContinuationHook(Value);
+
+    impl super::super::codec::BodyHook for ContinuationHook {
+        fn call<'a>(
+            &'a self,
+            mut body: Value,
+            _: &super::super::codec::RequestCtx<'_>,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            body.as_object_mut()
+                .unwrap()
+                .extend(self.0.as_object().unwrap().clone());
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    #[test_case(json!({"previous_response_id":"manual"}), &[STORED, MISSING] ; "hook_id")]
+    #[test_case(json!({"store":false}), &[STORED, REPLACEMENT] ; "hook_disables_storage")]
+    #[test_case(json!({"conversation":"manual"}), &[STORED, REPLACEMENT] ; "hook_conversation")]
+    #[test_case(json!({"input":[]}), &[STORED, REPLACEMENT] ; "hook_input")]
+    #[tokio::test]
+    async fn previous_response_id_respects_hook(fields: Value, script: &'static [Canned]) {
+        let (base, requests) = serve(script);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        let provider = provider.with_body_hook(Some(Arc::new(ContinuationHook(fields.clone()))));
+        let result = chain_turn(&provider, Some(&mut chain), &mut messages).await;
+        if fields.get(PREVIOUS_RESPONSE_ID).is_some() {
+            assert!(matches!(
+                result,
+                Err(AgentError::PreviousResponseNotFound { .. })
+            ));
+        } else {
+            result.unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), script.len());
+        let body = requests[1].json();
+        assert_eq!(body[PREVIOUS_RESPONSE_ID], fields[PREVIOUS_RESPONSE_ID]);
+        for (key, value) in fields.as_object().unwrap() {
+            assert_eq!(&body[key], value);
+        }
+        assert!(chain.previous.is_none());
+    }
+
+    #[test_case("" ; "default")]
+    #[test_case("use_previous_response_id = false" ; "disabled")]
+    #[tokio::test]
+    async fn previous_response_id_disabled_keeps_full_input(setting: &str) {
+        let (base, requests) = serve(&[STORED, REPLACEMENT]);
+        let provider = {
+            let _guard = set_override(toml::from_str(&format!("[responses]\n{setting}")).unwrap());
+            frame_provider(base)
+        };
+        let mut messages = Vec::new();
+        let mut chain = ResponseChain::default();
+        for _ in 0..2 {
+            chain_turn(&provider, Some(&mut chain), &mut messages)
+                .await
+                .unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        let body = requests[1].json();
+        assert_eq!(body["store"], false);
+        assert!(body.get(PREVIOUS_RESPONSE_ID).is_none());
+        assert_eq!(
+            body["input"],
+            json!(convert_input(&messages[..3], false, None, None))
+        );
     }
 
     #[test_case("parallel_tool_calls = false", Some(false) ; "disabled")]
@@ -2368,7 +2926,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                     .then_some((index, &item["reasoning"]["effort"]))
             })
             .collect();
-        assert_eq!(updates, [(3, &json!("high")), (8, &json!("low"))]);
+        assert_eq!(updates, [(2, &json!("high")), (7, &json!("low"))]);
         for (index, _) in updates {
             assert_eq!(previous_input[index + 1]["role"], "user");
         }
@@ -2415,6 +2973,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         let (base_url, requests) = serve(SCRIPT);
         let provider = frame_provider(base_url);
         let mut model = Model::from_spec(FRAME_MODEL).unwrap();
+        model.use_developer_message = true;
         model.thinking_fields = Some(Box::new(ThinkingFields {
             levels: [
                 (
@@ -2559,19 +3118,22 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         }
     }
 
-    #[test_case(None, "low", true ; "unchanged_reasoning")]
-    #[test_case(Some("medium"), "medium", false ; "rewritten_reasoning")]
+    #[test_case(None, "low", true, true ; "developer_message")]
+    #[test_case(None, "low", true, false ; "instructions")]
+    #[test_case(Some("medium"), "medium", false, true ; "rewritten_reasoning")]
     #[tokio::test]
     async fn reasoning_frame_preserves_hook_options(
         change: Option<&'static str>,
         effort: &str,
         replay: bool,
+        developer: bool,
     ) {
         const SCRIPT: &[Canned] = &[COMPLETE];
         let (base_url, requests) = serve(SCRIPT);
         let provider =
             frame_provider(base_url).with_body_hook(Some(Arc::new(ReasoningHook(change))));
-        let model = Model::from_spec(FRAME_MODEL).unwrap();
+        let mut model = Model::from_spec(FRAME_MODEL).unwrap();
+        model.use_developer_message = developer;
         let frame = ReasoningFrame {
             id: MakiId::generate(),
             model: model.spec(),
@@ -2602,7 +3164,12 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         );
         assert!(body["tools"][0].get("input_examples").is_none());
         assert_eq!(body["reasoning"]["effort"], effort);
-        assert_eq!(body["input"][1]["type"] == CONFIGURATION_UPDATE, replay);
+        assert_eq!(body["input"][0]["role"] == "developer", developer);
+        assert_eq!(body.get("instructions").is_none(), developer);
+        assert_eq!(
+            body["input"][usize::from(developer)]["type"] == CONFIGURATION_UPDATE,
+            replay
+        );
     }
 
     #[test]
@@ -2624,8 +3191,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         };
         let messages = [Message::user("hello".to_string()), assistant(None)];
 
-        let input = convert_input(&messages, true, None, None);
-        let items = input.as_array().unwrap();
+        let items = convert_input(&messages, true, None, None);
 
         assert_eq!(items[1]["type"], "reasoning");
         assert_eq!(items[1]["summary"], json!([]));

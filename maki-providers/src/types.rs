@@ -3327,6 +3327,7 @@ mod tests {
             family: spec.family,
             supports_tool_examples_override: None,
             thinking_override: None,
+            use_developer_message: false,
             supports_vision_override: Some(spec.family.supports_vision()),
             supports_fast_override: None,
             supports_deferred_tools_override: None,

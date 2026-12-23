@@ -4,7 +4,7 @@ use maki_providers::provider::Provider;
 use maki_providers::retry::{RetryPolicy, RetryState};
 use maki_providers::{
     ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions,
-    StreamResponse, ThinkingConfig, estimate_prompt_tokens,
+    ResponseChain, StreamResponse, ThinkingConfig, estimate_prompt_tokens,
 };
 use maki_storage::frame::ReasoningFrame;
 use maki_storage::id::SessionRef;
@@ -294,6 +294,7 @@ pub(crate) struct StreamRequest<'a> {
     pub output_budget: OutputBudget,
     pub session_id: Option<&'a SessionRef>,
     pub reasoning_frame: Option<&'a ReasoningFrame>,
+    pub chain: Option<&'a mut ResponseChain>,
     pub retry: RetryPolicy,
 }
 
@@ -317,6 +318,7 @@ pub(crate) async fn stream_with_retry(
         output_budget,
         session_id,
         reasoning_frame,
+        mut chain,
         retry,
     } = req;
     let runs_tools = gauge.is_some();
@@ -380,8 +382,8 @@ pub(crate) async fn stream_with_retry(
         let stream_call = async {
             tokio::select! {
                 biased;
-                res = provider.stream_message_with_reasoning_frame(
-                    model, messages, system, tools, &ptx, opts, session_id, reasoning_frame,
+                res = provider.stream_turn(
+                    model, messages, system, tools, &ptx, opts, session_id, reasoning_frame, chain.as_deref_mut(),
                 ) => res,
                 slept = crate::sleep::watch_for_sleep(
                     Duration::from_millis(500),
@@ -928,6 +930,7 @@ mod tests {
                 output_budget,
                 session_id: None,
                 reasoning_frame: None,
+                chain: None,
                 retry,
             },
             gauge,
@@ -981,6 +984,7 @@ mod tests {
                 output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
                 reasoning_frame: None,
+                chain: None,
                 retry: RetryPolicy::default(),
             },
             None,
