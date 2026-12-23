@@ -2737,7 +2737,7 @@ mod tests {
         use crate::{ModelInfo, model_registry};
         let mut model = clamp_test_model(anthropic_spec());
         model.provider = "audio-recovery-test".into();
-        let mut history = vec![user_with(png_block(32))];
+        let mut history = vec![user_with(vec![png_block(32)])];
         accept_sent_media(&model, &history);
         history[0].content.push(ContentBlock::Audio {
             source: AudioSource::new(AudioMediaType::Wav, INTERNED_DATA.into(), 1000),

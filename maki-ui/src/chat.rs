@@ -20,7 +20,6 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
-use jiff::Timestamp;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL};
 use maki_agent::tools::schema::TOOLCALL_REASON_FIELD;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
@@ -2300,6 +2299,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            ClockFormat::Hour24,
         );
         assert_eq!(display.len(), 1);
         assert_eq!(

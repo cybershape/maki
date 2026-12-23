@@ -360,7 +360,10 @@ pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Resul
     }
 }
 
-async fn remember_listing(slug: &str, provider: &dyn Provider) -> Result<Vec<ModelInfo>, AgentError> {
+async fn remember_listing(
+    slug: &str,
+    provider: &dyn Provider,
+) -> Result<Vec<ModelInfo>, AgentError> {
     let models = provider.list_models().await?;
     model_registry::set_known_models(slug, models.clone());
     Ok(models)

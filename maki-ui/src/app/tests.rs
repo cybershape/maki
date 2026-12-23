@@ -6310,7 +6310,7 @@ fn retry_then_error_clears_each_attempts_pending_tool(compact: bool) {
         name: "bash".into(),
     }));
     assert_eq!(app.chats[0].in_progress_count(), 1);
-    app.update(agent_msg(agent_error()));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 

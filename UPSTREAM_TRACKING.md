@@ -10,16 +10,33 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `caab158251fcbf2d42ab9f2217710804e550d8be`
-  - **Commit date**: `Tue Dec 22 17:03:09 2026 +0100`
+  - **Commit SHA**: `72c093ae453b12d10b2b0161e11953ae11dee5a1`
+  - **Commit date**: `Wed Dec 23 04:34:41 2026 +0100`
   - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `refactor(config): derive section defaults from from_file and share the MCP rule loop`
+  - **Commit message**: `test(lua): keep the parked await callback alive`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `caab1582`:
+> `upstream/main` has been synchronized through commit `72c093ae`:
+>
+> Fourteen of the 15 commits after `caab1582` were cherry-picked (`06053c23`, `59139ab3`, `582a61f8`, `78712dcf`, `05fbcdba`, `d4012116`, `8f116f65`, `1a66a2f2`, `ded615cc`, `6f11c698`, `6196f4a4`, `126d7374`, `85e657fb`, `72c093ae`), followed by fork-compatibility fixes:
+>
+> - **Skipped (1)**:
+>   - `3c495109`: folds repeated model and tier override tests in `maki-providers/src/model.rs` and `maki-providers/src/model_registry.rs` (this fork removed the model tier system and consolidated providers onto OpenAI Responses).
+> - **Conflict & fork-compatibility resolutions**:
+>   - `582a61f8`: kept `adapt_media_for_model` / `refuse_sent_media` / `accept_sent_media`, fork `thinking_serde_omits_empty_tokens` (checking `duration_ms`), and `thinking_without_duration_reads_back_as_none` in `maki-providers/src/types.rs`, and updated `user_with(vec![png_block(32)])` in the audio recovery test.
+>   - `78712dcf`: kept `fetch_all_models_cached` in `maki-acp/src/server.rs`, kept fork `maki-providers/src/providers/codec.rs` (without `OpenAiWire` / `serialize_dialect`), and kept `fetch_all_models` without `refresh_catalog()` in `src/cmd/subcmd.rs`.
+>   - `05fbcdba`: preserved the fork's `has_live_models` / `discovery_complete` branch in `maki-providers/src/provider.rs` while forwarding unknown custom slugs to `custom::discover_entry`, adapted `discover_entry` / `remember_listing` in `maki-providers/src/providers/custom.rs` without `def.protocol` or `overlay_declared_tiers`, and adapted `headless_session_lists_a_custom_entry_that_asks` to use `isolated_home` and `set_override`.
+>   - `d4012116`: kept `PlanFormAction::Refine` alongside `PlanFormAction::OpenEditor => self.run_builtin(BuiltinAction::PlanEditor)` in `maki-ui/src/app/plan_form.rs`.
+>   - `8f116f65`: kept `chat.description = sa.description;` after `self.new_chat(...)` in `maki-ui/src/app/session.rs`.
+>   - `1a66a2f2`: kept fork's QuickJS `console.log('a'); console.log('b')` inside `run_handler` in `maki-lua/tests/plugin_host.rs`.
+>   - `6f11c698`: switched conflict hunks to `tool_start(...)` (which already sets `raw_input: None`) and passed `AGENT_ERROR_MSG` to `agent_error(...)` in `retry_then_error_clears_each_attempts_pending_tool` in `maki-ui/src/app/tests.rs`.
+>   - `6196f4a4`: dropped duplicate `fast_restored_from_session_meta` / `fast_normalized_off_when_restored_onto_ineligible_model` (already covered in `maki-ui/src/app/session_state.rs`).
+>   - `126d7374`: kept `compact_tools: bool` alongside the new `clock_format: ClockFormat` parameter on `history_to_display` in `maki-ui/src/chat.rs`, `maki-ui/src/app/session.rs`, and `maki-ui/src/app/tests.rs`; removed duplicate `Timestamp` import in `maki-ui/src/chat.rs`; updated remaining fork `history_to_display` test calls to pass `ClockFormat::Hour24`; and kept `jiff = "0.2"` `to_zoned` in `maki-ui/src/components/tool_display.rs`.
+>
+> Previously, `upstream/main` was synchronized through commit `caab1582`:
 >
 > Forty-two of the 59 commits after `d3c5768e` were cherry-picked (`b171bb75`, `9b2bbdba`, `09598669` (`v0.8.2`), `4b4498aa`, `5d9a8362`, `aa5b7f99`, `5d985afb`, `2bfb5623`, `3d719b62`, `ee04feb6`, `0362b805`, `0af9526e`, `84d3eed5`, `7b82a3f1`, `5da08c10`, `ccb90d22`, `a8563842`, `8f7dd32b`, `5a5eb2b2`, `328d21c9`, `9e79759b`, `4d763186`, `a4b2115c`, `93099ad1`, `8fdcf07d`, `f1e03200`, `a1ad2f11`, `3ff08094`, `8f03bb8d`, `d835e47a`, `1f496279`, `092a1e77`, `ad7a19ce`, `0195b5d7`, `aff5065e`, `27a1fc92`, `a0c4a2d4`, `c4bf60f7`, `fbeedac4`, `0d1eeb36`, `2b1597cf`, `caab1582`), followed by fork-compatibility fixes:
 >

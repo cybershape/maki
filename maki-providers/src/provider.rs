@@ -456,7 +456,7 @@ async fn remember_models(
 #[cfg(test)]
 mod tests {
     use crate::test_support::isolated_home;
-    use maki_config::providers::set_override;
+    use maki_config::providers::{ProviderDef, set_override};
     use std::future::{pending, ready};
 
     use test_case::test_case;
@@ -633,17 +633,17 @@ mod tests {
     #[test_case(false ; "declared_only_entry")]
     #[tokio::test]
     async fn headless_session_lists_a_custom_entry_that_asks(discover_models: bool) {
-        let _home = crate::test_support::isolated_home();
+        let _home = isolated_home();
         let mut config = ProvidersConfig::default();
         config.providers.insert(
             CUSTOM_SLUG.into(),
-            maki_config::providers::ProviderDef {
+            ProviderDef {
                 base_url: Some(CUSTOM_BASE_URL.into()),
                 discover_models,
-                ..maki_config::providers::ProviderDef::default()
+                ..ProviderDef::default()
             },
         );
-        let _guard = maki_config::providers::set_override(config);
+        let _guard = set_override(config);
         let mut model = Model::from_spec(&format!("{CUSTOM_SLUG}/{LISTED_MODEL}")).unwrap();
         let fallback_window = model.context_window;
         let provider = Listing::new(if discover_models {
