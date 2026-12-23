@@ -396,15 +396,25 @@ fn listing_batch(spec: &ProviderSpec, listed: &Result<Vec<ModelInfo>, AgentError
 /// again. It waits at most [`DISCOVERY_WAIT`] and only fills the registry, it is
 /// [`refresh_model`] that reads it back into a model.
 pub async fn discover_provider(model: &Model, provider: &dyn Provider) -> Result<(), AgentError> {
-    let Some(spec) = ProviderRegistry::get(&model.provider).filter(|spec| {
-        if provider.needs_model_discovery() {
-            !has_live_models(spec.slug)
-        } else {
-            spec.accepts_arbitrary_models && !discovery_complete(spec.slug)
+    let Some(spec) = ProviderRegistry::get(&model.provider) else {
+        if discovery_complete(&model.provider) {
+            return Ok(());
         }
-    }) else {
-        return Ok(());
+        return timeout(
+            DISCOVERY_WAIT,
+            custom::discover_entry(&model.provider, provider),
+        )
+        .await
+        .map_err(io::Error::from)?;
     };
+    let should_discover = if provider.needs_model_discovery() {
+        !has_live_models(spec.slug)
+    } else {
+        spec.accepts_arbitrary_models && !discovery_complete(spec.slug)
+    };
+    if !should_discover {
+        return Ok(());
+    }
     remember_models(spec.slug, provider, DISCOVERY_WAIT).await
 }
 
@@ -466,6 +476,8 @@ mod tests {
     const NO_ANSWER_KEEPS_LISTING: &str = "no answer keeps the last listing";
     const ROWS_COVER_IT: &str = "a provider its rows fully describe is never listed";
     const WAIT: Duration = Duration::from_millis(10);
+    const CUSTOM_BASE_URL: &str = "https://custom.example/v1";
+    const CUSTOM_SLUG: &str = "acme-gateway";
 
     type Listed = Result<Vec<ModelInfo>, AgentError>;
 
@@ -615,6 +627,40 @@ mod tests {
 
         assert_eq!(model.context_window, LISTED_WINDOW);
         assert_eq!(model.max_output_tokens, Some(ADJUSTED_MAX_OUTPUT));
+    }
+
+    #[test_case(true ; "discovering_entry")]
+    #[test_case(false ; "declared_only_entry")]
+    #[tokio::test]
+    async fn headless_session_lists_a_custom_entry_that_asks(discover_models: bool) {
+        let _home = crate::test_support::isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.providers.insert(
+            CUSTOM_SLUG.into(),
+            maki_config::providers::ProviderDef {
+                base_url: Some(CUSTOM_BASE_URL.into()),
+                discover_models,
+                ..maki_config::providers::ProviderDef::default()
+            },
+        );
+        let _guard = maki_config::providers::set_override(config);
+        let mut model = Model::from_spec(&format!("{CUSTOM_SLUG}/{LISTED_MODEL}")).unwrap();
+        let fallback_window = model.context_window;
+        let provider = Listing::new(if discover_models {
+            lists_thinking
+        } else {
+            must_not_list
+        });
+
+        discover_provider(&model, &provider).await.unwrap();
+        refresh_model(&mut model, &provider);
+
+        let expected = if discover_models {
+            LISTED_WINDOW
+        } else {
+            fallback_window
+        };
+        assert_eq!(model.context_window, expected);
     }
 
     #[test_case(LANDED_SLUG ; "provider_that_takes_any_model")]

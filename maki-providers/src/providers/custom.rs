@@ -340,10 +340,30 @@ pub async fn discover_models(timeouts: Timeouts, mut emit: impl FnMut(ModelBatch
 }
 
 async fn probe(slug: &str, timeouts: Timeouts) -> Result<Vec<String>, AgentError> {
-    let models = create(slug, timeouts)?.list_models().await?;
-    let specs = models.iter().map(|m| format!("{slug}/{}", m.id)).collect();
-    model_registry::set_known_models(slug, models);
-    Ok(specs)
+    let provider = create(slug, timeouts)?;
+    let models = remember_listing(slug, provider.as_ref()).await?;
+    Ok(models
+        .into_iter()
+        .map(|m| format!("{slug}/{}", m.id))
+        .collect())
+}
+
+/// A headless session never runs [`discover_models`], so it asks here for the
+/// one entry it talks to. Only an entry with `discover_models` is listed, like
+/// at startup.
+pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Result<(), AgentError> {
+    let owned = slug.to_owned();
+    let def = blocking(move || ProvidersConfig::load_or_default().providers.remove(&owned)).await;
+    match def.filter(|def| def.discover_models) {
+        Some(_) => remember_listing(slug, provider).await.map(drop),
+        None => Ok(()),
+    }
+}
+
+async fn remember_listing(slug: &str, provider: &dyn Provider) -> Result<Vec<ModelInfo>, AgentError> {
+    let models = provider.list_models().await?;
+    model_registry::set_known_models(slug, models.clone());
+    Ok(models)
 }
 
 #[cfg(test)]
