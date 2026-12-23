@@ -10,16 +10,30 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `72c093ae453b12d10b2b0161e11953ae11dee5a1`
-  - **Commit date**: `Wed Dec 23 04:34:41 2026 +0100`
-  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `test(lua): keep the parked await callback alive`
+  - **Commit SHA**: `8b8c60ed360450f07b96fd465c8116988a3722c6`
+  - **Commit date**: `Wed Dec 23 23:29:11 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `fix(lua): keep the session context cap when a subagent names the parent model`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `72c093ae`:
+> `upstream/main` has been synchronized through commit `8b8c60ed`:
+>
+> Three of the 8 commits after `72c093ae` were cherry-picked (`2abbe725`, `6ec67ca2`, `8b8c60ed`) and one (`7671071e`) was selectively applied for fork-compatible changes, followed by fork-compatibility fixes:
+>
+> - **Skipped (4)**:
+>   - `814f7058`: drops non-text output rows in deleted `maki-providers/src/providers/openai_compat.rs` (this fork keeps Responses-only provider consolidation).
+>   - `af685fa5`: reads LiteLLM `max_input_tokens`/`max_output_tokens` in deleted `maki-providers/src/providers/openai_compat.rs` (`maki-providers/src/providers/responses.rs` already reads both fields).
+>   - `0908b729`: adds `provider.models` thinking/context-window config table and changes session thinking seeding/switch precedence and `SessionMeta` (conflicts with this fork's per-project model/thinking memory in `read_project_model_thinking` / `update_model_with_thinking`).
+>   - `3499680f`: adds `allow_model_tier = false` for subagent model tiers (this fork removed the tier system in `b6990c61`).
+> - **Conflict & selective resolutions**:
+>   - `2abbe725`: kept `self.ui_area(area)` / `ui: Rect`, `inbox_height` / `inbox_area`, `self.compact_detail.view(...)`, and `show_cost` / `usage_by_model()` in `maki-ui/src/app/view.rs`, and migrated `max_width_constrains_and_centers_layout` in `maki-ui/src/app/tests.rs` from `layout_geometry` to `compute_layout`.
+>   - `7671071e`: selectively applied the clearer `background` description to `plugins/bash/init.lua` (keeping `Omit timeout for the configured default.`) and `site/docs/content/tools/_index.md`; skipped `plugins/task/runner.lua` because this fork forces background execution and removed `background` from `task`.
+>   - `8b8c60ed`: kept fork `SESSION_SPEC` / `COMBO_SUB_SPEC` / `COMBO_SPEC`, omitted `checkpoint` doc lines and the `0908b729`-only `a_child_with_no_level_takes_its_own_models_entry` test, and read `state.inner.lock().await.params.model.clone()` (no `.run` wrapper) in `maki-lua/src/api/agent.rs`.
+>
+> Previously, `upstream/main` was synchronized through commit `72c093ae`:
 >
 > Fourteen of the 15 commits after `caab1582` were cherry-picked (`06053c23`, `59139ab3`, `582a61f8`, `78712dcf`, `05fbcdba`, `d4012116`, `8f116f65`, `1a66a2f2`, `ded615cc`, `6f11c698`, `6196f4a4`, `126d7374`, `85e657fb`, `72c093ae`), followed by fork-compatibility fixes:
 >

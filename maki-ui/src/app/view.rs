@@ -29,7 +29,6 @@ const PICKING_ARROW: &str = " → ";
 /// only this hint to say how to get out and where to stop it.
 pub(super) const NO_INPUT_TAB_HINT: &str = " esc back · ctrl+x tasks ";
 
-<<<<<<< HEAD
 pub fn center_rect(area: Rect, max_width: Option<MaxWidth>) -> Rect {
     match max_width {
         Some(max_w) => {
@@ -66,15 +65,11 @@ pub(crate) fn strip_modifiers(buf: &mut Buffer, disable_bold: bool, disable_ital
     }
 }
 
-struct ViewLayout {
-    /// `max_width` applied once, before splits carve the chat column out of it.
-    ui: Rect,
-    msg_area: Rect,
-=======
 #[derive(Debug, PartialEq)]
 pub(super) struct ViewLayout {
+    /// `max_width` applied once, before splits carve the chat column out of it.
+    ui: Rect,
     pub(super) msg_area: Rect,
->>>>>>> 2abbe725 (refactor(ui): compute the bottom panel sizes once and fold the modal overlay checks)
     bottom_area: Rect,
     pub(super) status_area: Rect,
     queue_area: Rect,

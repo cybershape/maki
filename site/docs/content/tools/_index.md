@@ -24,7 +24,7 @@ Run a bash command in the session directory by default.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `background` | boolean | no |  | Set true to run in the background. Omit timeout for the configured default. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
+| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Omit timeout for the configured default. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
 | `timeout` | integer | no | 120 | Seconds before timeout. 0 expires immediately (not unlimited). Omit for the configured timeout. |
 | `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |

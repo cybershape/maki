@@ -603,7 +603,7 @@ maki.api.register_tool({
       },
       background = {
         type = "boolean",
-        description = "Set true to run in the background. Omit timeout for the configured default. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need.",
+        description = "Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Omit timeout for the configured default. Prefer for slow commands whose result your next step doesn't need.",
         needs_background = true,
       },
     },

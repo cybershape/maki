@@ -13026,53 +13026,52 @@ fn max_width_constrains_and_centers_layout() {
     app.ui_config.max_width = Some(MaxWidth::Fixed(100));
 
     let area = Rect::new(0, 0, 160, 40);
-    let (msg, _bottom, status, input, splits) = app.layout_geometry(area);
+    let layout = app.compute_layout(area);
 
-    assert_eq!(status.x, 30);
-    assert_eq!(status.width, 100);
-    assert_eq!(msg.x, 30);
-    assert_eq!(msg.width, 100);
-    assert_eq!(input.x, 30);
-    assert_eq!(input.width, 100);
-    assert_eq!(splits.inner.x, 30);
-    assert_eq!(splits.inner.width, 100);
+    assert_eq!(layout.status_area.x, 30);
+    assert_eq!(layout.status_area.width, 100);
+    assert_eq!(layout.msg_area.x, 30);
+    assert_eq!(layout.msg_area.width, 100);
+    assert_eq!(layout.input_area.x, 30);
+    assert_eq!(layout.input_area.width, 100);
+    assert_eq!(layout.splits.inner.x, 30);
+    assert_eq!(layout.splits.inner.width, 100);
 
     let small_area = Rect::new(0, 0, 80, 40);
-    let (msg_small, _bottom, status_small, input_small, splits_small) =
-        app.layout_geometry(small_area);
+    let small = app.compute_layout(small_area);
 
-    assert_eq!(status_small.x, 0);
-    assert_eq!(status_small.width, 80);
-    assert_eq!(msg_small.x, 0);
-    assert_eq!(msg_small.width, 80);
-    assert_eq!(input_small.x, 0);
-    assert_eq!(input_small.width, 80);
-    assert_eq!(splits_small.inner.x, 0);
-    assert_eq!(splits_small.inner.width, 80);
+    assert_eq!(small.status_area.x, 0);
+    assert_eq!(small.status_area.width, 80);
+    assert_eq!(small.msg_area.x, 0);
+    assert_eq!(small.msg_area.width, 80);
+    assert_eq!(small.input_area.x, 0);
+    assert_eq!(small.input_area.width, 80);
+    assert_eq!(small.splits.inner.x, 0);
+    assert_eq!(small.splits.inner.width, 80);
 
     // Ratio 0.8: area 160 -> width 128, x = 16
     app.ui_config.max_width = Some(MaxWidth::Ratio(0.8));
-    let (msg_ratio, _, status_ratio, input_ratio, splits_ratio) = app.layout_geometry(area);
-    assert_eq!(status_ratio.x, 16);
-    assert_eq!(status_ratio.width, 128);
-    assert_eq!(msg_ratio.x, 16);
-    assert_eq!(msg_ratio.width, 128);
-    assert_eq!(input_ratio.x, 16);
-    assert_eq!(input_ratio.width, 128);
-    assert_eq!(splits_ratio.inner.x, 16);
-    assert_eq!(splits_ratio.inner.width, 128);
+    let ratio = app.compute_layout(area);
+    assert_eq!(ratio.status_area.x, 16);
+    assert_eq!(ratio.status_area.width, 128);
+    assert_eq!(ratio.msg_area.x, 16);
+    assert_eq!(ratio.msg_area.width, 128);
+    assert_eq!(ratio.input_area.x, 16);
+    assert_eq!(ratio.input_area.width, 128);
+    assert_eq!(ratio.splits.inner.x, 16);
+    assert_eq!(ratio.splits.inner.width, 128);
 
     // Offset -10: area 160 -> width 150, x = 5
     app.ui_config.max_width = Some(MaxWidth::Offset(-10));
-    let (msg_offset, _, status_offset, input_offset, splits_offset) = app.layout_geometry(area);
-    assert_eq!(status_offset.x, 5);
-    assert_eq!(status_offset.width, 150);
-    assert_eq!(msg_offset.x, 5);
-    assert_eq!(msg_offset.width, 150);
-    assert_eq!(input_offset.x, 5);
-    assert_eq!(input_offset.width, 150);
-    assert_eq!(splits_offset.inner.x, 5);
-    assert_eq!(splits_offset.inner.width, 150);
+    let offset = app.compute_layout(area);
+    assert_eq!(offset.status_area.x, 5);
+    assert_eq!(offset.status_area.width, 150);
+    assert_eq!(offset.msg_area.x, 5);
+    assert_eq!(offset.msg_area.width, 150);
+    assert_eq!(offset.input_area.x, 5);
+    assert_eq!(offset.input_area.width, 150);
+    assert_eq!(offset.splits.inner.x, 5);
+    assert_eq!(offset.splits.inner.width, 150);
 }
 
 pub(crate) const MOVED_ID: &str = "toolu_moved";

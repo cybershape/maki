@@ -2835,7 +2835,7 @@ mod tests {
         let sess = session.unwrap();
         let model = {
             let state = sess.borrow::<LuaSession>().unwrap();
-            state.inner.lock().await.run.params.model.clone()
+            state.inner.lock().await.params.model.clone()
         };
         assert_eq!(model.context_window, CAPPED_WINDOW, "{CAP_KEPT}");
         assert_eq!(
