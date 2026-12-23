@@ -236,7 +236,9 @@ Use this tool when you need to ask the user questions during execution. This all
 
 ### `scope_open` {#scope_open}
 
-Group local work in this session, such as a multi-file investigation, a build/test loop or a temporary server.
+Group multi-turn local work in this session, such as implementing a plan, ADB/browser screenshot verification, a build/test/debug loop, large diff/log review or a temporary server.
+- Skip for 1–2 turn tasks or a background task that must keep running after this scope.
+- Keep related reads, edits and verification of the same files in one scope. Advance with scope_next when switching phases or drifting to a new task.
 - No nesting or launching subagents. Background shell commands are allowed.
 - Closing or advancing stops those commands and drops intermediate calls, results and unread output. User inputs, attachments and parent interventions survive in order alongside your outcome.
 
@@ -248,7 +250,7 @@ Group local work in this session, such as a multi-file investigation, a build/te
 
 ### `scope_close` {#scope_close}
 
-Close the active scope. Call alone after the other tools finish. Background commands in this scope stop automatically.
+Close the active scope. Call only when a scope is currently open (not yet closed or compacted). Call alone after the other tools finish. Wait for background tests/builds to finish before closing; only leave disposable servers/watchers to auto-stop.
 Include findings, verification, changed paths and side effects in `outcome`. Give exact paths, line ranges and symbols needed for later work.
 
 **Permission:** none
@@ -259,7 +261,7 @@ Include findings, verification, changed paths and side effects in `outcome`. Giv
 
 ### `scope_next` {#scope_next}
 
-Close the active scope and start a sibling with `goal`. Call alone after the other tools finish. Background commands in this scope stop automatically.
+Close the active scope and start a sibling with `goal`. Call only when a scope is currently open (not yet closed or compacted). Call alone after the other tools finish. Wait for background tests/builds to finish before closing; only leave disposable servers/watchers to auto-stop.
 Include findings, verification, changed paths and side effects in `outcome`. Give exact paths, line ranges and symbols needed for later work.
 
 **Permission:** none

@@ -4,18 +4,28 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = [[- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later. Open alongside the first calls or mid-task without repeating checks. Keep related reads, edits and verification together. Finish with **scope_close** or advance with **scope_next**.]],
+  content = [[- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later (e.g. implementing a plan, ADB/browser screenshot verification, debugging loops, or large diffs/logs). Skip it for 1–2 turn tasks (like a single commit or `code_execution` call) or when only waiting on a background task that must keep running. Open alongside the first calls or mid-task without repeating checks. Keep reading, editing and verifying the same files inside one scope rather than closing early after reads. Advance with **scope_next** when switching phases or drifting to a new task, and consider **scope_close** before pausing with **question** for user decisions.]],
+})
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "scope_open",
 })
 
 local OPEN_DESCRIPTION =
-  [[Group local work in this session, such as a multi-file investigation, a build/test loop or a temporary server.
+  [[Group multi-turn local work in this session, such as implementing a plan, ADB/browser screenshot verification, a build/test/debug loop, large diff/log review or a temporary server.
+- Skip for 1–2 turn tasks or a background task that must keep running after this scope.
+- Keep related reads, edits and verification of the same files in one scope. Advance with scope_next when switching phases or drifting to a new task.
 - No nesting or launching subagents. Background shell commands are allowed.
 - Closing or advancing stops those commands and drops intermediate calls, results and unread output. User inputs, attachments and parent interventions survive in order alongside your outcome.]]
 
-local FINISH_RULES = [[Call alone after the other tools finish. Background commands in this scope stop automatically.
+local FINISH_RULES =
+  [[Call alone after the other tools finish. Wait for background tests/builds to finish before closing; only leave disposable servers/watchers to auto-stop.
 Include findings, verification, changed paths and side effects in `outcome`. Give exact paths, line ranges and symbols needed for later work.]]
-local CLOSE_DESCRIPTION = "Close the active scope. " .. FINISH_RULES
-local NEXT_DESCRIPTION = "Close the active scope and start a sibling with `goal`. " .. FINISH_RULES
+local CLOSE_DESCRIPTION = "Close the active scope. Call only when a scope is currently open (not yet closed or compacted). "
+  .. FINISH_RULES
+local NEXT_DESCRIPTION = "Close the active scope and start a sibling with `goal`. Call only when a scope is currently open (not yet closed or compacted). "
+  .. FINISH_RULES
 
 local function outcome_buf(text)
   return ToolView.restore(text or "", BODY_VIEW)

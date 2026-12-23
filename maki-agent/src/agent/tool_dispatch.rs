@@ -108,7 +108,7 @@ pub const MCP_SUMMARY_PREFIX: &str = "mcp: ";
 const SCOPE_ALREADY_OPEN_ERR: &str =
     "a work scope is already open; close it with scope_close or advance with scope_next";
 const SCOPE_MULTIPLE_OPEN_ERR: &str = "only one scope_open may be called per turn";
-const SCOPE_NOT_OPEN_ERR: &str = "no work scope is currently open";
+const SCOPE_NOT_OPEN_ERR: &str = "no work scope is currently open (it may already be closed or compacted); continue without calling scope_close";
 const SCOPE_CLOSE_ALONE_ERR: &str = "scope_close and scope_next must be called alone in their own turn after inner tool calls finish";
 const TASK_IN_OPEN_SCOPE_ERR: &str = "cannot call task inside an open work scope; close the scope first or launch tasks from the root";
 

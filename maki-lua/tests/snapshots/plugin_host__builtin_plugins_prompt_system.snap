@@ -26,10 +26,11 @@ Prioritize technical accuracy. Give direct guidance, avoid empty praise and corr
 - Use the **list_dir** tool to see what a directory contains.
 - Proactively save non-obvious project gotchas and architecture decisions to **memory**.
 - Use **read** directly for small files or known ranges. Locate relevant sections first in large files.
-- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later. Open alongside the first calls or mid-task without repeating checks. Keep related reads, edits and verification together. Finish with **scope_close** or advance with **scope_next**.
+- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later (e.g. implementing a plan, ADB/browser screenshot verification, debugging loops, or large diffs/logs). Skip it for 1–2 turn tasks (like a single commit or `code_execution` call) or when only waiting on a background task that must keep running. Open alongside the first calls or mid-task without repeating checks. Keep reading, editing and verifying the same files inside one scope rather than closing early after reads. Advance with **scope_next** when switching phases or drifting to a new task, and consider **scope_close** before pausing with **question** for user decisions.
 - `[Report from <codename>]` is a progress update. Act if needed, skip acknowledgements and continue independent work. When none remains, end your turn for automatic delivery. Do not poll or sleep.
 - Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.
 
+Most efficient tools: scope_open.
 
 # Conventions
 - Never assume a library is available. Check project dependencies first.
