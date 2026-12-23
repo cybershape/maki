@@ -2196,6 +2196,20 @@ fn read_last_meta_usage(file: &mut File) -> Option<LastMeta> {
     })
 }
 
+fn rekey_bare_usage(
+    model: &str,
+    spec_rows: &mut HashMap<String, StoredTokenUsage>,
+    bare_rows: HashMap<String, StoredTokenUsage>,
+) {
+    let Some((provider, _)) = model.split_once('/') else {
+        spec_rows.extend(bare_rows);
+        return;
+    };
+    for (id, usage) in bare_rows {
+        *spec_rows.entry(format!("{provider}/{id}")).or_default() += usage;
+    }
+}
+
 fn scan_usage_jsonl(path: &Path) -> Option<SessionUsage> {
     let mut file = File::open(path).ok()?;
     let header: UsageScanHeader = read_header(&file)?;

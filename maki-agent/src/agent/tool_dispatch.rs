@@ -141,6 +141,7 @@ const ERROR_OTHER: &str = "error";
 /// A telemetry counter is not worth an unbounded diff; past this,
 /// `similar` returns a coarser but still valid one.
 #[cfg(any(feature = "otel", test))]
+#[cfg(feature = "otel")]
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The longest window a chain gets. An input chain ends sooner when its call

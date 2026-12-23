@@ -161,7 +161,7 @@ impl DateRange {
 fn parse_date(value: &str, flag: &str, tz: &TimeZone) -> Result<u64> {
     let date = parse_bound(value)
         .with_context(|| format!("parse {flag} date (expected YYYY, YYYY-MM or YYYY-MM-DD)"))?
-        .to_zoned_datetime(tz.clone())
+        .to_zoned(tz.clone())
         .context("resolve the date in the local timezone")?;
     u64::try_from(date.timestamp().as_second()).context("the date is before the epoch")
 }
@@ -203,7 +203,7 @@ fn period_of(epoch: u64, period: UsagePeriod, tz: &TimeZone) -> Option<String> {
         UsagePeriod::Year => YEAR_FORMAT,
     };
     let ts = Timestamp::from_second(epoch as i64).ok()?;
-    Some(ts.to_zoned_datetime(tz.clone()).strftime(fmt).to_string())
+    Some(ts.to_zoned(tz.clone()).strftime(fmt).to_string())
 }
 
 /// Attribute one session's recorded rounds. A round keeps the model it ran on
@@ -828,11 +828,23 @@ mod tests {
 
     #[test]
     fn a_breakdownless_session_gets_a_cost_for_a_priced_model() {
+        const PRICED_SPEC: &str = "usage-priced/model";
+        let _home = maki_providers::test_support::isolated_home();
+        let config_dir = maki_storage::paths::config_dir().unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.toml"),
+            "[usage-priced]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             [[usage-priced.models]]\nid = \"model\"\n\
+             pricing_input = 3.0\npricing_output = 15.0\n\
+             pricing_cache_write = 3.75\npricing_cache_read = 0.30\n",
+        )
+        .unwrap();
         let mut usage = Accumulator::default();
-        let headless = session(EPOCH, SONNET, &[], USAGE_DAY_A);
+        let headless = session(EPOCH, PRICED_SPEC, &[], USAGE_DAY_A);
         attribute(&headless, &default_opts(), &TimeZone::UTC, &mut usage);
 
-        assert!(spec(&usage, "2026-01-02", SONNET).cost.is_some());
+        assert!(spec(&usage, "2026-01-02", PRICED_SPEC).cost.is_some());
     }
 
     #[test]
@@ -849,19 +861,31 @@ mod tests {
 
     #[test]
     fn a_headless_gap_prices_on_top_of_a_same_model_recorded_cost() {
+        const PRICED_SPEC: &str = "usage-priced/model";
+        let _home = maki_providers::test_support::isolated_home();
+        let config_dir = maki_storage::paths::config_dir().unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("providers.toml"),
+            "[usage-priced]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             [[usage-priced.models]]\nid = \"model\"\n\
+             pricing_input = 3.0\npricing_output = 15.0\n\
+             pricing_cache_write = 3.75\npricing_cache_read = 0.30\n",
+        )
+        .unwrap();
         let mut usage = Accumulator::default();
-        // The TUI part ran on SONNET and stored a cost; headless turns
+        // The TUI part ran on PRICED_SPEC and stored a cost; headless turns
         // continued on the same model and only grew the total.
-        let mut continued = session(EPOCH, SONNET, &[(SONNET, USAGE_DAY_A)], USAGE_SUM);
-        continued.usage_by_spec.get_mut(SONNET).unwrap().cost = Some(RECORDED_COST);
+        let mut continued = session(EPOCH, PRICED_SPEC, &[(PRICED_SPEC, USAGE_DAY_A)], USAGE_SUM);
+        continued.usage_by_spec.get_mut(PRICED_SPEC).unwrap().cost = Some(RECORDED_COST);
         attribute(&continued, &default_opts(), &TimeZone::UTC, &mut usage);
 
-        let row = spec(&usage, "2026-01-02", SONNET);
+        let row = spec(&usage, "2026-01-02", PRICED_SPEC);
         assert_eq!(tokens(&row), USAGE_SUM);
         // The gap is priced at list rates and added to the recorded cost, not
         // hidden behind it.
         let gap = breakdown_gap(&continued.total, &continued.usage_by_spec);
-        let list = Model::from_spec(SONNET)
+        let list = Model::from_spec(PRICED_SPEC)
             .unwrap()
             .list_cost(&gap.into(), STANDARD_RATES)
             .unwrap();

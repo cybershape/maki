@@ -1779,11 +1779,12 @@ mod tests {
     use crate::template::Vars;
     use crate::tools::RequestTools;
     use crate::tools::{
-        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-        TODOWRITE_TOOL_NAME, Tool, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
+        DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError, Tool,
+        ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
     };
     use crate::{EarlierInput, Envelope, ToolOutput};
 
+    const TODOWRITE_TOOL_NAME: &str = "todo_write";
     const MOVING_TOOL: &str = "moving_probe";
     const MOVING_RECEIPT: &str = "Moved to the background. End your turn.";
     const QUEUED_MESSAGES: [&str; 3] = ["first", "second", "third"];

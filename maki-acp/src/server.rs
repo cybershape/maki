@@ -672,13 +672,12 @@ async fn load_session(
         &recorded_model,
         RESTORED_FAST,
     );
-    let used = if restored.session.meta.context_size > 0 {
-        u64::from(restored.session.meta.context_size)
+    let used = if restored.meta.context_size > 0 {
+        u64::from(restored.meta.context_size)
     } else {
-        restored.session.token_usage.context_tokens()
+        restored.token_usage.context_tokens()
     };
     let current_thinking = restored
-        .session
         .meta
         .thinking
         .map(ThinkingConfig::from)
@@ -4215,11 +4214,7 @@ mod tests {
             .unwrap();
 
         let restored = claim_history(&dir, session.id).await.unwrap().0;
-<<<<<<< HEAD
-        let mut by_model = restored.session.usage_by_model().clone();
-=======
-        let mut by_model = restored.usage_by_spec().clone();
->>>>>>> fbeedac4 (refactor(acp): lean on the schema builders and drop the restored-session wrapper)
+        let mut by_model = restored.usage_by_model().clone();
         assert_eq!(
             by_model[RETIRED_MODEL_ID].cost,
             Some(RECORDED_COST),

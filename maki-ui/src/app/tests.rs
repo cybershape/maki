@@ -13768,6 +13768,7 @@ fn a_restored_subagent_keeps_its_description() {
         thinking: None,
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
+        parent_call: None,
         cost: None,
         started_at: None,
         ended_at: None,

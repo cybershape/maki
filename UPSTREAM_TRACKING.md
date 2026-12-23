@@ -10,16 +10,37 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `d3c5768e39814b7beed979c8be975ce3d24041e0`
-  - **Commit date**: `Sun Dec 20 17:24:24 2026 +0200`
-  - **Commit author**: `Yonatan Ofek <yonatan@vega.io>`
-  - **Commit message**: `fix(providers): reject tool input that is valid JSON but not an object`
+  - **Commit SHA**: `caab158251fcbf2d42ab9f2217710804e550d8be`
+  - **Commit date**: `Tue Dec 22 17:03:09 2026 +0100`
+  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
+  - **Commit message**: `refactor(config): derive section defaults from from_file and share the MCP rule loop`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `d3c5768e`:
+> `upstream/main` has been synchronized through commit `caab1582`:
+>
+> Forty-two of the 59 commits after `d3c5768e` were cherry-picked (`b171bb75`, `9b2bbdba`, `09598669` (`v0.8.2`), `4b4498aa`, `5d9a8362`, `aa5b7f99`, `5d985afb`, `2bfb5623`, `3d719b62`, `ee04feb6`, `0362b805`, `0af9526e`, `84d3eed5`, `7b82a3f1`, `5da08c10`, `ccb90d22`, `a8563842`, `8f7dd32b`, `5a5eb2b2`, `328d21c9`, `9e79759b`, `4d763186`, `a4b2115c`, `93099ad1`, `8fdcf07d`, `f1e03200`, `a1ad2f11`, `3ff08094`, `8f03bb8d`, `d835e47a`, `1f496279`, `092a1e77`, `ad7a19ce`, `0195b5d7`, `aff5065e`, `27a1fc92`, `a0c4a2d4`, `c4bf60f7`, `fbeedac4`, `0d1eeb36`, `2b1597cf`, `caab1582`), followed by fork-compatibility fixes:
+>
+> - **Skipped (17)**:
+>   - `4c10722c`, `ede89a84`, `94877ae6`, `e6c3da8f`, `ec296eb6`, `9dcede74`, `dd3febef`, `c2e698de`, `f511dc99`: Provider refactors targeting deleted providers, unused `OpenAiCompatConfig`, or `#[allow(dead_code)]` `urlenc` (this fork keeps Responses-only provider consolidation).
+>   - `937ea1e3`, `2c7a87fc`, `3ce305f6`, `59aa1c1a`, `131901ff`, `57a3298a`: Subagent checkpoint/resume (this fork forces background execution on `task` without checkpoint/resume).
+>   - `211f54e6`, `8c2081ce`: UI refactors conflicting heavily with fork customizations (`compact_tools`/`ToolGroup`/`is_scope_tool`, MCP `modules`, and single-provider quota layout).
+> - **Conflict & fork-compatibility resolutions**:
+>   - `b171bb75` & `4d763186` (`maki usage` CLI & per-round ledger): kept `jiff = "0.2"` by switching `to_zoned_datetime` to `to_zoned` in `src/cmd/usage.rs`, added `rekey_bare_usage` in `maki-storage/src/sessions.rs` for `scan_usage_jsonl`, and updated the two priced-model tests in `src/cmd/usage.rs` to configure a priced model via an isolated `providers.toml` instead of the removed `anthropic` provider.
+>   - `9b2bbdba`: preserved `pending_background` settlement and `crate::herdr::persist_session` in `maki-agent/src/session.rs`, `usage_by_model` and `StoredSubagent.description` in `maki-storage/src/sessions.rs`, `pending_background` settlement in `maki-ui/src/app/session.rs`, `backfill_assistant_from_history` in `maki-ui/src/chat.rs`, and added `parent_call: None` in `maki-ui/src/app/tests.rs`.
+>   - `5d9a8362`: kept `Option<Function>` `click_fn` in `maki-lua/src/api/ui/buf.rs` without `ClickHandlers` (live subagent cards remain skipped), and imported `click_fn` under `#[cfg(test)]` in `maki-lua/src/runtime.rs`.
+>   - `3d719b62` & `ee04feb6`: kept `StyleToken::MathBar`, `StyleToken::Math`, and `CustomProgramStatus` in `maki-lua/src/api/ui/mod.rs`.
+>   - `0362b805` & `ccb90d22`: preserved `timeout: None` in `maki-lua/src/api/tool.rs` test literals and restored `stale_read_check` parsing and `ToolMeta` field in the inlined `register_tool` closure.
+>   - `a8563842`, `8f7dd32b`, & `328d21c9`: kept `mcp_js_names` alongside `manifest_keys`, `maki.model.pick` (simplified with `try_pair!`, retaining `err_pair`), `(*agent_ctx.tool_filter).clone()`, `worker_output` / `is_worker` in `maki-lua/src/api/agent.rs`, and `Vec` `fns` in `maki-lua/src/api/interpreter.rs`.
+>   - `9e79759b`: kept `persist_project_model` in `maki-ui/src/event_loop.rs`.
+>   - `93099ad1`: kept fork `/fast` Responses wording, omitted `/workflow`, and kept `compatibility.claude`/`compatibility.all` note in `maki-docgen/src/gen_commands.rs` `GUIDE`.
+>   - `8fdcf07d`: kept `responses/{model_id}` in `src/sdk_mode.rs` `resolve_model_spec`.
+>   - `aff5065e`, `a0c4a2d4`, `c4bf60f7`: kept `#[cfg(any(feature = "otel", test))]` on `changed_lines` and gated `DIFF_TIMEOUT` with `#[cfg(feature = "otel")]` in `maki-agent/src/agent/tool_dispatch.rs`, retained fork `status_bar.rs` tests, and restored test-local `TODOWRITE_TOOL_NAME` in `maki-agent/src/agent/run.rs`.
+>   - `fbeedac4`: kept `restored.usage_by_model()` / `restored.meta` / `restored.token_usage` in `maki-acp/src/server.rs` and `gauge_usage_update` in `maki-acp/src/translate.rs`.
+>
+> Previously, `upstream/main` was synchronized through commit `d3c5768e`:
 >
 > Five of the 15 commits after `942eb56e` were cherry-picked (`20fbc82a`, `683ef519`, `697b25e4`, `603d9dd5`, `2ae704de`) and one (`d3c5768e`) was selectively applied for fork-compatible changes:
 >
