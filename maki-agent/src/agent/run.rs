@@ -1178,6 +1178,7 @@ impl<'h> Agent<'h> {
         self.overflow_recoveries += 1;
         warn!(
             context_size = self.gauge.size(),
+            error = %err,
             "prompt overflowed below the compaction threshold"
         );
         self.compact_now(CompactTrigger::Overflow).await?;

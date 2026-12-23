@@ -555,7 +555,8 @@ async fn post_responses(
         |body| async move { Ok(parse_response(body, event_tx, timeouts.stream).await) },
     )
     .await
-    .map_err(classify_http_error)?
+    .map_err(|e| classify_http_error(e).without_output_cap())?
+    .map_err(AgentError::without_output_cap)
 }
 
 pub struct ResponsesProvider {
