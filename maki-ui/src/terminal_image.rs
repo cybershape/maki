@@ -101,6 +101,13 @@ pub(crate) fn resume() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn enabled() -> bool {
+    CELL_SIZE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
@@ -182,6 +189,10 @@ impl InlineImage {
 
     pub fn matches_raster(&self, source: &ImageSource) -> bool {
         matches!(&self.source, Source::Raster(old) if Arc::ptr_eq(&old.data, &source.data))
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(self.state, ImageState::Failed)
     }
 
     pub fn fallback(&self) -> Option<&'static str> {

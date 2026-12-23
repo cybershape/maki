@@ -4,7 +4,7 @@ use std::sync::Arc;
 use maki_agent::agent::{self, AgentHooks};
 use maki_agent::mcp::McpHandle;
 use maki_agent::mcp::config::McpServerStatus;
-use maki_agent::prompt::ResolvedPrompts;
+use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::session::Resumed;
 use maki_agent::template;
 use maki_agent::template::Vars;
@@ -24,6 +24,22 @@ use tracing::error;
 
 use super::run_cancels::RunCancels;
 use super::shared_queue::{self, Compaction, QueueReceiver, QueueRun};
+use crate::terminal_image;
+
+const SVG_HINT: &str = "\n\nThis terminal displays SVG inline. When a UI mockup, diagram, or other visual would help the user, you can include a self-contained SVG directly in your reply in a fenced `svg` code block.";
+
+fn add_terminal_hints(prompts: &mut ResolvedPrompts, inline_images: bool) {
+    if inline_images {
+        prompts.insert(
+            PromptId::System,
+            Slot::AfterInstructions,
+            SlotEntry {
+                plugin: "terminal_svg".into(),
+                content: SVG_HINT.into(),
+            },
+        );
+    }
+}
 
 async fn base_tools(
     vars: &Vars,
@@ -228,11 +244,12 @@ impl AgentLoop {
         if *self.vars.apply("{cwd}") != old_cwd {
             self.reload_instructions().await;
         }
-        let prompt_slots = Arc::new(
-            self.lua_handle
-                .collect_prompt_slots(Some(self.seed.session_id.as_str()))
-                .await,
-        );
+        let mut prompt_slots = self
+            .lua_handle
+            .collect_prompt_slots(Some(self.seed.session_id.as_str()))
+            .await;
+        add_terminal_hints(&mut prompt_slots, terminal_image::enabled());
+        let prompt_slots = Arc::new(prompt_slots);
         let spec = Arc::new((
             self.vars.clone(),
             self.instructions.text.clone(),
@@ -432,5 +449,25 @@ fn spawn_oauth_for_needs_auth(handle: &McpHandle) {
             });
             tracing::info!(server = %server_name, "MCP server authenticated via OAuth");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PromptId, ResolvedPrompts, SVG_HINT, Vars, add_terminal_hints};
+    use test_case::test_case;
+
+    #[test_case(true ; "graphics")]
+    #[test_case(false ; "text_only")]
+    fn svg_hint_follows_terminal_support(enabled: bool) {
+        let mut prompts = ResolvedPrompts::default();
+        add_terminal_hints(&mut prompts, enabled);
+        let system = prompts.render(PromptId::System, &Vars::new(), "");
+        assert_eq!(system.contains(SVG_HINT.trim()), enabled);
+        assert!(
+            !prompts
+                .render(PromptId::General, &Vars::new(), "")
+                .contains(SVG_HINT.trim())
+        );
     }
 }

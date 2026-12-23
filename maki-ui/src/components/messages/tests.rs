@@ -62,11 +62,14 @@ fn svg_stream_renders_in_place_and_survives_flush(protocol: ProtocolType, marker
     let open = format!("before\n```SVG\n{SVG_CODE}\n");
     panel.streaming_text.set_buffer(&open);
     let first = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert!(buffer_text(&first).contains("<svg"));
+    assert!(buffer_text(&first).contains(SVG_PENDING));
+    assert!(!buffer_text(&first).contains("<svg"));
     assert!(panel.cache.segments()[0].svgs.is_empty());
     let closed = format!("{open}```\nafter");
     panel.streaming_text.set_buffer(&closed);
-    rebuild(&mut panel);
+    let pending = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&pending).contains(SVG_PENDING));
+    assert!(!buffer_text(&pending).contains("<svg"));
     finish_images(&mut panel);
     let live = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let text = buffer_text(&live);
@@ -86,11 +89,52 @@ fn svg_stream_renders_in_place_and_survives_flush(protocol: ProtocolType, marker
     assert!(!rows.next().unwrap().contains(marker));
     assert!(rows.next().unwrap().contains("after"));
     let height = panel.cache.segments()[0].height(VIEW_WIDTH);
-    render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
+    let resizing = render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
+    assert!(!buffer_text(&resizing).contains("<svg"));
+    assert_eq!(
+        panel.cache.segments()[0].height(GROUP_RESIZE_NARROW),
+        height
+    );
     finish_images(&mut panel);
     let narrow = render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
     assert!(buffer_text(&narrow).contains(marker));
     assert!(panel.cache.segments()[0].height(GROUP_RESIZE_NARROW) < height);
+}
+
+#[test]
+fn svg_preview_survives_message_refresh_but_not_source_change() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    let reply =
+        |code: &str| DisplayMessage::new(DisplayRole::Assistant, format!("```svg\n{code}\n```"));
+    panel.push(reply(SVG_CODE));
+    panel.push(DisplayMessage::new(DisplayRole::User, String::new()));
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let original = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&original).contains(",U=1,"));
+    panel.replace(1, DisplayMessage::new(DisplayRole::User, "updated".into()));
+    let refreshed = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let output = buffer_text(&refreshed);
+    assert!(output.contains('\u{10eeee}'));
+    assert!(!output.contains(",U=1,"));
+    assert!(output.contains("updated"));
+    panel.replace(0, reply("<broken>"));
+    let pending = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&pending).contains(SVG_PENDING));
+    finish_images(&mut panel);
+    let failed = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&failed).contains("<broken>"));
+}
+
+#[test]
+fn svg_interrupted_stream_shows_source_on_flush() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    panel.streaming_text.set_buffer("```svg\n<svg");
+    let pending = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&pending).contains(SVG_PENDING));
+    panel.flush();
+    let saved = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&saved).contains("<svg"));
 }
 
 #[test]

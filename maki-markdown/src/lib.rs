@@ -171,9 +171,15 @@ pub fn parse(text: &str) -> Vec<Block> {
 }
 
 pub fn svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    streaming_svg_fences(text).filter_map(|(range, code)| Some((range, code?)))
+}
+
+pub fn streaming_svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
     CodeFences { text, pos: 0 }.filter_map(|(base, fence)| {
-        (fence.closed && fence.lang.eq_ignore_ascii_case("svg"))
-            .then_some((base + fence.before_end..base + fence.block_end, fence.code))
+        fence.lang.eq_ignore_ascii_case("svg").then_some((
+            base + fence.before_end..base + fence.block_end,
+            fence.closed.then_some(fence.code),
+        ))
     })
 }
 

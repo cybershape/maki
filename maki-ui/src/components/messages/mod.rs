@@ -36,7 +36,7 @@ use crate::svg::MAX_SVG_BYTES;
 use crate::terminal_image::{self, InlineImage};
 use crate::theme;
 use crate::update;
-use crate::wrap::{split_first_row, total_rows};
+use crate::wrap::{Measure, split_first_row, total_rows};
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
@@ -68,6 +68,7 @@ use ratatui::text::{Line, Span};
 use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
+const SVG_PENDING: &str = "[SVG…]";
 /// How far outside the drawn range an image keeps its encoded protocol.
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 /// A click on transcript thinking expands or collapses it.
@@ -297,6 +298,7 @@ impl MessagesPanel {
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.cache.clear();
+        self.cache.discard_svgs();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
@@ -1974,6 +1976,7 @@ impl MessagesPanel {
             );
         }
         self.image_generation = generation;
+        self.cache.discard_svgs();
         let had_picker = self.image_picker.is_some();
         self.image_picker = terminal_image::picker(self.inline_images);
         if had_picker != self.image_picker.is_some() {
@@ -2027,6 +2030,7 @@ impl MessagesPanel {
             .get_mut(self.live_start..)
             .and_then(|live| live.last_mut())
             .map(|seg| mem::take(&mut seg.svgs))
+            .or_else(|| self.cache.take_svgs(None))
             .unwrap_or_default();
         self.cache.truncate(self.live_start);
         if self.show_idle_splash() {
@@ -2243,7 +2247,7 @@ impl MessagesPanel {
             let lines = self
                 .image_picker
                 .as_ref()
-                .and_then(|_| svg_lines(text, body, &mut svgs, Some(STREAMING_MAX_LINE_BYTES)))
+                .and_then(|_| svg_lines(text, body, &mut svgs, true))
                 .unwrap_or_else(|| self.streaming_text.visible_lines(body).to_vec());
             self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame, svgs);
         }
@@ -3114,7 +3118,10 @@ impl MessagesPanel {
             } else {
                 let mut seg = Segment::with_lines(Vec::new(), Some(i));
                 if matches!(msg.role, DisplayRole::Assistant) && msg.plan_path.is_none() {
-                    seg.svgs = mem::take(live_svgs);
+                    seg.svgs = self
+                        .cache
+                        .take_svgs(Some(i))
+                        .unwrap_or_else(|| mem::take(live_svgs));
                 }
                 let view = message_view(
                     msg,
@@ -3362,7 +3369,7 @@ fn svg_lines(
     text: &str,
     body: u16,
     svgs: &mut Vec<SvgPreview>,
-    max_line_bytes: Option<usize>,
+    streaming: bool,
 ) -> Option<Vec<Line<'static>>> {
     if !text.contains("```") {
         svgs.clear();
@@ -3376,33 +3383,40 @@ fn svg_lines(
             style.text_style,
             style.label_style(),
             body,
-            max_line_bytes,
+            streaming.then_some(STREAMING_MAX_LINE_BYTES),
         )
     };
     let mut lines = Vec::new();
     let mut offset = 0;
     let mut row = 0u16;
     let mut count = 0;
-    for (range, code) in maki_markdown::svg_fences(text) {
-        if code.is_empty() || code.len() > MAX_SVG_BYTES {
-            continue;
-        }
-        if !svgs
-            .get(count)
-            .is_some_and(|svg| svg.image.matches_svg(code))
-        {
-            svgs.truncate(count);
-            svgs.push(SvgPreview {
-                image: InlineImage::svg(code),
-                row: None,
-            });
-        }
-        let svg = &mut svgs[count];
-        count += 1;
-        svg.row = None;
-        if svg.image.protocol(body).is_none() {
-            continue;
-        }
+    for (range, code) in maki_markdown::streaming_svg_fences(text) {
+        let preview = if let Some(code) = code {
+            if code.is_empty() || code.len() > MAX_SVG_BYTES {
+                continue;
+            }
+            if !svgs
+                .get(count)
+                .is_some_and(|svg| svg.image.matches_svg(code))
+            {
+                svgs.truncate(count);
+                svgs.push(SvgPreview {
+                    image: InlineImage::svg(code),
+                    row: None,
+                });
+            }
+            let svg = &mut svgs[count];
+            count += 1;
+            if svg.image.failed() {
+                svg.row = None;
+                continue;
+            }
+            Some(svg)
+        } else if streaming {
+            None
+        } else {
+            break;
+        };
         let before = text[offset..range.start].trim_matches('\n');
         if !before.is_empty() {
             if offset != 0 {
@@ -3413,10 +3427,18 @@ fn svg_lines(
             row = row.saturating_add(total_rows(&part, body));
             lines.extend(part);
         }
-        svg.row = Some(row);
-        let height = svg.image.height();
-        lines.resize(lines.len() + usize::from(height), Line::default());
-        row = row.saturating_add(height);
+        if let Some(svg) = preview
+            && svg.image.height() > 0
+        {
+            svg.row = Some(row);
+            let height = svg.image.height();
+            lines.resize(lines.len() + usize::from(height), Line::default());
+            row = row.saturating_add(height);
+        } else {
+            let pending = Line::styled(SVG_PENDING, theme::current().tool_dim);
+            row = row.saturating_add(Measure::new(body).rows(&pending));
+            lines.push(pending);
+        }
         offset = range.end;
     }
     svgs.truncate(count);
@@ -3492,7 +3514,7 @@ fn message_view(
     let mut lines = if matches!(msg.role, DisplayRole::Assistant)
         && msg.plan_path.is_none()
         && let Some(svgs) = svgs
-        && let Some(lines) = svg_lines(&msg.text, body, svgs, None)
+        && let Some(lines) = svg_lines(&msg.text, body, svgs, false)
     {
         lines
     } else if matches!(msg.role, DisplayRole::Notice)

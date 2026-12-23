@@ -9,6 +9,7 @@ use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 use std::time::Duration;
@@ -498,6 +499,7 @@ impl<'a> RowWalk<'a> {
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
     msg_count: usize,
+    saved_svgs: HashMap<Option<usize>, Vec<SvgPreview>>,
 }
 
 impl SegmentCache {
@@ -505,12 +507,25 @@ impl SegmentCache {
         Self {
             segments: Vec::new(),
             msg_count: 0,
+            saved_svgs: HashMap::new(),
         }
     }
 
     pub fn clear(&mut self) {
-        self.segments.clear();
+        for seg in self.segments.drain(..) {
+            if !seg.svgs.is_empty() {
+                self.saved_svgs.insert(seg.msg_index, seg.svgs);
+            }
+        }
         self.msg_count = 0;
+    }
+
+    pub fn take_svgs(&mut self, index: Option<usize>) -> Option<Vec<SvgPreview>> {
+        self.saved_svgs.remove(&index)
+    }
+
+    pub fn discard_svgs(&mut self) {
+        self.saved_svgs.clear();
     }
 
     pub fn push(&mut self, seg: Segment) {
@@ -542,6 +557,7 @@ impl SegmentCache {
     }
 
     pub fn mark_built(&mut self, count: usize) {
+        self.discard_svgs();
         self.msg_count = count;
     }
 
