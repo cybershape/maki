@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod agent_autocmd;
 mod api;
 mod background;
@@ -69,6 +71,7 @@ pub use runtime::{
 };
 pub use session_snapshot::{SessionQueueSnapshot, SessionSnapshot};
 
+#[allow(clippy::disallowed_methods)]
 pub mod test_support {
     use std::sync::Arc;
     use std::sync::Mutex;
