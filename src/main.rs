@@ -12,6 +12,7 @@ mod setup;
 mod subagent_tasks;
 mod update;
 
+use std::env;
 #[cfg(feature = "otel")]
 use std::time::Duration;
 
@@ -19,6 +20,9 @@ use clap::Parser;
 
 use cli::Cli;
 
+/// Every tool maki starts would inherit this secret, and could use it to leave
+/// the terminal a command to run after a restart (OSC 7577).
+const RESUME_TOKEN_VAR: &str = "OSC7577_TOKEN";
 /// How long a final telemetry export may take before maki stops waiting.
 #[cfg(feature = "otel")]
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,8 +44,14 @@ impl Drop for ExitOnPanic {
     }
 }
 
+fn main() {
+    // SAFETY: the first threads come with the runtime in `run`.
+    unsafe { env::remove_var(RESUME_TOKEN_VAR) };
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
     #[cfg(unix)]
