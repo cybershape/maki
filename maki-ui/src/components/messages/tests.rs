@@ -6174,3 +6174,86 @@ fn close_open_scope_on_compaction_completes_box_border_without_divider() {
         "post-compaction messages must render outside scope box: {rows:?}"
     );
 }
+
+#[test]
+fn open_scope_floats_on_blank_frame_row_and_closed_box_pads_outcome() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let (width, height) = (80, 24);
+    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
+        let terminal = render(p, width, height);
+        buffer_text(&terminal)
+            .lines()
+            .filter(|row| !row.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let blank_framed = |row: &str| {
+        row.strip_prefix("│ ")
+            .and_then(|inner| inner.strip_suffix(" │"))
+            .is_some_and(|inner| inner.trim().is_empty())
+    };
+
+    panel.tool_pending("s1".into(), "scope_open");
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "goal": "float the box" })),
+        ..start("s1", "scope_open")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "scope_open".into(),
+        output: Arc::new(ToolOutput::Plain("opened".into())),
+        ..done("s1")
+    });
+    panel.tool_pending("b1".into(), BASH_TOOL_NAME);
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "command": "cargo test" })),
+        summary: "cargo test".into(),
+        ..start("b1", BASH_TOOL_NAME)
+    });
+
+    let open_rows = rows_at(&mut panel);
+    assert!(
+        blank_framed(open_rows.last().expect("open box rows")),
+        "running box must end on a blank framed row: {open_rows:?}"
+    );
+
+    panel.text_delta("streaming reply");
+    let streaming_rows = rows_at(&mut panel);
+    assert!(
+        blank_framed(streaming_rows.last().expect("streaming rows")),
+        "live text must keep the floating row: {streaming_rows:?}"
+    );
+    panel.flush();
+
+    panel.tool_pending("s2".into(), "scope_close");
+    panel.tool_start(ToolStartEvent {
+        raw_input: Some(serde_json::json!({ "outcome": "tests pass" })),
+        ..start("s2", "scope_close")
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: "scope_close".into(),
+        output: Arc::new(ToolOutput::Plain("closed".into())),
+        ..done("s2")
+    });
+
+    let closed_rows = rows_at(&mut panel);
+    let split = closed_rows
+        .iter()
+        .position(|r| r.starts_with('├') && r.ends_with('┤'))
+        .expect("closed split border");
+    assert!(
+        blank_framed(&closed_rows[split + 1]),
+        "outcome must start one blank row below the split: {closed_rows:?}"
+    );
+    assert!(
+        closed_rows[split + 2].contains("tests pass"),
+        "outcome follows the padding row: {closed_rows:?}"
+    );
+    let bottom = closed_rows
+        .iter()
+        .position(|r| r.starts_with('╰') && r.ends_with('╯'))
+        .expect("closed bottom border");
+    assert!(
+        !blank_framed(&closed_rows[bottom - 1]),
+        "closed box must not keep the running floating row: {closed_rows:?}"
+    );
+}

@@ -133,6 +133,7 @@ pub fn build_scope_divider_lines(
             let mut lines = Vec::new();
             if !trimmed.is_empty() || stats_line.is_some() {
                 lines.push(horizontal_box_border(SCOPE_BOX_ML, SCOPE_BOX_MR, total_w));
+                lines.push(boxed_span_line(Span::raw(""), total_w));
             }
             if !trimmed.is_empty() {
                 push_scope_outcome_lines(&mut lines, trimmed, total_w);

@@ -2269,6 +2269,23 @@ impl MessagesPanel {
                 .unwrap_or_else(|| self.streaming_text.visible_lines(body).to_vec());
             self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame, svgs);
         }
+        // One blank framed row below the content lets an open box float. Live
+        // only, so a closed box keeps exactly its flushed rows.
+        if seg_frame == SegmentFrame::ScopeBox {
+            match self
+                .cache
+                .segments_mut()
+                .get_mut(self.live_start..)
+                .and_then(<[Segment]>::last_mut)
+            {
+                Some(last) => last.push_line(Line::raw("")),
+                None => {
+                    let mut tail = Segment::with_lines(vec![Line::raw("")], None);
+                    tail.frame = seg_frame;
+                    self.cache.push(tail);
+                }
+            }
+        }
     }
 
     fn push_live_segment(

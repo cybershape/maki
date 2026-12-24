@@ -191,6 +191,11 @@ impl Segment {
         self.invalidate_height();
     }
 
+    pub fn push_line(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+        self.invalidate_height();
+    }
+
     /// Rows the lines take at `width`, measured at that width whatever
     /// [`Self::stale`] says. Render, [`super::scroll::Layout`], the scrollbar
     /// and the copy path all read this one number, so none of them can
