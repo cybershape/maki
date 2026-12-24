@@ -445,6 +445,7 @@ pub async fn interact_with_task(
         tokio::select! {
             ev = events.recv() => {
                 pane.event(ev.ok_or_eyre("task event stream closed")?);
+                #[allow(clippy::disallowed_methods)]
                 while let Ok(ev) = events.try_recv() { pane.event(ev); }
                 dirty = Dirty::YES;
             },

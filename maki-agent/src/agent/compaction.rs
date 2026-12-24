@@ -2174,7 +2174,7 @@ mod tests {
         );
         let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
         let mut history = History::new(rebuilt);
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
         let again = history.as_slice();
         assert!(
             !again
@@ -5490,7 +5490,7 @@ mod tests {
             },
         ]);
 
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
 
         let requests = provider.requests.lock().unwrap();
         let summary_request = &requests[0];
@@ -5537,7 +5537,7 @@ mod tests {
             receipt_message("bg-bash", "Running in background (task bg-bash)."),
         ]);
 
-        summarize_history(&provider, &mut history, 0, None).await;
+        summarize_history(&provider, &mut history, 0, None, &AgentConfig::default()).await;
 
         let requests = provider.requests.lock().unwrap();
         let prompt = requests[0].last().unwrap().user_text().unwrap();

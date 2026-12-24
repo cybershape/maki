@@ -2,6 +2,8 @@
 //! asked to run in the background, and the `agent` gate on the move.
 //! Model selection inherits the test provider; the session APIs stay real.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::iter;

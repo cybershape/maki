@@ -10,16 +10,46 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `8b8c60ed360450f07b96fd465c8116988a3722c6`
-  - **Commit date**: `Wed Dec 23 23:29:11 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `fix(lua): keep the session context cap when a subagent names the parent model`
+  - **Commit SHA**: `cb1510fac00252bbd6b51fbf27d96403080fe7b0`
+  - **Commit date**: `Fri Dec 25 00:26:54 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `fix(providers): pass replay_reasoning in the size refusal test`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `8b8c60ed`:
+> `upstream/main` has been synchronized through commit `cb1510fa`:
+>
+> Twenty-nine of the 40 commits after `8b8c60ed` were cherry-picked (`8a3c6937`, `163e840c`, `13e781b9`, `3a135e53`, `ac23fd3b`, `81c484dc`, `f3025328`, `22e6332b`, `1c88ea42`, `9fb10c97`, `cb2c0cdf`, `755c3e5b`, `d4ecc11f`, `337cfac7`, `3460aea5`, `b8cf3e1f`, `c836ed0d`, `d18a32a1`, `b190ad38`, `888f483b`, `b9944ebd`, `2b383cc7`, `616e4a25`, `ac10d5f6`, `fa22bcfb`, `12dbf025`, `3e344d35`, `492fb137`, `b4e02399`) and two (`d300b637`, `7a8beecc`) were selectively applied for fork-compatible changes, followed by fork-compatibility fixes:
+>
+> - **Skipped (9)**:
+>   - `e8e02007`: drops generic guideline lines from `AGENTS.md` (kept fork guidelines).
+>   - `db3fd70c`: discovers llama.cpp models with partial metadata in deleted `maki-providers/src/providers/local.rs`.
+>   - `8fd968fe`: sends reasoning effort for custom OpenAI chat-completions models (this fork keeps Responses-only provider consolidation).
+>   - `ac07e412`: remembers refused thinking fields per field/value in deleted `maki-providers/src/providers/openai_compat.rs` and `custom.rs`.
+>   - `058edd35`: reads NVIDIA Dynamo `context_window` in deleted `maki-providers/src/providers/openai_compat.rs` (`maki-providers/src/providers/responses.rs` already reads `context_window`).
+>   - `1d7c4f92`, `d6a43ff2`, `b5cfd41e`: adds `ContentBlock::EncryptedReasoning` with provider/model scoping across deleted `anthropic/*`, `google.rs`, `openai/responses.rs`, `openai_compat.rs`, `copilot/mod.rs`, `local.rs`, `openai/platform.rs`, and `xai/platform.rs` (this fork keeps consolidated Responses-only provider with `previous_response_id` stateful replay and plaintext `replay_reasoning`).
+>   - `cb1510fa`: passes `replay_reasoning` in the `b4e02399` test added in deleted `maki-providers/src/providers/openai/responses.rs`.
+> - **Conflict & fork-compatibility resolutions**:
+>   - `163e840c`: kept `#[cfg(feature = "otel")]` on `maki_otel::shutdown` inside `crate::exit(code)` in `src/main.rs` and preserved `maki_agent::herdr::apply_launch_env()` at startup.
+>   - `d300b637`: selectively applied `tool_input` (`null` -> `{}`) deserialization and test in `maki-providers/src/types.rs`; skipped deleted `anthropic/*` and `google.rs`.
+>   - `13e781b9`: dropped deleted `maki-lua/src/api/card.rs` and `maki-lua/tests/provider_replay/main.rs`; allowed `clippy::disallowed_methods` for fork `try_recv` sites in `maki-acp/src/server.rs`, `maki-ui/src/herdr_task.rs`, and `maki-lua/tests/background_task.rs`.
+>   - `7a8beecc`: dropped deleted `aperture.rs`, `copilot/auth.rs`, `local.rs`, `openai/auth.rs`, and `xai/auth.rs`, and bumped `VARIANT_COUNT` to `16` in `maki-providers/src/error.rs` (preserving `PreviousResponseNotFound` and `SystemSleep`).
+>   - `3a135e53`: kept `section_with_tools`, `INPUT_MODALITIES`, and `default_tool_usage` in `maki-agent/src/prompt.rs`.
+>   - `81c484dc`: kept `HC_TERMINAL_SOCKET_VAR` dual-write detection alongside `clipboard_may_be_remote` / `REX_TERM_PROGRAM` in `maki-ui/src/terminal.rs`.
+>   - `3460aea5`: kept the fork's `Fork maintenance` section in `AGENTS.md`.
+>   - `c836ed0d`: kept `clear_area` alongside `Dirty, Watch` in `maki-ui/src/components/command.rs`.
+>   - `b190ad38`: kept `#[cfg(feature = "otel")]` on `use std::time::Duration;` alongside `use std::env;` in `src/main.rs`, and updated `tests/resume_token.rs` and `tests/print_exit_code.rs` to route `/v1/models` and `/v1/responses` against the `responses/test-model` provider.
+>   - `616e4a25`: kept `index_normalizes_relative_and_tilde_paths_via_abspath` alongside `a_timer_fires_on_a_headless_host` in `maki-lua/tests/plugin_host.rs`.
+>   - `ac10d5f6`: adapted `write_is_exact` / `write_tool_call_is_exact` to QuickJS `fs.writeFileSync` / `await write(...)` in `maki-lua/tests/code_execution_policy.rs`, and kept `RequestTools` alongside `ToolOutputMode` in `maki-lua/tests/plugin_host.rs`.
+>   - `fa22bcfb`: kept `inject_toolcall_reason`, `strip_toolcall_reason`, and `toolcall_reason_injected` in `maki-agent/src/tools/schema.rs`.
+>   - `12dbf025`: kept `"rex" => Some(ProtocolType::Kitty)` in `maki-ui/src/terminal.rs`, updated `rex_terminal` and `rex_pane_may_belong_to_a_remote_server` expectations to `(Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52)`, and kept fork's `CELL_SIZE` / `MermaidTheme` implementation in `maki-ui/src/terminal_image.rs` (dropping redundant `invalidate_if_font_changed` from `maki-ui/src/event_loop.rs`).
+>   - `3e344d35`: preserved `instruction_budget` / `OMITTED_INSTRUCTIONS` restoration in `rebuild_history` and `ReasoningEffort` setup in `compact_history_carries_the_tail_past_the_summary`, and passed `&AgentConfig::default()` to remaining `summarize_history` calls in `maki-agent/src/agent/compaction.rs`.
+>   - `492fb137`: kept `MAX_UNDELIVERED` / `REPETITION_*` and `SpineState` gauge recount in `maki-agent/src/agent/run.rs`, recomputed `has_text`/`has_tools` after clearing a refused reply, dropped deleted `google.rs` / `openai/responses.rs`, and adapted `incomplete_reason` + `parse_sse_content_filter_is_a_refusal` into `maki-providers/src/providers/responses.rs`.
+>   - `b4e02399`: preserved fork constants (`TOOL_*`, `REPETITION_*`, `NonLoginError`) and `VARIANT_COUNT = 16` in `maki-providers/src/error.rs`, dropped deleted `openai/responses.rs`, and marked both HTTP and SSE errors in `post_responses` with `AgentError::without_output_cap` in `maki-providers/src/providers/responses.rs`.
+>
+> Previously, `upstream/main` was synchronized through commit `8b8c60ed`:
 >
 > Three of the 8 commits after `72c093ae` were cherry-picked (`2abbe725`, `6ec67ca2`, `8b8c60ed`) and one (`7671071e`) was selectively applied for fork-compatible changes, followed by fork-compatibility fixes:
 >

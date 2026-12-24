@@ -1189,7 +1189,7 @@ mod tests {
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "multiplexer_hides_outer_graphics")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_ignores_stale_lc_terminal")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("ZELLIJ", "0")], None, ClipboardRoute::NativeElseOsc52 ; "zellij_passes_no_graphics")]
-    #[test_case(&[("TERM_PROGRAM", "rex")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "rex_terminal")]
+    #[test_case(&[("TERM_PROGRAM", "rex")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "rex_terminal")]
     #[test_case(&[("TERM_PROGRAM", "WezTerm")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "wezterm_uses_iterm2")]
     #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_without_version_uses_osc1337")]
     #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("LC_TERMINAL", "OtherTerm"), ("LC_TERMINAL_VERSION", "9.0.0")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_ignores_foreign_lc_terminal_version")]
@@ -1209,7 +1209,7 @@ mod tests {
     #[test_case(&[(HC_TERMINAL_SOCKET_VAR, "/tmp/herdr-app.sock"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "herdr_app_socket_enables_dual_write_inside_tmux")]
     #[test_case(&[(HC_TERMINAL_SOCKET_VAR, "")], None, ClipboardRoute::NativeElseOsc52 ; "empty_herdr_app_socket")]
     #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
-    #[test_case(&[("TERM_PROGRAM", REX_TERM_PROGRAM), ("TERM", "xterm-rex")], None, ClipboardRoute::NativeAndOsc52 ; "rex_pane_may_belong_to_a_remote_server")]
+    #[test_case(&[("TERM_PROGRAM", REX_TERM_PROGRAM), ("TERM", "xterm-rex")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "rex_pane_may_belong_to_a_remote_server")]
     #[test_case(&[("SSH_CONNECTION", "100.64.0.1 50000 100.64.0.2 22")], None, ClipboardRoute::NativeAndOsc52 ; "ssh_session")]
     #[test_case(&[("SSH_TTY", "/dev/pts/0"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "tmux_over_ssh")]
     fn caps_from_env(

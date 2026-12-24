@@ -391,6 +391,7 @@ async fn wait_for_models_on_first_run(srv: &mut Server) {
     })
     .await;
     let mut rx = models_rx.lock().await;
+    #[allow(clippy::disallowed_methods)]
     while let Ok(specs) = rx.try_recv() {
         refresh_models(srv, specs);
     }
