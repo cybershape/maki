@@ -444,10 +444,15 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
         "{out}"
     );
     let code = input["code"].as_str().unwrap();
+    let def_pat = input["vars"]["def_pat"].as_str().unwrap();
     let caller_pat = input["vars"]["caller_pat"].as_str().unwrap();
     assert!(
-        code.contains(r"/fn render\(/") && caller_pat.contains(r"\b") && caller_pat.contains(r"\("),
-        "inline example should demonstrate both /regex/ literal and vars with word boundary and escaped delimiter: {input}"
+        code.contains("vars.def_pat")
+            && code.contains("vars.caller_pat")
+            && def_pat.contains(r"\(")
+            && caller_pat.contains(r"\b")
+            && caller_pat.contains(r"\("),
+        "inline example should pass both patterns via vars with word boundary and escaped delimiter: {input}"
     );
 }
 
@@ -2619,7 +2624,7 @@ const GATHER_BRACKET_HINT_SUBSTR: &str =
 const GATHER_UNCLOSED_HINT_SUBSTR: &str =
     "`gather(...)` is missing a closing `)` before the end of the script.";
 const REGEX_FLAGS_HINT_SUBSTR: &str =
-    "Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early.";
+    "Pass the pattern via `vars` (e.g. `vars.pat`) instead.";
 const OBJECT_KEY_HINT_SUBSTR: &str = "Never pass bare positional values inside `{ ... }`.";
 
 #[test_case::test_case(

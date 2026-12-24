@@ -53,7 +53,7 @@ local JS_DESCRIPTION =
 Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
 Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
 `await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
-REQUIRED: pass regexes via `vars` (default `{}`) or `/regex/` literals (flags: `i`, `m`, `s`), and pass shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars`. In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
+REQUIRED: pass regexes, shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
 Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.]]
 local JS_BATCH = "Prefer `batch` for independent calls when you need all results in full."
 local JS_NO_BATCH = "Use `await gather(...)` for independent calls."
@@ -61,9 +61,9 @@ local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the li
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
   [[External libraries are pre-bound globals. Call `await <library>.<fn>({ ... })` directly (no `import`, `require`, or `lib.` prefix). Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
-local JS_GREP_EXAMPLE = [=[Example (`grep` with `/regex/` literal or `vars`):
+local JS_GREP_EXAMPLE = [=[Example (`grep` with `vars`):
 ```json
-{"vars":{"dir":".","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: /fn render\\(/, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
+{"vars":{"dir":".","def_pat":"fn render\\(","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: vars.def_pat, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
 ```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
@@ -75,7 +75,7 @@ local JS_GATHER_BRACKET_HINT =
 local JS_GATHER_UNCLOSED_HINT =
   "\n\nHint: `gather(...)` is missing a closing `)` before the end of the script."
 local JS_REGEX_FLAGS_HINT =
-  "\n\nHint: Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Escape literal slashes as `\\/` (e.g. `/foo\\/bar/`), or pass the pattern via `vars`."
+  "\n\nHint: Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Pass the pattern via `vars` (e.g. `vars.pat`) instead."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_TEMPLATE_INTERP_HINT =
@@ -122,7 +122,7 @@ local GREP_WRAPPER = [[globalThis.grep = (raw => input => {
 })(globalThis.grep);
 ]]
 local GREP_ESCAPE_FOOTER =
-  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns via `vars` (JSON `\\\\`) or JS `/regex/` literals (flags: i, m, s) instead of inline JS strings."
+  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns via `vars` (writing backslashes in JSON `vars` arguments as `\\\\`) instead of inline JS strings."
 local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
 local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"
@@ -793,11 +793,11 @@ local function js_grep_quote_escape_hint(code, tool_input, call_err)
     if stripped and decoded == target then
       if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
         matched_note =
-          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) or a `/regex/` literal instead."
+          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) instead."
       else
         local q = string.char(quote_b)
         matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) or a `/regex/` literal instead.',
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) instead.',
           q,
           raw,
           q,
@@ -1155,7 +1155,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
+      description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
     },
     timeout = {
       type = "integer",
@@ -1261,7 +1261,7 @@ local function describe(dctx)
   if callable.grep then
     table.insert(
       parts,
-      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via JS `/regex/` literals (flags: `i`, `m`, `s`) or `vars`, and escape literal `()[]{}` with `\`.]]
+      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` (JSON `\\`), and escape literal `()[]{}` with `\`.]]
     )
     local params = callable.grep.properties or {}
     if params.pattern and params.path and params.glob then

@@ -198,7 +198,7 @@ Execute JavaScript in an embedded QuickJS sandbox for dependent calls, filtering
 Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
 Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
 `await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
-REQUIRED: pass regexes via `vars` (default `{}`) or `/regex/` literals (flags: `i`, `m`, `s`), and pass shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars`. In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
+REQUIRED: pass regexes, shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
 Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.
 
 **Permission:** undeclared
@@ -207,7 +207,7 @@ Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and
 |-----------|------|----------|-------------|
 | `code` | string | yes | JavaScript with top-level await. |
 | `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
-| `vars` | object | no | JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\b` or `\(` in JS strings. |
+| `vars` | object | no | JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text. Do not inline `\b` or `\(` in JS strings. |
 
 ### `library_help` {#library_help}
 
