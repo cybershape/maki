@@ -98,7 +98,9 @@ use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::StorageWriter;
-use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
+use crate::terminal::{
+    self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
+};
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -419,6 +421,19 @@ fn program_state_of<'a>(
     }
 }
 
+/// The terminal brings back a single session, and opening an empty tab should
+/// not make it forget the one next to it.
+fn select_program_resume<'a>(
+    mut tabs: impl Iterator<Item = &'a AppSession> + Clone,
+    focused: usize,
+) -> Option<&'a AppSession> {
+    let has_content = |session: &&AppSession| session_has_content(session);
+    tabs.clone()
+        .nth(focused)
+        .filter(has_content)
+        .or_else(|| tabs.find(has_content))
+}
+
 fn program_state_rank(state: ProgramState) -> u8 {
     match state {
         ProgramState::Idle => 0,
@@ -716,6 +731,7 @@ pub(crate) struct EventLoop<'t> {
     focus: Focus,
     notifier: Option<terminal::TerminalNotifier>,
     program_status: Option<ProgramStatusReporter>,
+    program_resume: Option<ProgramResumeReporter>,
     ctx: SpawnCtx,
     slots: ModelSlots,
     input: InputReader,
@@ -1094,6 +1110,7 @@ impl<'t> EventLoop<'t> {
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
+        let program_resume = ProgramResumeReporter::new(&config);
         let recent_models = read_recents(&storage)
             .into_iter()
             .filter(|spec| model_policy.allows(spec))
@@ -1175,6 +1192,7 @@ impl<'t> EventLoop<'t> {
             focus: Focus::default(),
             notifier,
             program_status,
+            program_resume,
             ctx,
             slots,
             input: InputReader::new().context("watch terminal input")?,
@@ -1584,6 +1602,7 @@ impl<'t> EventLoop<'t> {
         self.emit_task_changes();
         self.emit_notifications();
         self.emit_program_status();
+        self.emit_program_resume();
         // An `exit_on_done` exit waits on `QueueDrained`; a dead agent loop
         // can never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -1918,6 +1937,19 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = reporter.report(state, &title) {
             warn!(%error, "program status reporting disabled after write failure");
             self.program_status = None;
+        }
+    }
+
+    fn emit_program_resume(&mut self) {
+        if let Some(reporter) = &mut self.program_resume {
+            let tabs = self.sessions.iter().map(|rt| &*rt.app.state.session);
+            let session = select_program_resume(tabs, self.focused);
+            // `/cd` moves the whole process, but `session.cwd` only of its tab.
+            let cwd = std::env::current_dir().ok();
+            let cwd = cwd.as_ref().map(|cwd| cwd.to_string_lossy());
+            reporter.report(
+                session.map(|session| (session.id, cwd.as_deref().unwrap_or(&session.cwd))),
+            );
         }
     }
 
@@ -2945,6 +2977,9 @@ impl<'t> EventLoop<'t> {
                 let _pause = self.input.pause();
                 terminal::suspend(self.terminal);
                 self.focus.on_resume();
+                if let Some(reporter) = &mut self.program_resume {
+                    reporter.repeat();
+                }
             }
             Action::RefreshModels => self.refresh_models(),
             Action::RefreshUsage => self.refresh_usage(),
@@ -3109,6 +3144,14 @@ impl<'t> EventLoop<'t> {
         }
         if !self.sessions[self.focused].app.exits_on_done() {
             self.clear_program_status();
+        }
+        // No exit request means something broke, often the terminal itself, and
+        // then the report is what brings the session back. A reload keeps it
+        // too, since the terminal can go away during the rebuild.
+        if matches!(exit, ExitRequest::Success | ExitRequest::Error)
+            && let Some(reporter) = &mut self.program_resume
+        {
+            reporter.report(None);
         }
         // The loop already stopped draining `UiAction`, so close the channel
         // before the handlers run. The receiver lives until this returns, and
@@ -3344,6 +3387,24 @@ mod tests {
         let (state, title) = program_state_of(&status, outcome.as_ref(), last_input);
         assert_eq!(state, expected);
         assert_eq!(title.as_deref(), expected_title);
+    }
+
+    #[test_case(&[true, true], 1, Some(1) ; "the_tab_on_screen")]
+    #[test_case(&[false, true, false], 2, Some(1) ; "another_one_while_it_is_empty")]
+    #[test_case(&[false, false], 0, None ; "nothing_to_come_back_to")]
+    fn select_program_resume_cases(content: &[bool], focused: usize, expected: Option<usize>) {
+        let tabs: Vec<_> = content
+            .iter()
+            .map(|&has_content| {
+                let mut session = AppSession::new("test-model", "/tmp");
+                if has_content {
+                    session.push_message(Message::user("hi".into()));
+                }
+                session
+            })
+            .collect();
+        let selected = select_program_resume(tabs.iter(), focused).map(|session| session.id);
+        assert_eq!(selected, expected.map(|i| tabs[i].id));
     }
 
     struct QuotaProvider {
