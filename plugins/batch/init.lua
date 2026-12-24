@@ -894,3 +894,8 @@ maki.api.register_tool({
   handler = handler,
   restore = restore,
 })
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "batch",
+})

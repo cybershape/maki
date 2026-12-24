@@ -237,3 +237,8 @@ Show a source file's imports, types, and function signatures with line numbers, 
     }
   end,
 })
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "index",
+})

@@ -29,7 +29,7 @@ Keep replies to the parent concise. Quote only essential snippets.
 - Use **task_message** for important mid-task reports. Continue independent work after reporting.
 - Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.
 
-Most efficient tools: scope_open.
+Most efficient tools: batch, code_execution, index, scope_open.
 
 # Conventions
 - Never assume a library is available. Check project dependencies first.
