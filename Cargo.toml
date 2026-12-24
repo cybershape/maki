@@ -55,6 +55,9 @@ otel = [
   "maki-ui/otel",
 ]
 
+[target.'cfg(unix)'.dev-dependencies]
+tui-test-rs = { workspace = true }
+
 [workspace]
 members = [
   "maki-acp",
@@ -151,6 +154,7 @@ url = "2"
 getrandom = "0.4"
 fastrand = "2"
 test-case = "3"
+tui-test-rs = "0.1"
 insta = { version = "1", features = ["json"] }
 ignore = "0.4"
 strum = { version = "0.28", features = ["derive"] }
