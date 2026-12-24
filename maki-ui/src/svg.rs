@@ -2,6 +2,8 @@ use std::sync::LazyLock;
 
 use color_eyre::eyre::{Result, ensure, eyre};
 use image::{DynamicImage, RgbaImage};
+use maki_config::MermaidTheme;
+use mermaid_svg::Theme;
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::fontdb::{Database, Family, Query};
 use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree};
@@ -76,9 +78,20 @@ pub(crate) fn rasterize(source: &str, max_width: u32, max_height: u32) -> Result
     ))
 }
 
+pub(crate) fn render_mermaid(source: &str, theme: MermaidTheme) -> Result<String> {
+    let theme = match theme {
+        MermaidTheme::Default => Theme::default_theme(),
+        MermaidTheme::Base => Theme::base(),
+        MermaidTheme::Dark => Theme::dark(),
+        MermaidTheme::Forest => Theme::forest(),
+        MermaidTheme::Neutral => Theme::neutral(),
+    };
+    Ok(mermaid_svg::render_with(source, &theme)?)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rasterize;
+    use super::{MermaidTheme, rasterize, render_mermaid};
     use image::GenericImageView;
     use test_case::test_case;
 
@@ -109,5 +122,38 @@ mod tests {
     #[test]
     fn svg_limits_output_pixels() {
         assert!(rasterize(RECT, u16::MAX.into(), u16::MAX.into()).is_err());
+    }
+
+    const FLOWCHART: &str = "graph TD\nA[Start] --> B{Decision}\nB -->|Yes| C[End]\nB -->|No| A";
+
+    #[test_case(MermaidTheme::Default; "default")]
+    #[test_case(MermaidTheme::Dark; "dark")]
+    #[test_case(MermaidTheme::Forest; "forest")]
+    fn mermaid_render_rasterizes(theme: MermaidTheme) {
+        let svg = render_mermaid(FLOWCHART, theme).unwrap();
+        assert!(svg.starts_with("<svg"));
+        let image = rasterize(&svg, 400, 300).unwrap();
+        assert!(image.width() > 0 && image.height() > 0);
+    }
+
+    #[test]
+    fn mermaid_theme_changes_output() {
+        let default = render_mermaid(FLOWCHART, MermaidTheme::Default).unwrap();
+        let dark = render_mermaid(FLOWCHART, MermaidTheme::Dark).unwrap();
+        assert_ne!(default, dark);
+    }
+
+    #[test]
+    fn mermaid_invalid_source_errors() {
+        assert!(render_mermaid("not a diagram", MermaidTheme::Default).is_err());
+    }
+
+    #[test_case("sequenceDiagram\nA->>B: hi\nB-->>A: ok"; "sequence")]
+    #[test_case("pie title T\n\"a\": 1\n\"b\": 2"; "pie")]
+    #[test_case("stateDiagram-v2\n[*] --> A\nA --> [*]"; "state")]
+    #[test_case("classDiagram\nAnimal <|-- Dog"; "class")]
+    fn mermaid_diagram_kinds_rasterize(source: &str) {
+        let svg = render_mermaid(source, MermaidTheme::Default).unwrap();
+        assert!(rasterize(&svg, 400, 300).is_ok());
     }
 }

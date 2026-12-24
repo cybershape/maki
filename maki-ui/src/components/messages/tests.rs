@@ -126,6 +126,48 @@ fn svg_preview_survives_message_refresh_but_not_source_change() {
     assert!(buffer_text(&failed).contains("<broken>"));
 }
 
+const MERMAID_CODE: &str = "graph TD\nA[Start] --> B[End]";
+const KITTY_MARKER: char = '\u{10eeee}';
+
+#[test]
+fn mermaid_fence_renders_as_image_and_hides_source() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    let reply = format!("before\n```mermaid\n{MERMAID_CODE}\n```\nafter");
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, reply));
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(text.contains(KITTY_MARKER));
+    assert!(text.contains("before"));
+    assert!(text.contains("after"));
+    assert!(!text.contains("A[Start]"));
+}
+
+#[test]
+fn mermaid_stream_shows_pending_until_closed() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    panel
+        .streaming_text
+        .set_buffer(&format!("```mermaid\n{MERMAID_CODE}\n"));
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(text.contains(SVG_PENDING));
+    assert!(!text.contains("A[Start]"));
+}
+
+#[test]
+fn mermaid_invalid_source_falls_back_to_text() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "```mermaid\nnot a diagram\n```".into(),
+    ));
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(text.contains("not a diagram"));
+    assert!(!text.contains(KITTY_MARKER));
+}
+
 #[test]
 fn svg_interrupted_stream_shows_source_on_flush() {
     let mut panel = svg_panel(ProtocolType::Kitty);

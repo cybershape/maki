@@ -170,14 +170,32 @@ pub fn parse(text: &str) -> Vec<Block> {
     blocks
 }
 
-pub fn svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
-    streaming_svg_fences(text).filter_map(|(range, code)| Some((range, code?)))
+/// Fence languages that render as an inline image on graphics terminals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagramLang {
+    Svg,
+    Mermaid,
 }
 
-pub fn streaming_svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
+pub fn svg_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    streaming_diagram_fences(text)
+        .filter_map(|(range, lang, code)| (lang == DiagramLang::Svg).then_some((range, code?)))
+}
+
+pub fn streaming_diagram_fences(
+    text: &str,
+) -> impl Iterator<Item = (Range<usize>, DiagramLang, Option<&str>)> {
     CodeFences { text, pos: 0 }.filter_map(|(base, fence)| {
-        fence.lang.eq_ignore_ascii_case("svg").then_some((
+        let lang = if fence.lang.eq_ignore_ascii_case("svg") {
+            DiagramLang::Svg
+        } else if fence.lang.eq_ignore_ascii_case("mermaid") {
+            DiagramLang::Mermaid
+        } else {
+            return None;
+        };
+        Some((
             base + fence.before_end..base + fence.block_end,
+            lang,
             fence.closed.then_some(fence.code),
         ))
     })
@@ -1118,6 +1136,23 @@ mod tests {
         assert_eq!(range.start, text.rfind(BLOCK).unwrap());
         assert_eq!(code, "<svg/>");
         assert!(fences.next().is_none());
+    }
+
+    #[test]
+    fn diagram_fences_report_lang_and_streaming_state() {
+        let text = "```mermaid\ngraph TD\nA-->B\n```\n```SVG\n<svg/>\n```\n```Mermaid\nunclosed";
+        let fences: Vec<_> = streaming_diagram_fences(text).collect();
+        assert_eq!(fences.len(), 3);
+        assert_eq!(fences[0].1, DiagramLang::Mermaid);
+        assert_eq!(fences[0].2, Some("graph TD\nA-->B"));
+        assert_eq!(
+            &text[fences[0].0.clone()],
+            "```mermaid\ngraph TD\nA-->B\n```"
+        );
+        assert_eq!(fences[1].1, DiagramLang::Svg);
+        assert_eq!(fences[1].2, Some("<svg/>"));
+        assert_eq!(fences[2].1, DiagramLang::Mermaid);
+        assert_eq!(fences[2].2, None);
     }
 
     #[test]

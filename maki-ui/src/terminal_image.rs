@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use maki_config::MermaidTheme;
 use maki_highlight::pool::{Job, job_thread};
 use maki_providers::ImageSource;
 use ratatui::layout::Size;
@@ -144,6 +145,10 @@ enum ImageState {
 enum Source {
     Raster(ImageSource),
     Svg(Arc<str>),
+    Mermaid {
+        source: Arc<str>,
+        theme: MermaidTheme,
+    },
 }
 
 pub(crate) struct InlineImage {
@@ -185,6 +190,21 @@ impl InlineImage {
 
     pub fn matches_svg(&self, code: &str) -> bool {
         matches!(&self.source, Source::Svg(source) if source.as_ref() == code)
+    }
+
+    pub fn mermaid(code: &str, theme: MermaidTheme) -> Self {
+        Self {
+            source: Source::Mermaid {
+                source: Arc::from(code),
+                theme,
+            },
+            state: ImageState::Idle { height: 0 },
+            fallback: None,
+        }
+    }
+
+    pub fn matches_mermaid(&self, code: &str, theme: MermaidTheme) -> bool {
+        matches!(&self.source, Source::Mermaid { source, theme: t } if source.as_ref() == code && *t == theme)
     }
 
     pub fn matches_raster(&self, source: &ImageSource) -> bool {
@@ -313,6 +333,14 @@ fn encode(source: &Source, picker: &Picker, width: u16) -> Result<SlicedProtocol
             u32::from(size.width * font.width),
             u32::from(size.height * font.height),
         )?,
+        Source::Mermaid { source, theme } => {
+            let rendered = svg::render_mermaid(source, *theme)?;
+            svg::rasterize(
+                &rendered,
+                u32::from(size.width * font.width),
+                u32::from(size.height * font.height),
+            )?
+        }
     };
     let resize = Resize::default();
     let size = resize.size_for(&image, font, size);
@@ -354,8 +382,19 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::oneshot;
 
-    use super::{ImageState, InlineImage, encode, parse_cell_reply};
+    use super::{ImageState, InlineImage, MermaidTheme, encode, parse_cell_reply};
     use crate::repaint::Dirty;
+
+    const MERMAID_SOURCE: &str = "graph TD\nA-->B";
+
+    #[test]
+    fn mermaid_match_requires_source_and_theme() {
+        let image = InlineImage::mermaid(MERMAID_SOURCE, MermaidTheme::Dark);
+        assert!(image.matches_mermaid(MERMAID_SOURCE, MermaidTheme::Dark));
+        assert!(!image.matches_mermaid(MERMAID_SOURCE, MermaidTheme::Default));
+        assert!(!image.matches_mermaid("graph TD\nA-->C", MermaidTheme::Dark));
+        assert!(!image.matches_svg(MERMAID_SOURCE));
+    }
 
     const EXPECTED_IDLE: &str = "nothing to encode with, so the image must stay idle";
     const EXPECTED_PENDING: &str = "image should be pending after prepare";

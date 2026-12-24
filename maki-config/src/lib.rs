@@ -766,6 +766,7 @@ pub struct UiFileConfig {
     pub splash_animation: Option<bool>,
     pub scrollbar: Option<bool>,
     pub inline_images: Option<bool>,
+    pub mermaid_theme: Option<MermaidTheme>,
     pub notifications: Option<NotificationMethod>,
     pub program_status: Option<bool>,
     pub flash_duration_ms: Option<u64>,
@@ -981,6 +982,17 @@ pub enum NotificationMethod {
     Bell,
     Notify,
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MermaidTheme {
+    #[default]
+    Default,
+    Base,
+    Dark,
+    Forest,
+    Neutral,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1508,6 +1520,14 @@ pub struct UiConfig {
     pub inline_images: bool,
 
     #[config(
+        default = MermaidTheme::Default,
+        ty = "string",
+        default_doc = "default",
+        desc = "Theme for inline Mermaid diagrams on graphics terminals: default, base, dark, forest, or neutral"
+    )]
+    pub mermaid_theme: MermaidTheme,
+
+    #[config(
         default = NotificationMethod::Auto,
         ty = "string",
         default_doc = "auto",
@@ -1611,6 +1631,7 @@ impl UiConfig {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
+            mermaid_theme: f.mermaid_theme.unwrap_or_default(),
             notifications: f.notifications.unwrap_or_default(),
             program_status: f.program_status.unwrap_or(true),
             flash_duration_ms: f.flash_duration_ms.unwrap_or(DEFAULT_FLASH_DURATION_MS),
@@ -3557,6 +3578,24 @@ mod tests {
     fn notifications_reject_unknown_value() {
         let result: Result<RawConfig, _> = toml::from_str("[ui]\nnotifications = \"desktop\"\n");
         assert!(result.is_err());
+    }
+
+    #[test_case("default", MermaidTheme::Default ; "default")]
+    #[test_case("base", MermaidTheme::Base ; "base")]
+    #[test_case("dark", MermaidTheme::Dark ; "dark")]
+    #[test_case("forest", MermaidTheme::Forest ; "forest")]
+    #[test_case("neutral", MermaidTheme::Neutral ; "neutral")]
+    fn mermaid_theme_deserializes(value: &str, expected: MermaidTheme) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[ui]\nmermaid_theme = \"{value}\"\n")).unwrap();
+        assert_eq!(raw.into_config(&[]).unwrap().ui.mermaid_theme, expected);
+    }
+
+    #[test]
+    fn mermaid_theme_defaults_and_rejects_unknown() {
+        let config = RawConfig::default().into_config(&[]).unwrap();
+        assert_eq!(config.ui.mermaid_theme, MermaidTheme::Default);
+        assert!(toml::from_str::<RawConfig>("[ui]\nmermaid_theme = \"neon\"\n").is_err());
     }
 
     #[test_case("theme = \"dracula\"", "dracula", "dracula", false ; "name_is_both")]

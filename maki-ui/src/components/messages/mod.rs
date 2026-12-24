@@ -37,7 +37,8 @@ use crate::terminal_image::{self, InlineImage};
 use crate::theme;
 use crate::update;
 use crate::wrap::{Measure, split_first_row, total_rows};
-use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
+use maki_config::{ClockFormat, MermaidTheme, ThinkingLines, ToolOutputLines, UiConfig};
+use maki_markdown::DiagramLang;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -140,6 +141,7 @@ pub struct MessagesPanel {
     /// [`Self::flush_thinking`].
     live_thinking_expanded: bool,
     clock_format: ClockFormat,
+    mermaid_theme: MermaidTheme,
     /// One re-bake per tool per generation; `snapshot_theme_gen`
     /// only bumps when colors actually land.
     rebake_requested: HashMap<String, u64>,
@@ -200,6 +202,7 @@ impl MessagesPanel {
             thinking_lines: ui_config.thinking_lines,
             live_thinking_expanded: false,
             clock_format: ui_config.clock_format,
+            mermaid_theme: ui_config.mermaid_theme,
             rebake_requested: HashMap::new(),
             prompt_progress: None,
             session_id: None,
@@ -2262,7 +2265,7 @@ impl MessagesPanel {
             let lines = self
                 .image_picker
                 .as_ref()
-                .and_then(|_| svg_lines(text, body, &mut svgs, true))
+                .and_then(|_| svg_lines(text, body, &mut svgs, true, self.mermaid_theme))
                 .unwrap_or_else(|| self.streaming_text.visible_lines(body).to_vec());
             self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame, svgs);
         }
@@ -3143,6 +3146,7 @@ impl MessagesPanel {
                     self.image_picker.as_ref().map(|_| &mut seg.svgs),
                     self.thinking_lines,
                     self.clock_format,
+                    self.mermaid_theme,
                     msg_width,
                     elapsed_ms,
                 );
@@ -3268,6 +3272,7 @@ impl MessagesPanel {
             self.image_picker.as_ref().map(|_| &mut seg.svgs),
             self.thinking_lines,
             self.clock_format,
+            self.mermaid_theme,
             inner_width,
             self.started_at.elapsed().as_millis(),
         );
@@ -3385,6 +3390,7 @@ fn svg_lines(
     body: u16,
     svgs: &mut Vec<SvgPreview>,
     streaming: bool,
+    mermaid_theme: MermaidTheme,
 ) -> Option<Vec<Line<'static>>> {
     if !text.contains("```") {
         svgs.clear();
@@ -3405,20 +3411,22 @@ fn svg_lines(
     let mut offset = 0;
     let mut row = 0u16;
     let mut count = 0;
-    for (range, code) in maki_markdown::streaming_svg_fences(text) {
+    for (range, lang, code) in maki_markdown::streaming_diagram_fences(text) {
         let preview = if let Some(code) = code {
             if code.is_empty() || code.len() > MAX_SVG_BYTES {
                 continue;
             }
-            if !svgs
-                .get(count)
-                .is_some_and(|svg| svg.image.matches_svg(code))
-            {
+            let matches = |svg: &SvgPreview| match lang {
+                DiagramLang::Svg => svg.image.matches_svg(code),
+                DiagramLang::Mermaid => svg.image.matches_mermaid(code, mermaid_theme),
+            };
+            if !svgs.get(count).is_some_and(matches) {
                 svgs.truncate(count);
-                svgs.push(SvgPreview {
-                    image: InlineImage::svg(code),
-                    row: None,
-                });
+                let image = match lang {
+                    DiagramLang::Svg => InlineImage::svg(code),
+                    DiagramLang::Mermaid => InlineImage::mermaid(code, mermaid_theme),
+                };
+                svgs.push(SvgPreview { image, row: None });
             }
             let svg = &mut svgs[count];
             count += 1;
@@ -3482,6 +3490,7 @@ fn message_view(
     svgs: Option<&mut Vec<SvgPreview>>,
     mode: ThinkingLines,
     clock_format: ClockFormat,
+    mermaid_theme: MermaidTheme,
     width: u16,
     elapsed_ms: u128,
 ) -> MessageView {
@@ -3529,7 +3538,7 @@ fn message_view(
     let mut lines = if matches!(msg.role, DisplayRole::Assistant)
         && msg.plan_path.is_none()
         && let Some(svgs) = svgs
-        && let Some(lines) = svg_lines(&msg.text, body, svgs, false)
+        && let Some(lines) = svg_lines(&msg.text, body, svgs, false, mermaid_theme)
     {
         lines
     } else if matches!(msg.role, DisplayRole::Notice)

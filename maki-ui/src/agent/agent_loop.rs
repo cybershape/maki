@@ -26,7 +26,7 @@ use super::run_cancels::RunCancels;
 use super::shared_queue::{self, Compaction, QueueReceiver, QueueRun};
 use crate::terminal_image;
 
-const SVG_HINT: &str = "\n\nThis terminal displays SVG inline. When a UI mockup, diagram, or other visual would help the user, you can include a self-contained SVG directly in your reply in a fenced `svg` code block.";
+const SVG_HINT: &str = "\n\nThis terminal displays SVG inline. When a UI mockup, diagram, or other visual would help the user, you can include a self-contained SVG directly in your reply in a fenced `svg` code block. Mermaid diagrams in a fenced `mermaid` code block are rendered inline as images too.";
 
 fn add_terminal_hints(prompts: &mut ResolvedPrompts, inline_images: bool) {
     if inline_images {
