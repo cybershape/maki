@@ -38,12 +38,13 @@ pub use providers::responses::{
 pub use providers::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth};
 pub use providers::{Timeouts, user_agent};
 pub use providers::{client_builder, with_system_trust};
-
 pub fn warm_catalog() {}
 pub fn refresh_catalog() -> Result<(), AgentError> {
     Ok(())
 }
-pub use tokens::{ContextGauge, estimate_message_tokens, estimate_prompt_tokens};
+pub use tokens::{
+    ContextGauge, estimate_message_tokens, estimate_prompt_tokens, prompt_observation,
+};
 pub use types::{
     AUDIO_PLACEHOLDER, AudioMediaType, AudioSource, CONTEXT_UPDATE_WITHOUT_FACTS, CompactionMark,
     ContentBlock, DEFER_LOADING_KEY, EMPTY_RESPONSE_MARKER, Effort, EffortDialect,
