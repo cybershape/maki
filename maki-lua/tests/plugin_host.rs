@@ -10574,7 +10574,6 @@ fn index_normalizes_relative_and_tilde_paths_via_abspath() {
     );
 }
 
-/// Timers wait for the UI, and a headless host never gets one.
 #[test]
 fn a_timer_fires_on_a_headless_host() {
     let dir = tempfile::tempdir().unwrap();
