@@ -982,16 +982,27 @@ pub(super) fn land(
         carry_len,
         duration,
     } = compacted;
-    let (mut messages, lead, carry_from) = rebuild_history(
+    let old = history.as_slice();
+    let (mut messages, lead) = rebuild_history(
         result.messages,
-        history.as_slice(),
+        old,
         summarized,
-        carry_len,
         config.post_compaction_instructions.as_deref(),
         percent_of(model.context_window, INSTRUCTION_WINDOW_PERCENT),
         author.as_deref(),
         drop_carried,
     );
+    let unanswered_from = old.len().saturating_sub(carry_len);
+    let carry_from = rebuilt_start(
+        &old[unanswered_from..],
+        unanswered_from,
+        drop_carried,
+        &messages,
+        lead,
+    );
+    let since_prompt = history.since_prompt();
+    let prompt_from = old.len().saturating_sub(since_prompt.len());
+    let prompt_start = rebuilt_start(since_prompt, prompt_from, drop_carried, &messages, lead);
     // An unanswered prompt says what to do next better than the generic
     // nudge, so it stands in for it. A layer's own words still go in. A kept
     // tail is no longer carried input, so the resume lands beside it.
@@ -1007,7 +1018,7 @@ pub(super) fn land(
     // is a floor on the size before, and the only number a gauge that has not
     // seen a turn yet can offer.
     let context_size_before = gauge.size().max(input_tokens.unwrap_or(0));
-    history.restart(messages, frame);
+    history.restart(messages, frame, prompt_start);
     // The measurement the gauge holds describes the transcript that was just
     // summarized away, so what is left is all it may count.
     let spine = SpineState::for_model(history.as_slice());
@@ -1609,13 +1620,12 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 
 /// Rebuild the transcript after a compaction: the result, its last message
 /// marked as the head it wrote, then the tail that was not summarized, which
-/// carries no mark. Returns the new list, the length of its head, and where
-/// the input no turn has answered starts. Context updates are
-/// dropped here, as [`History::restart`] would, so the counts hold. A layer
-/// may cut between a tool call and its result. No provider takes that, so
-/// the head is paired before it lands. A tail that opens with an assistant
-/// message gets a synthetic user bridge between it and the head, so the
-/// roles alternate.
+/// carries no mark. Returns the new list and the length of its head. Context
+/// updates are dropped here, as [`History::restart`] would, so the counts
+/// hold. A layer may cut between a tool call and its result. No provider takes
+/// that, so the head is paired before it lands. A tail that opens with an
+/// assistant message gets a synthetic user bridge between it and the head, so
+/// the roles alternate.
 ///
 /// The head carries the first kept message's stamp, not "now". It is followed
 /// by the carried tail, whose stamps predate the summary call that just
@@ -1627,12 +1637,11 @@ fn rebuild_history(
     mut result: Vec<Message>,
     history: &[Message],
     summarized: usize,
-    carry_len: usize,
     post_compaction_instructions: Option<&str>,
     mut instruction_budget: u32,
     author: Option<&str>,
     drop_carried: &[usize],
-) -> (Vec<Message>, usize, usize) {
+) -> (Vec<Message>, usize) {
     let carried_at = history.get(summarized).and_then(|m| m.created_at);
     let stamp = |msg: Message| {
         stamp_new(Message {
@@ -1688,12 +1697,10 @@ fn rebuild_history(
     // starts, and a provider rejects a result whose call is gone. Transient
     // defer nudges are dropped here too, so a consumed warning never lands
     // past the summary.
-    let is_dropped =
-        |index: usize, msg: &Message| msg.is_context_update() || drop_carried.contains(&index);
     let mut carried: Vec<Message> = tail
         .iter()
         .enumerate()
-        .filter(|(offset, msg)| !is_dropped(summarized + offset, msg))
+        .filter(|(offset, msg)| !is_dropped_carried(summarized + offset, msg, drop_carried))
         .map(|(_, msg)| Message {
             compaction: None,
             ..msg.clone()
@@ -1713,21 +1720,31 @@ fn rebuild_history(
         new_history.push(stamp(Message::synthetic(TAIL_BRIDGE.to_owned())));
     }
     let lead = new_history.len();
-    // The kept tail is in front of the model by the next request, so it
-    // leaves the carry. The carried input is not: no turn has answered it yet,
-    // so it stays carried, and it is the last `carry_len` messages of the old
-    // transcript. The count follows the same filter that built the carried
-    // part, so dropped context updates and defer nudges do not shift the
-    // boundary.
-    let unanswered_from = history.len().saturating_sub(carry_len);
-    let unanswered = history[unanswered_from..]
+    new_history.extend(carried);
+    (new_history, lead)
+}
+
+fn is_dropped_carried(index: usize, msg: &Message, drop_carried: &[usize]) -> bool {
+    msg.is_context_update() || drop_carried.contains(&index)
+}
+
+/// Where `tail`, starting at `tail_from` in the old transcript, starts in the
+/// `rebuilt` one. Counted from the end, without the context updates and dropped
+/// carried indices [`rebuild_history`] omits. Never inside the head, even when
+/// part of `tail` was summarized.
+fn rebuilt_start(
+    tail: &[Message],
+    tail_from: usize,
+    drop_carried: &[usize],
+    rebuilt: &[Message],
+    lead: usize,
+) -> usize {
+    let kept = tail
         .iter()
         .enumerate()
-        .filter(|(offset, msg)| !is_dropped(unanswered_from + offset, msg))
+        .filter(|(offset, msg)| !is_dropped_carried(tail_from + offset, msg, drop_carried))
         .count();
-    let carry_from = lead + carried.len().saturating_sub(unanswered);
-    new_history.extend(carried);
-    (new_history, lead, carry_from)
+    rebuilt.len().saturating_sub(kept).max(lead)
 }
 
 /// Reports the summary turn and pairs the question with its answer, text
@@ -2252,12 +2269,9 @@ mod tests {
         };
 
         let result = vec![Message::user(SUMMARY_QUESTION.into()), summary];
-        let (rebuilt, lead, carry_from) =
-            rebuild_history(result, &history, 1, 0, None, 0, None, &[]);
+        let (rebuilt, lead) = rebuild_history(result, &history, 1, None, 0, None, &[]);
         assert_eq!(lead, 2, "a prompt and its summary head the transcript");
         assert_eq!(rebuilt.len(), 2 + 2, "pair + the carried tail");
-        // No carry was asked for, so the carry starts past everything kept.
-        assert_eq!(carry_from, rebuilt.len(), "nothing is carried");
         assert_eq!(
             rebuilt[1].compaction,
             Some(CompactionMark {
@@ -2285,8 +2299,7 @@ mod tests {
     #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)].into(), ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
     fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
         let carried = [Message::user(CARRIED.into())];
-        let (rebuilt, lead, _carry_from) =
-            rebuild_history(result, &carried, 0, 0, None, 0, None, &[]);
+        let (rebuilt, lead) = rebuild_history(result, &carried, 0, None, 0, None, &[]);
 
         let head_end = &rebuilt[lead - 1];
         assert_eq!(head_end.compaction.as_ref().map(|m| m.len), Some(lead));
@@ -2318,8 +2331,8 @@ mod tests {
         ];
         // The cut kept the last two messages, but only the last one is input
         // no turn has answered.
-        let (rebuilt, lead, carry_from) =
-            rebuild_history(result, &history, 1, 1, None, 0, None, &[]);
+        let (rebuilt, lead) = rebuild_history(result, &history, 1, None, 0, None, &[]);
+        let carry_from = rebuilt_start(&history[2..], 2, &[], &rebuilt, lead);
 
         assert_eq!(lead, 2);
         assert_eq!(
@@ -5312,6 +5325,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(archived.messages(), summarized_once);
+    }
+
+    /// The summary, or an older message in the kept tail, must not pass for
+    /// the prompt's answer.
+    #[test_case(7, true ; "kept_tail_reaches_back_past_the_prompt")]
+    #[test_case(0, false ; "prompt_is_summarized_away")]
+    #[tokio::test]
+    async fn compaction_moves_the_prompt_start(keep_recent: u32, kept: bool) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut history = History::new(sized_tail_history());
+        history.start_prompt();
+        history.push(Message::user(KEPT_TEXT.into()));
+        let prompted = history.since_prompt().to_vec();
+        let config = AgentConfig {
+            compaction_keep_recent: keep_recent,
+            ..AgentConfig::default()
+        };
+        summarize_history(&provider, &mut history, 0, None, &config).await;
+
+        assert_eq!(contains_text(history.as_slice(), TAIL_TEXT), kept);
+        let expected = if kept { prompted } else { Vec::new() };
+        assert_eq!(history.since_prompt(), expected);
     }
 
     #[tokio::test]
