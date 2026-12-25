@@ -44,6 +44,9 @@ impl App {
                 self.mouse_paste_rx.push(spawn_read(clipboard::read_text));
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // tmux keeps the release when it lands on another pane, so an
+                // old drag can still be here.
+                self.scrollbar_drag = None;
                 if self.compact_detail.is_open() {
                     let pos = Position::new(event.column, event.row);
                     if !self.compact_detail.contains(pos) {
