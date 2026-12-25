@@ -209,6 +209,9 @@ pub struct Agent<'h> {
     /// A defer over input no turn has answered holds `carry_from` through the
     /// save turn.
     defer_pins: bool,
+    /// Indices of transient defer nudges pushed since `carry_from`, dropped
+    /// from the carried tail if compaction lands before `carry_from` advances.
+    defer_nudges: Vec<usize>,
     mcp: Option<McpSession>,
     config: AgentConfig,
     tool_output_lines: ToolOutputLines,
@@ -272,6 +275,7 @@ impl<'h> Agent<'h> {
             rollback_len: 0,
             carry_from: 0,
             defer_pins: false,
+            defer_nudges: Vec::new(),
             mcp: None,
             reauth: false,
             reauth_attempts: 0,
@@ -1007,6 +1011,7 @@ impl<'h> Agent<'h> {
         // defer over unanswered input holds the carry for this one turn.
         if !mem::take(&mut self.defer_pins) {
             self.carry_from = self.history.len();
+            self.defer_nudges.clear();
         }
 
         if self.handle_queued_command().await? {
@@ -1476,6 +1481,7 @@ impl<'h> Agent<'h> {
             CompactionPlan::Skipped => return Ok(false),
             CompactionPlan::Deferred(text) => {
                 self.defer_pins = self.carry_from < self.history.len();
+                self.defer_nudges.push(self.history.len());
                 let nudge = Message::synthetic(text.clone());
                 self.gauge.append(from_ref(&nudge));
                 self.history.push(nudge);
@@ -1548,6 +1554,7 @@ impl<'h> Agent<'h> {
             &self.config,
             &self.model,
             &self.registry,
+            &self.defer_nudges,
         );
         self.loaded_instructions = self.root_instructions.for_history(self.history.as_slice());
         self.rollback_len = landed.lead;
@@ -1555,6 +1562,7 @@ impl<'h> Agent<'h> {
         // is no longer carried. Only the input no turn has answered is.
         self.carry_from = landed.carry_from;
         self.defer_pins = false;
+        self.defer_nudges.clear();
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
         self.prompt_facts = facts;
@@ -6600,6 +6608,11 @@ mod tests {
         assert!(
             summary_at < prompt_at,
             "the prompt that triggered the defer stays carried past the summary"
+        );
+        assert_eq!(
+            nudges(messages),
+            0,
+            "the expired defer nudge must not be carried past the summary"
         );
         assert!(
             messages

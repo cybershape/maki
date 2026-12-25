@@ -940,6 +940,7 @@ pub(super) fn land(
     config: &AgentConfig,
     model: &Model,
     registry: &ToolRegistry,
+    drop_carried: &[usize],
 ) -> Landed {
     let Compacted {
         chosen:
@@ -964,6 +965,7 @@ pub(super) fn land(
         config.post_compaction_instructions.as_deref(),
         percent_of(model.context_window, INSTRUCTION_WINDOW_PERCENT),
         author.as_deref(),
+        drop_carried,
     );
     // An unanswered prompt says what to do next better than the generic
     // nudge, so it stands in for it. A layer's own words still go in. A kept
@@ -1611,6 +1613,7 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 /// returned. Stamping the head now would run the transcript's clock backwards
 /// at the join, and a timing reader would see a negative gap. The compaction
 /// call's own wall time then falls to the first carried message instead.
+#[allow(clippy::too_many_arguments)]
 fn rebuild_history(
     mut result: Vec<Message>,
     history: &[Message],
@@ -1619,6 +1622,7 @@ fn rebuild_history(
     post_compaction_instructions: Option<&str>,
     mut instruction_budget: u32,
     author: Option<&str>,
+    drop_carried: &[usize],
 ) -> (Vec<Message>, usize, usize) {
     let carried_at = history.get(summarized).and_then(|m| m.created_at);
     let stamp = |msg: Message| {
@@ -1672,11 +1676,16 @@ fn rebuild_history(
     }
     // The carried part gets the same pairing as the head. The seam keeps a
     // tail cut clean, but the carry can begin wherever unanswered input
-    // starts, and a provider rejects a result whose call is gone.
+    // starts, and a provider rejects a result whose call is gone. Transient
+    // defer nudges are dropped here too, so a consumed warning never lands
+    // past the summary.
+    let is_dropped =
+        |index: usize, msg: &Message| msg.is_context_update() || drop_carried.contains(&index);
     let mut carried: Vec<Message> = tail
         .iter()
-        .filter(|m| !m.is_context_update())
-        .map(|msg| Message {
+        .enumerate()
+        .filter(|(offset, msg)| !is_dropped(summarized + offset, msg))
+        .map(|(_, msg)| Message {
             compaction: None,
             ..msg.clone()
         })
@@ -1695,16 +1704,17 @@ fn rebuild_history(
         new_history.push(stamp(Message::synthetic(TAIL_BRIDGE.to_owned())));
     }
     let lead = new_history.len();
-    // The kept tail is in front of the model by the next request, so a later
-    // compaction may summarize it. The carried input is not: no turn has
-    // answered it yet, so it stays carried, and it is the last `carry_len`
-    // messages of the old transcript. The count follows the same filter that
-    // built the carried part, so dropped context updates do not shift the
+    // The kept tail is in front of the model by the next request, so it
+    // leaves the carry. The carried input is not: no turn has answered it yet,
+    // so it stays carried, and it is the last `carry_len` messages of the old
+    // transcript. The count follows the same filter that built the carried
+    // part, so dropped context updates and defer nudges do not shift the
     // boundary.
     let unanswered_from = history.len().saturating_sub(carry_len);
     let unanswered = history[unanswered_from..]
         .iter()
-        .filter(|m| !m.is_context_update())
+        .enumerate()
+        .filter(|(offset, msg)| !is_dropped(unanswered_from + offset, msg))
         .count();
     let carry_from = lead + carried.len().saturating_sub(unanswered);
     new_history.extend(carried);
@@ -1888,6 +1898,7 @@ pub async fn compact(
         config,
         hooks.model,
         hooks.registry,
+        &[],
     )
     .announce(event_tx)?;
     end(DoneReason::Compact, true, gauge.size())
@@ -2166,7 +2177,7 @@ mod tests {
         let summary = || text_response(StopReason::EndTurn).message;
         let budget = estimate_message_tokens(&history[1..2]);
         let (rebuilt, count, _) =
-            rebuild_history(vec![summary()], &history, 3, 0, None, budget, None);
+            rebuild_history(vec![summary()], &history, 3, 0, None, budget, None, &[]);
         assert_eq!(rebuilt.len() - count, 1);
         assert_eq!(
             rebuilt[count - 1].first_text_content(),
@@ -2230,7 +2241,8 @@ mod tests {
         };
 
         let result = vec![Message::user(SUMMARY_QUESTION.into()), summary];
-        let (rebuilt, lead, carry_from) = rebuild_history(result, &history, 1, 0, None, 0, None);
+        let (rebuilt, lead, carry_from) =
+            rebuild_history(result, &history, 1, 0, None, 0, None, &[]);
         assert_eq!(lead, 2, "a prompt and its summary head the transcript");
         assert_eq!(rebuilt.len(), 2 + 2, "pair + the carried tail");
         // No carry was asked for, so the carry starts past everything kept.
@@ -2262,7 +2274,8 @@ mod tests {
     #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)], ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
     fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
         let carried = [Message::user(CARRIED.into())];
-        let (rebuilt, lead, _carry_from) = rebuild_history(result, &carried, 0, 0, None, 0, None);
+        let (rebuilt, lead, _carry_from) =
+            rebuild_history(result, &carried, 0, 0, None, 0, None, &[]);
 
         let head_end = &rebuilt[lead - 1];
         assert_eq!(head_end.compaction.as_ref().map(|m| m.len), Some(lead));
@@ -2293,7 +2306,8 @@ mod tests {
         ];
         // The cut kept the last two messages, but only the last one is input
         // no turn has answered.
-        let (rebuilt, lead, carry_from) = rebuild_history(result, &history, 1, 1, None, 0, None);
+        let (rebuilt, lead, carry_from) =
+            rebuild_history(result, &history, 1, 1, None, 0, None, &[]);
 
         assert_eq!(lead, 2);
         assert_eq!(
@@ -2303,6 +2317,64 @@ mod tests {
         );
         assert_eq!(carry_from, 3, "the carry resumes at the unanswered input");
         assert!(contains_text(&rebuilt[carry_from..], UNANSWERED));
+    }
+
+    const DEFER_NUDGE_TEXT: &str = "Context is nearing the compaction limit.";
+    const SAVE_TURN_TEXT: &str = "saved state";
+
+    #[test_case(&[2], 3, 2, 2, false ; "nudge_between_unanswered_and_save_turn")]
+    #[test_case(&[1], 1, 0, 0, true ; "only_nudge_carried")]
+    fn rebuild_history_drops_deferred_nudges_from_carried_tail(
+        drop_carried: &[usize],
+        carry_len: usize,
+        expected_tail_len: usize,
+        expected_unanswered_len: usize,
+        check_empty_carry: bool,
+    ) {
+        let history = if check_empty_carry {
+            vec![
+                Message::user("summarized".into()),
+                Message::synthetic(DEFER_NUDGE_TEXT.into()),
+            ]
+        } else {
+            vec![
+                Message::user("summarized".into()),
+                Message::user(UNANSWERED.into()),
+                Message::synthetic(DEFER_NUDGE_TEXT.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: SAVE_TURN_TEXT.into(),
+                    }],
+                    ..Default::default()
+                },
+            ]
+        };
+        let result = vec![
+            Message::user(SUMMARY_QUESTION.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "the summary".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+
+        let (rebuilt, lead, carry_from) =
+            rebuild_history(result, &history, 1, carry_len, None, 0, None, drop_carried);
+
+        assert_eq!(lead, 2);
+        assert_eq!(rebuilt.len() - lead, expected_tail_len);
+        assert_eq!(rebuilt.len() - carry_from, expected_unanswered_len);
+        assert!(
+            !contains_text(&rebuilt, DEFER_NUDGE_TEXT),
+            "expired defer nudge must not survive compaction: {rebuilt:?}"
+        );
+        if !check_empty_carry {
+            assert!(contains_text(&rebuilt[carry_from..], UNANSWERED));
+            assert!(contains_text(&rebuilt[carry_from..], SAVE_TURN_TEXT));
+        }
     }
 
     const CONFIG_EXTRA: &str = "Record anything that belongs in plan.md";
@@ -2555,6 +2627,7 @@ mod tests {
             config,
             hooks.model,
             hooks.registry,
+            &[],
         );
         let AgentEvent::CompactionDone { plugin, .. } = landed.done else {
             panic!("{:?}", landed.done);
