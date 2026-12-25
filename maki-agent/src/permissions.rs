@@ -954,10 +954,20 @@ impl PermissionManager {
         ask: Option<&str>,
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
+        let deny_refs: Vec<&str> = scopes.deny_scopes.iter().map(|s| s.as_str()).collect();
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
-        let check = || match ask {
-            Some(_) => self.check_escalated(tool, &scope_refs, plan_path),
-            None => self.check_inner(tool, &scope_refs, scopes.force_prompt, plan_path, session),
+        let check = || {
+            // Only a deny counts here. An allow or a prompt is about one command,
+            // and the answer has to cover the whole line.
+            if let denied @ PermissionCheck::Denied(_) =
+                self.check_inner(tool, &deny_refs, true, plan_path, session)
+            {
+                return denied;
+            }
+            match ask {
+                Some(_) => self.check_escalated(tool, &scope_refs, plan_path),
+                None => self.check_inner(tool, &scope_refs, scopes.force_prompt, plan_path, session),
+            }
         };
         let tool_string = tool.to_string();
         let scope_display = || scopes.scopes.join("; ");
@@ -2739,6 +2749,36 @@ mod tests {
             mgr.check(&ToolKey::native("bash"), "rm -rf /", None),
             PermissionCheck::Denied(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_deny_scope_blocks_under_yolo() {
+        let rule = deny_rule("rm *");
+        let mgr = mgr_with(make_config(vec![rule.clone()]), PathBuf::from("/tmp"));
+        mgr.toggle_yolo();
+        let (event_tx, _events) = unbounded_channel();
+        let scopes = PermissionScopes {
+            deny_scopes: vec!["rm -rf y".to_owned()],
+            ..PermissionScopes::force_prompt("cd x && rm -rf y".to_owned())
+        };
+
+        let err = mgr
+            .enforce(
+                &ToolKey::native(BASH_TOOL),
+                &scopes,
+                None,
+                &EventSender::new(event_tx, 0),
+                None,
+                TAGGED_REQUEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.reason, deny_rule_reason(ORIGIN_CONFIG, &rule));
     }
 
     fn seeded_mgr(yolo: bool) -> PermissionManager {
