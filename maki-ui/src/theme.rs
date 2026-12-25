@@ -8,6 +8,7 @@ use maki_agent::SpanColor;
 use maki_config::ThemePair;
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
+use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 
@@ -1050,6 +1051,17 @@ pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)) as u8
 }
 
+/// Runs on the finished frame, so the theme keeps the real color for `dim_style`
+/// and the splash to fade toward.
+pub(crate) fn clear_background(buf: &mut Buffer) {
+    let background = current().background;
+    for cell in &mut buf.content {
+        if cell.bg == background {
+            cell.bg = Color::Reset;
+        }
+    }
+}
+
 /// A palette color has no numeric value to blend toward the background, so
 /// those themes fall back to the terminal's own dim attribute.
 pub(crate) fn dim_style(style: Style, factor: f32) -> Style {
@@ -1078,6 +1090,7 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
 mod tests {
     use super::*;
     use maki_highlight::UiStyle;
+    use ratatui::layout::Rect;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1641,6 +1654,21 @@ diff_new_line_nr = { fg = "red" }
             expected_syntax_bg,
             "syntax palette must reflect the new theme once generation advances",
         );
+    }
+
+    #[test]
+    fn clear_background_resets_only_the_theme_background() {
+        set(tokyonight());
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 1));
+        buf.content[0].bg = TOKYONIGHT_BG;
+        buf.content[1].bg = DRACULA_BG;
+        buf.content[2].fg = TOKYONIGHT_BG;
+
+        clear_background(&mut buf);
+
+        assert_eq!(buf.content[0].bg, Color::Reset);
+        assert_eq!(buf.content[1].bg, DRACULA_BG);
+        assert_eq!(buf.content[2].fg, TOKYONIGHT_BG);
     }
 
     #[test]
