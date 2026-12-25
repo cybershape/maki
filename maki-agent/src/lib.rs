@@ -33,8 +33,9 @@ pub use agent::{
     Cutter, DisplayItem, History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions,
     ModelSlot, RunContext, RunContextBuilder, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL,
     SharedMessages, SpineState, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
-    close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_instruction_file,
-    is_instruction_path, observation_detail, observation_line, tool_retry_prompt, unbind_thinking,
+    close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_continue_prompt,
+    is_instruction_file, is_instruction_path, observation_detail, observation_line,
+    tool_retry_prompt, unbind_thinking,
 };
 pub use call_scope::{AlreadyMoved, CallGuard, CallScope, MovedTrigger, SessionStub, TaskHome};
 pub use cancel::{CancelHandle, CancelMap, CancelToken, CancelTrigger};

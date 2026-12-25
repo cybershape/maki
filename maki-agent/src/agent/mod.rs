@@ -30,7 +30,8 @@ pub use instructions::{
 #[cfg(test)]
 pub(crate) use run::testing;
 pub use run::{
-    Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model, tool_retry_prompt,
+    Agent, AgentParams, AgentRunParams, ModelSlot, is_continue_prompt, resolve_compaction_model,
+    tool_retry_prompt,
 };
 pub use spine::{
     ActiveScope, ClosedScope, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, SpineState,
