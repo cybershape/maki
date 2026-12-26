@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, FileType, ReadDir};
 use std::io::{
     BufRead, BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom,
@@ -14,6 +14,7 @@ use std::time::UNIX_EPOCH;
 use maki_agent::tools::grep::{GrepParams, GrepResults, grep_count, grep_search};
 use maki_agent::{FileQuery, FileReader, Ranked};
 use maki_lua_macro::{lua_fn, lua_table};
+use memchr::{memchr, memchr_iter, memrchr};
 use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
 use tokio::task::spawn_blocking;
 use tracing::warn;
@@ -214,11 +215,52 @@ fn take_lines(mut reader: impl BufRead, limit: Option<u64>) -> IoResult<String> 
 /// Skips up to `n` lines and returns how many it skipped. A trailing newline
 /// ends the last line instead of starting a new one, so `a\nb\n` has 2 lines.
 fn skip_lines(reader: &mut impl BufRead, n: u64) -> IoResult<u64> {
+    scan_lines(reader, n, |_, _| {}).map(|(lines, _)| lines)
+}
+
+fn scan_lines(
+    reader: &mut impl BufRead,
+    n: u64,
+    mut on_chunk: impl FnMut(u64, u64),
+) -> IoResult<(u64, u64)> {
     let mut skipped = 0;
-    while skipped < n && reader.skip_until(b'\n')? > 0 {
-        skipped += 1;
+    let mut bytes = 0;
+    let mut partial = false;
+    while skipped < n {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok((skipped + u64::from(partial), bytes));
+        }
+        let breaks = memchr_iter(b'\n', buf).count() as u64;
+        let remaining = n - skipped;
+        if breaks >= remaining {
+            let mut newlines = memchr_iter(b'\n', buf);
+            let end = if remaining <= breaks / 2 {
+                newlines.nth(remaining as usize - 1)
+            } else {
+                newlines.nth_back((breaks - remaining) as usize)
+            };
+            if let Some(end) = end {
+                reader.consume(end + 1);
+                return Ok((n, bytes + end as u64 + 1));
+            }
+        }
+        skipped += breaks;
+        if breaks > 0
+            && let Some(last) = memrchr(b'\n', buf)
+        {
+            on_chunk(skipped, bytes + last as u64 + 1);
+        }
+        let len = buf.len();
+        bytes += len as u64;
+        partial = buf.last() != Some(&b'\n');
+        reader.consume(len);
     }
-    Ok(skipped)
+    Ok((skipped, bytes))
 }
 
 #[derive(Clone)]
@@ -279,7 +321,7 @@ impl LineCutter {
     /// Takes `buf` up to and including its first `\n`, and returns how many
     /// bytes it took and the line that `\n` ended.
     pub(crate) fn feed(&mut self, buf: &[u8]) -> IoResult<(usize, Option<Line>)> {
-        let newline = buf.iter().position(|b| *b == b'\n');
+        let newline = memchr(b'\n', buf);
         let rest = newline.map_or(buf, |newline| &buf[..newline]);
         let room = self.keep().saturating_sub(self.kept.len());
         self.kept.extend_from_slice(&rest[..room.min(rest.len())]);
@@ -372,8 +414,8 @@ struct LinePage {
 }
 
 struct PageQuery {
-    /// 1-based, so `0` also starts at the first line.
-    offset: u64,
+    offset: i64,
+    context_before: u64,
     limit: Option<u64>,
     max_line_bytes: Option<u64>,
     /// Reads on past the page to count every line in the file.
@@ -384,6 +426,7 @@ impl Default for PageQuery {
     fn default() -> Self {
         Self {
             offset: 1,
+            context_before: 0,
             limit: None,
             max_line_bytes: None,
             count: true,
@@ -398,6 +441,7 @@ impl PageQuery {
         };
         Ok(Self {
             offset: opts.opt("offset")?.unwrap_or(1),
+            context_before: opts.opt("context_before")?.unwrap_or(0),
             limit: opts.opt::<u64>("limit")?.filter(|l| *l > 0),
             max_line_bytes: opts.opt_nonzero("max_line_bytes")?,
             count: opts.opt_bool("count").unwrap_or(true),
@@ -405,19 +449,68 @@ impl PageQuery {
     }
 }
 
-/// Returns the page and, when the query counts, the total lines in the file.
-/// Both come from one pass, so they always agree even on a log that grows
-/// while we read it. Only the page itself is ever held in memory.
-fn read_line_page(mut reader: impl BufRead, query: &PageQuery) -> IoResult<LinePage> {
-    let skipped = skip_lines(&mut reader, query.offset.saturating_sub(1))?;
+struct TailWindow {
+    skipped: u64,
+    total: u64,
+    bytes: u64,
+}
+
+fn locate_tail(reader: &mut (impl BufRead + Seek), lines: u64) -> IoResult<TailWindow> {
+    let mut checkpoints = VecDeque::new();
+    let mut anchor = (0, 0);
+    let (total, bytes) = scan_lines(reader, u64::MAX, |completed, position| {
+        checkpoints.push_back((completed, position));
+        while let Some(next) =
+            checkpoints.pop_front_if(|(line, _)| *line <= completed.saturating_sub(lines))
+        {
+            anchor = next;
+        }
+    })?;
+    let (skipped, position) = anchor;
+    reader.seek(SeekFrom::Start(position))?;
+    Ok(TailWindow {
+        skipped,
+        total,
+        bytes: bytes - position,
+    })
+}
+
+fn read_line_page(mut reader: impl BufRead + Seek, query: &PageQuery) -> IoResult<LinePage> {
+    if query.offset >= 0 {
+        return read_page_from(reader, query, None);
+    }
+    let lines = query
+        .offset
+        .unsigned_abs()
+        .saturating_add(query.context_before);
+    let window = locate_tail(&mut reader, lines)?;
+    read_page_from(reader.take(window.bytes), query, Some(window))
+}
+
+fn read_page_from(
+    mut reader: impl BufRead,
+    query: &PageQuery,
+    tail: Option<TailWindow>,
+) -> IoResult<LinePage> {
+    let (base, start) = match &tail {
+        Some(window) => (
+            window.skipped,
+            window.total.saturating_sub(query.offset.unsigned_abs()),
+        ),
+        None => (0, (query.offset as u64).saturating_sub(1)),
+    };
+    let context = start.min(query.context_before);
+    let skipped = base + skip_lines(&mut reader, start - context - base)?;
+    let limit = query.limit.map(|limit| limit.saturating_add(context));
+    let max_line_bytes = query.max_line_bytes;
     let mut lines = Vec::new();
     let mut cut = Vec::new();
     let mut bytes = 0;
-    while query.limit.is_none_or(|l| (lines.len() as u64) < l)
+    while limit.is_none_or(|l| (lines.len() as u64) < l)
         && let Some(Line {
             text: line,
             bytes: full_bytes,
-        }) = next_line(&mut reader, query.max_line_bytes, false)?
+        }) = next_line(&mut reader, max_line_bytes, false)?
     {
         // A line costs its `String` here and a string and a table slot in Lua,
         // so even a file of empty lines has to run into the limit.
@@ -426,20 +519,17 @@ fn read_line_page(mut reader: impl BufRead, query: &PageQuery) -> IoResult<LineP
             return Err(too_large());
         }
         lines.push(line);
-        if query
-            .max_line_bytes
-            .is_some_and(|max| full_bytes > max.min(MAX_READ_BYTES))
-        {
+        if max_line_bytes.is_some_and(|max| full_bytes > max.min(MAX_READ_BYTES)) {
             cut.push(CutLine {
                 line: skipped + lines.len() as u64,
                 bytes: full_bytes,
             });
         }
     }
-    let total = if query.count {
-        Some(skipped + lines.len() as u64 + skip_lines(&mut reader, u64::MAX)?)
-    } else {
-        None
+    let total = match tail {
+        _ if !query.count => None,
+        Some(window) => Some(window.total),
+        None => Some(skipped + lines.len() as u64 + skip_lines(&mut reader, u64::MAX)?),
     };
     Ok(LinePage { lines, cut, total })
 }
@@ -533,16 +623,17 @@ async fn read_bytes(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
     Ok((Some(lua.create_buffer(bytes)?), None))
 }
 
-/// Read a page of lines from the file at {path}, holding only that page, and
-/// count every line of the file in the same pass. With `max_line_bytes`, a
-/// file of any size pages fine, even one that is a single huge line.
+/// Read a page of lines from the file at {path}. Forward reads count lines
+/// in the same pass. Negative offsets count first and seek back to the page.
+/// `max_line_bytes` bounds the text kept from each line, even for files
+/// that consist of one long line.
 /// Lines come without their `\n` or `\r\n`, and a trailing newline does not
 /// start a new line: `a\nb\n` has 2 lines.
 /// Returns nil plus an error message if the page is over 64 MiB or not valid
 /// UTF-8.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
-/// @param opts table? `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
+/// @param opts table? `offset` is the 1-based line to start at (default 1). Negative values count from the end (`-1` for the last line). `context_before` prepends up to this many lines before `offset`. `limit` caps lines starting at `offset`, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` leaves `total` nil and stops forward reads after the page.
 /// @return (table?, string?) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message. `cut` has a `{ line, bytes }` entry for each line `max_line_bytes` cut: its 1-based line number in the file and its length in bytes before the cut.
 /// @example
 /// local page, err = maki.fs.read_lines("server.log", { offset = 101, limit = 100, max_line_bytes = 500 })
@@ -1581,7 +1672,7 @@ mod tests {
     use std::fs::OpenOptions;
     #[cfg(unix)]
     use std::io::Write;
-    use std::io::repeat;
+    use std::io::{Cursor, repeat};
     use std::iter;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
@@ -1657,8 +1748,8 @@ mod tests {
     const PAGE_LOG: &str = "l1\nl2\nl3\nl4\nl5\n";
     const PAGE_LOG_LINES: u64 = 5;
 
-    fn small_reader(content: &[u8]) -> BufReader<&[u8]> {
-        BufReader::with_capacity(SMALL_TAIL_CHUNK, content)
+    fn small_reader(content: &[u8]) -> BufReader<Cursor<&[u8]>> {
+        BufReader::with_capacity(SMALL_TAIL_CHUNK, Cursor::new(content))
     }
 
     fn cut_query() -> PageQuery {
@@ -1745,7 +1836,7 @@ mod tests {
     #[test_case(0, Some(1), &["l1"]; "offset_zero_starts_at_the_first_line")]
     #[test_case(4, Some(10), &["l4", "l5"]; "limit_past_the_end")]
     #[test_case(9, Some(1), &[]; "offset_past_the_end")]
-    fn read_line_page_counts_every_line(offset: u64, limit: Option<u64>, expected: &[&str]) {
+    fn read_line_page_counts_every_line(offset: i64, limit: Option<u64>, expected: &[&str]) {
         let query = PageQuery {
             offset,
             limit,
@@ -1755,6 +1846,59 @@ mod tests {
             read_line_page(small_reader(PAGE_LOG.as_bytes()), &query).unwrap();
         assert_eq!(lines, expected);
         assert_eq!(total, Some(PAGE_LOG_LINES));
+    }
+
+    #[test_case(b""; "empty")]
+    #[test_case(b"\n\n\n\n\n\n"; "empty_lines")]
+    #[test_case(b"a\r\nb\r\n12345678\r\nd\r\nlast"; "unterminated")]
+    #[test_case(b"abc\nabc\nabc\nabc\nabcdefg\n"; "chunk_boundary")]
+    fn tail_pages_match_forward_pages(content: &[u8]) {
+        let total = content.split_inclusive(|&b| b == b'\n').count() as i64;
+        for tail in 1..=total + 1 {
+            for context_before in 0..=2 {
+                let mut query = PageQuery {
+                    offset: -tail,
+                    context_before,
+                    limit: Some(2),
+                    ..cut_query()
+                };
+                let actual = read_line_page(small_reader(content), &query).unwrap();
+                query.offset = (total - tail + 1).max(1);
+                let expected = read_line_page(small_reader(content), &query).unwrap();
+                assert_eq!(actual.lines, expected.lines);
+                assert_eq!(actual.cut, expected.cut);
+                assert_eq!(actual.total, Some(total as u64));
+            }
+        }
+    }
+
+    #[test_case(-2; "tail")]
+    #[test_case(4; "forward")]
+    fn page_context_keeps_absolute_cut_numbers(offset: i64) {
+        let query = PageQuery {
+            offset,
+            context_before: 1,
+            limit: Some(1),
+            count: false,
+            ..cut_query()
+        };
+        let page = read_line_page(small_reader(b"1\n2\n3\nabcdef\n5"), &query).unwrap();
+        assert_eq!(page.lines, ["3", "abcde..."]);
+        assert_eq!(page.cut, [CutLine { line: 4, bytes: 6 }]);
+        assert_eq!(page.total, None);
+    }
+
+    #[test]
+    fn tail_index_seeks_near_the_requested_lines() {
+        let content = PAGE_LOG.repeat(SCAN_CHUNK);
+        let mut reader = BufReader::with_capacity(SCAN_CHUNK, Cursor::new(content.as_bytes()));
+        let window = locate_tail(&mut reader, PAGE_LOG_LINES).unwrap();
+        assert_eq!(window.total, SCAN_CHUNK as u64 * PAGE_LOG_LINES);
+        let pos = reader.stream_position().unwrap() as usize;
+        assert_eq!(window.bytes, (content.len() - pos) as u64);
+        assert!(content.len() - pos <= SCAN_CHUNK + PAGE_LOG.len());
+        assert_eq!(content[..pos].lines().count() as u64, window.skipped);
+        assert!(content[..pos].ends_with('\n'));
     }
 
     #[test]
@@ -1836,7 +1980,7 @@ mod tests {
     fn read_line_page_charges_empty_lines_against_the_read_limit() {
         let over_the_limit = MAX_READ_BYTES / size_of::<String>() as u64 + 1;
         let empty_lines = BufReader::new(repeat(b'\n').take(over_the_limit));
-        let err = read_line_page(empty_lines, &PageQuery::default()).unwrap_err();
+        let err = read_page_from(empty_lines, &PageQuery::default(), None).unwrap_err();
         assert_eq!(err.to_string(), READ_LIMIT_ERROR);
     }
 
@@ -1844,7 +1988,8 @@ mod tests {
     fn read_line_page_cuts_a_line_bigger_than_the_read_limit() {
         let huge_line = || BufReader::new(repeat(b'x').take(MAX_READ_BYTES * 2));
 
-        let LinePage { lines, cut, total } = read_line_page(huge_line(), &cut_query()).unwrap();
+        let LinePage { lines, cut, total } =
+            read_page_from(huge_line(), &cut_query(), None).unwrap();
         assert_eq!(lines, ["x".repeat(CUT as usize) + LINE_CUT_MARKER]);
         assert_eq!(
             cut,
@@ -1855,7 +2000,7 @@ mod tests {
         );
         assert_eq!(total, Some(1));
 
-        let err = read_line_page(huge_line(), &PageQuery::default()).unwrap_err();
+        let err = read_page_from(huge_line(), &PageQuery::default(), None).unwrap_err();
         assert_eq!(err.to_string(), READ_LIMIT_ERROR);
     }
     // Sparse files keep these oversized-file tests cheap on Unix filesystems.

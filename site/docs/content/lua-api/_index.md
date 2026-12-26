@@ -3250,9 +3250,10 @@ local header = maki.fs.read_bytes("image.png", { len = 8 })
 maki.fs.read_lines({path}, {opts?})
 ```
 
-Read a page of lines from the file at {path}, holding only that page, and
-count every line of the file in the same pass. With `max_line_bytes`, a
-file of any size pages fine, even one that is a single huge line.
+Read a page of lines from the file at {path}. Forward reads count lines
+in the same pass. Negative offsets count first and seek back to the page.
+`max_line_bytes` bounds the text kept from each line, even for files
+that consist of one long line.
 Lines come without their `\n` or `\r\n`, and a trailing newline does not
 start a new line: `a\nb\n` has 2 lines.
 Returns nil plus an error message if the page is over 64 MiB or not valid
@@ -3263,7 +3264,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
-- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). Negative values count from the end (`-1` for the last line). `context_before` prepends up to this many lines before `offset`. `limit` caps lines starting at `offset`, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` leaves `total` nil and stops forward reads after the page.
 
 **Returns:** (`table?`, `string?`) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message. `cut` has a `{ line, bytes }` entry for each line `max_line_bytes` cut: its 1-based line number in the file and its length in bytes before the cut.
 

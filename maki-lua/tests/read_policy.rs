@@ -81,6 +81,44 @@ fn read_accepts_a_path_relative_to_the_working_directory() {
     assert!(out.contains(&format!("1: {}", manifest.lines().next().unwrap())));
 }
 
+#[test_case::test_case(false ; "compact")]
+#[test_case::test_case(true ; "full")]
+fn negative_offset_keeps_first_line_validation(full: bool) {
+    const INVALID_TEXT: &str = "read error: non-utf8 content; use read_bytes";
+    let (reg, _host) = setup("");
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("log.txt");
+    fs::write(
+        &file,
+        [b"bad\xff\n".as_slice(), &b"good\n".repeat(300)].concat(),
+    )
+    .unwrap();
+    let err = exec_read(&reg, &file, -1, 1, |ctx| {
+        if full {
+            ctx.output_mode = ToolOutputMode::Full;
+        }
+    });
+    assert_eq!(err.as_deref().map_err(String::as_str), Err(INVALID_TEXT));
+}
+
+#[test]
+fn paged_reads_recount_same_size_edits() {
+    let (reg, _host) = setup("");
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("log.txt");
+    fs::write(&file, "a\nb\nc").unwrap();
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    assert_eq!(exec_read(&reg, &file, -1, 1, |_| {}).unwrap(), "3: c");
+    fs::write(&file, "abc\nd").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(exec_read(&reg, &file, -1, 1, |_| {}).unwrap(), "2: d");
+}
+
 #[test]
 fn small_file_reads_completely_without_elision() {
     let (reg, _host) = setup("");

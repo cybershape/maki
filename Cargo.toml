@@ -157,6 +157,7 @@ strum = { version = "0.28", features = ["derive"] }
 htmd = "0.7"
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+memchr = "2"
 globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"

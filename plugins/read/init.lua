@@ -75,23 +75,18 @@ local function apply_highlights(view, lines, ext, prefix)
   view:flush()
 end
 
--- We also read some lines above `start`, so the highlighter knows when the
--- window opens inside a block comment or a string. Everything comes from one
--- `read_lines` call, so the window, its context and the total always agree.
--- Lines arrive already cut to `max_line_bytes`, so even a huge file or line
--- never fills the Lua heap that all plugins share.
-local function read_window(path, start, limit, count, ctx, max_line_bytes)
-  local first = math.max(start - HIGHLIGHT_CONTEXT_LINES, 1)
-  local context_len = start - first
+local function read_window(path, offset, limit, max_line_bytes)
   local page, err = maki.fs.read_lines(path, {
-    offset = first,
-    limit = limit and context_len + limit,
-    max_line_bytes = max_line_bytes or output_limits.line_bytes(opts, ctx),
-    count = count,
+    offset = offset,
+    context_before = HIGHLIGHT_CONTEXT_LINES,
+    limit = limit,
+    max_line_bytes = max_line_bytes,
   })
   if not page then
     return nil, err
   end
+  local start = math.max(offset < 0 and page.total + offset + 1 or offset, 1)
+  local context_len = math.min(start - 1, HIGHLIGHT_CONTEXT_LINES)
   local lines = page.lines
   local cut = {}
   for _, entry in ipairs(page.cut) do
@@ -100,6 +95,7 @@ local function read_window(path, start, limit, count, ctx, max_line_bytes)
     end
   end
   return {
+    start = start,
     lines = table.move(lines, context_len + 1, #lines, 1, {}),
     cut = cut,
     total = page.total,
@@ -156,23 +152,6 @@ local function build_file_view(lines, start_line, total_lines, path, ctx, prefix
     trigger_highlight()
   end
   return buf
-end
-
--- A negative offset counts back from the last line, so the file is counted
--- first. One past the start of the file still means line 1, like `tail`.
-local function first_line(path, offset, ctx)
-  offset = math.floor(offset)
-  if offset >= 0 then
-    return math.max(offset, 1)
-  end
-  local page, err = maki.fs.read_lines(path, {
-    limit = 1,
-    max_line_bytes = output_limits.line_bytes(opts, ctx),
-  })
-  if not page then
-    return nil, err
-  end
-  return math.max(page.total + offset + 1, 1)
 end
 
 local function format_warning_header(path, total_lines, limit, start, shown)
@@ -256,10 +235,20 @@ local function maybe_load_instructions(path, ctx)
   end
 end
 
-local function read_file(path, offset, limit, ctx)
-  local start, start_err = first_line(path, offset, ctx)
-  if not start then
-    return { llm_output = "read error: " .. tostring(start_err), is_error = true }
+local function read_file(path, offset, limit, ctx, meta)
+  offset = math.floor(offset)
+  if offset < 0 then
+    local head, err = maki.fs.read_lines(path, {
+      limit = 1,
+      count = not meta.is_file or meta.size == 0,
+      max_line_bytes = output_limits.line_bytes(opts, ctx),
+    })
+    if not head then
+      return { llm_output = "read error: " .. tostring(err), is_error = true }
+    end
+    if head.total then
+      offset = math.max(head.total + offset + 1, 1)
+    end
   end
   local max_output_lines, max_output_bytes = output_limits.resolve(opts, ctx)
   local max_lines = limit > 0 and limit or nil
@@ -281,11 +270,11 @@ local function read_file(path, offset, limit, ctx)
     alone_gets_more = false
   end
 
-  local window, err = read_window(path, start, max_lines, true, ctx, max_line_bytes)
+  local window, err = read_window(path, offset, max_lines, max_line_bytes)
   if not window then
     return { llm_output = "read error: " .. tostring(err), is_error = true }
   end
-  local lines, total_lines = window.lines, window.total
+  local start, lines, total_lines = window.start, window.lines, window.total
 
   ctx:record_read(path)
 
@@ -635,8 +624,15 @@ maki.api.register_tool({
     -- come from the file as it is now, and a file edited since the call may
     -- colour the window differently than the live call did. Restore runs on
     -- every load and re-render, so read just those lines and not a whole log.
-    local above = start_line > 1 and read_window(path, start_line, 0, false, ctx)
-    return build_file_view(lines, start_line, total_lines, path, ctx, above and above.context)
+    local context_len = math.min(start_line - 1, HIGHLIGHT_CONTEXT_LINES)
+    local above = context_len > 0
+      and maki.fs.read_lines(path, {
+        offset = start_line - context_len,
+        limit = context_len,
+        count = false,
+        max_line_bytes = output_limits.line_bytes(opts, ctx),
+      })
+    return build_file_view(lines, start_line, total_lines, path, ctx, above and table.concat(above.lines, "\n"))
   end,
 
   handler = function(input, ctx)
@@ -676,6 +672,6 @@ maki.api.register_tool({
       end
       return fail("invalid parameter 'limit': required. " .. LIMIT_HINT)
     end
-    return read_file(path, input.offset or 1, input.limit, ctx)
+    return read_file(path, input.offset or 1, input.limit, ctx, meta)
   end,
 })
