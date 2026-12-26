@@ -53,7 +53,7 @@ local JS_DESCRIPTION =
 Use only for tool orchestration, never as a scratchpad or for heavy analysis. No Node.js runtime or npm. Each run starts fresh.
 Await tools with one options object. Only printed or returned output is capped here. Use `console.log`, `print`, `return` or a final expression.
 `await gather(a, b)` runs calls concurrently and preserves order and sibling results. Each failed slot contains `[ERROR] ...`.
-REQUIRED: pass regexes, shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars` (default `{}`). In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
+REQUIRED: pass regexes via `/regex/` literals (flags: `i`, `m`, `s`; escape literal `/` as `\/`) or `vars` (default `{}`), and pass shell commands with quotes/variables, multiline text, and strings with `${...}` or backticks via `vars`. In JSON use `\\` for a backslash; JS strings strip `\(` and turn `\b` into U+0008 (even with String.raw).
 Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and `sleep(ms)`.]]
 local JS_BATCH = "Prefer `batch` for independent calls when you need all results in full."
 local JS_NO_BATCH = "Use `await gather(...)` for independent calls."
@@ -61,9 +61,9 @@ local JS_WORKFLOW_TOOLS_NOTE = "Workflow mode: orchestrate subagents with the li
 local WORKFLOW_OFF_NOTE = "Not callable: %s"
 local JS_MCP =
   [[External libraries are pre-bound globals. Call `await <library>.<fn>({ ... })` directly (no `import`, `require`, or `lib.` prefix). Functions with an output schema return objects/arrays directly (skip `JSON.parse`), others return strings.]]
-local JS_GREP_EXAMPLE = [=[Example (`grep` with `vars`):
+local JS_GREP_EXAMPLE = [=[Example (`grep` with `/regex/` literal or `vars`):
 ```json
-{"vars":{"dir":".","def_pat":"fn render\\(","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: vars.def_pat, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
+{"vars":{"dir":".","caller_pat":"\\brender\\("},"code":"const [defs, callers] = await gather(grep({ pattern: /fn render\\(/, path: vars.dir, glob: '*.rs' }), grep({ pattern: vars.caller_pat, path: vars.dir, glob: '*.rs' })); return [defs, callers];"}
 ```]=]
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
 local JS_IMPORT_HINT =
@@ -75,7 +75,9 @@ local JS_GATHER_BRACKET_HINT =
 local JS_GATHER_UNCLOSED_HINT =
   "\n\nHint: `gather(...)` is missing a closing `)` before the end of the script."
 local JS_REGEX_FLAGS_HINT =
-  "\n\nHint: Invalid regex flags usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Pass the pattern via `vars` (e.g. `vars.pat`) instead."
+  "\n\nHint: Invalid regex flags or an unexpected token after `/regex/` usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Escape literal slashes as `\\/` (e.g. `/foo\\/bar/`), or pass the pattern via `vars`."
+local JS_REGEX_UNCLOSED_HINT =
+  "\n\nHint: A `/regex/` literal was not closed with `/` before the end of the line (check for a mismatched quote). Close it with `/`, or pass the pattern via `vars`."
 local JS_TRIPLE_QUOTE_HINT =
   "\n\nHint: JavaScript does not support Python triple-quoted strings (`'''` or `\"\"\"`). Use backtick template literals (`` `...` ``) or normal quotes for multiline strings."
 local JS_TEMPLATE_INTERP_HINT =
@@ -122,7 +124,7 @@ local GREP_WRAPPER = [[globalThis.grep = (raw => input => {
 })(globalThis.grep);
 ]]
 local GREP_ESCAPE_FOOTER =
-  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns via `vars` (writing backslashes in JSON `vars` arguments as `\\\\`) instead of inline JS strings."
+  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns as a JS `/regex/` literal (e.g. `pattern: /\\bfoo\\(/`, flags: `i`, `m`, `s`; escape literal `/` as `\\/`) or via `vars` (e.g. `vars: { pat: \"\\\\bfoo\\\\(\" }`, `pattern: vars.pat`) instead of inline JS strings."
 local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
 local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"
@@ -292,10 +294,12 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
   local in_template = false
   local prev_sig_byte = nil
   local prev_ident = nil
+  local prev_is_regex_end = false
   local regex_allowed = true
   local saw_newline = false
   local stop_bracket = nil
   local stop_prev_sig = nil
+  local stop_prev_is_regex_end = false
   local stop_in_template_interp = false
   local stop_captured = not stop_pos
   local has_triple_quote = false
@@ -314,6 +318,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
     if not stop_captured and i >= stop_pos then
       stop_bracket = stack[#stack]
       stop_prev_sig = prev_sig_byte
+      stop_prev_is_regex_end = prev_is_regex_end
       stop_in_template_interp = inside_template_interp()
       stop_captured = true
     end
@@ -379,6 +384,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         in_template = false
         prev_sig_byte = 96
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
         i = i + 1
@@ -387,6 +393,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         in_template = false
         prev_sig_byte = 123
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = true
         saw_newline = false
         i = i + 2
@@ -418,12 +425,14 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         if not stop_captured and next_i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = nil
+          stop_prev_is_regex_end = false
           stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         i = next_i
         prev_sig_byte = 47
         prev_ident = nil
+        prev_is_regex_end = true
         regex_allowed = false
         saw_newline = false
       elseif b == 39 or b == 34 then
@@ -439,12 +448,14 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         if not stop_captured and next_i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = nil
+          stop_prev_is_regex_end = false
           stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         i = next_i
         prev_sig_byte = unclosed and nil or b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
       elseif b == 96 then
@@ -457,11 +468,13 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         if not stop_captured and i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = prev_sig_byte
+          stop_prev_is_regex_end = prev_is_regex_end
           stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         prev_ident = nil
         prev_sig_byte = code:byte(i - 1)
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
       elseif is_ident_byte(b) then
@@ -486,11 +499,13 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         if not stop_captured and i > stop_pos then
           stop_bracket = stack[#stack]
           stop_prev_sig = prev_sig_byte
+          stop_prev_is_regex_end = prev_is_regex_end
           stop_in_template_interp = inside_template_interp()
           stop_captured = true
         end
         prev_ident = ident
         prev_sig_byte = code:byte(i - 1)
+        prev_is_regex_end = false
         regex_allowed = prev_ident == "return"
         saw_newline = false
       elseif b == 40 then
@@ -498,6 +513,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         stack[#stack + 1] = { kind = "(", is_gather = prev_ident == "gather", is_call = is_call }
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = true
         saw_newline = false
         i = i + 1
@@ -505,6 +521,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         stack[#stack + 1] = { kind = "[" }
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = true
         saw_newline = false
         i = i + 1
@@ -514,6 +531,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         stack[#stack + 1] = { kind = "{", is_call_options = is_call_options }
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = true
         saw_newline = false
         i = i + 1
@@ -523,6 +541,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         end
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
         i = i + 1
@@ -532,6 +551,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         end
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
         i = i + 1
@@ -545,12 +565,14 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         end
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = false
         saw_newline = false
         i = i + 1
       else
         prev_sig_byte = b
         prev_ident = nil
+        prev_is_regex_end = false
         regex_allowed = REGEX_PREFIX_BYTES[b] == true
         saw_newline = false
         i = i + 1
@@ -561,12 +583,14 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
   if not stop_captured then
     stop_bracket = stack[#stack]
     stop_prev_sig = prev_sig_byte
+    stop_prev_is_regex_end = prev_is_regex_end
     stop_in_template_interp = inside_template_interp()
   end
 
   return {
     top = stop_bracket,
     prev_sig_byte = stop_prev_sig,
+    prev_is_regex_end = stop_prev_is_regex_end,
     in_template_interp = stop_in_template_interp,
     has_triple_quote = has_triple_quote,
     has_statement_import = has_statement_import,
@@ -629,9 +653,20 @@ local function js_syntax_hints(code, err)
   if err:find("invalid regular expression flags", 1, true) then
     return JS_REGEX_FLAGS_HINT
   end
+  if err:find("unexpected line terminator in regexp", 1, true) then
+    return JS_REGEX_UNCLOSED_HINT
+  end
   local lexes = js_syntax_lexes(code, err)
   if not lexes then
     return ""
+  end
+
+  if err:find("Unexpected token", 1, true) then
+    for _, lex in ipairs(lexes) do
+      if lex.prev_is_regex_end and lex.top and lex.top.kind == "{" and lex.top.is_call_options then
+        return JS_REGEX_FLAGS_HINT
+      end
+    end
   end
 
   if err:find("Unexpected token ']'", 1, true) then
@@ -793,15 +828,18 @@ local function js_grep_quote_escape_hint(code, tool_input, call_err)
     if stripped and decoded == target then
       if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
         matched_note =
-          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern via `vars` (e.g. `vars.pat`) instead."
+          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern as a `/regex/` literal (e.g. `/foo\\(/`) or via `vars` (e.g. `vars.pat`)."
       else
         local q = string.char(quote_b)
+        local regex_example = raw:find("/", 1, true) and "a `/regex/` literal (escape `/` as `\\/`)"
+          or ("`/" .. raw .. "/`")
         matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Pass this pattern via `vars` (e.g. `vars.pat`) instead.',
+          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Use %s or `vars.pat` instead.',
           q,
           raw,
           q,
-          decoded
+          decoded,
+          regex_example
         )
       end
     end
@@ -1155,7 +1193,7 @@ local schema = {
     },
     vars = {
       type = "object",
-      description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters, quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
+      description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
     },
     timeout = {
       type = "integer",
@@ -1261,7 +1299,7 @@ local function describe(dctx)
   if callable.grep then
     table.insert(
       parts,
-      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via `vars` (JSON `\\`), and escape literal `()[]{}` with `\`.]]
+      [[For `grep` (Rust regex), pass patterns with escapes or `()[]{}` via JS `/regex/` literals (flags: `i`, `m`, `s`) or `vars`, and escape literal `()[]{}` with `\`.]]
     )
     local params = callable.grep.properties or {}
     if params.pattern and params.path and params.glob then

@@ -446,15 +446,10 @@ fn research_gets_one_runnable_example_without_write_tools(supports_examples: boo
         "{out}"
     );
     let code = input["code"].as_str().unwrap();
-    let def_pat = input["vars"]["def_pat"].as_str().unwrap();
     let caller_pat = input["vars"]["caller_pat"].as_str().unwrap();
     assert!(
-        code.contains("vars.def_pat")
-            && code.contains("vars.caller_pat")
-            && def_pat.contains(r"\(")
-            && caller_pat.contains(r"\b")
-            && caller_pat.contains(r"\("),
-        "inline example should pass both patterns via vars with word boundary and escaped delimiter: {input}"
+        code.contains(r"/fn render\(/") && caller_pat.contains(r"\b") && caller_pat.contains(r"\("),
+        "inline example should demonstrate both /regex/ literal and vars with word boundary and escaped delimiter: {input}"
     );
 }
 
@@ -2628,7 +2623,9 @@ const GATHER_BRACKET_HINT_SUBSTR: &str =
 const GATHER_UNCLOSED_HINT_SUBSTR: &str =
     "`gather(...)` is missing a closing `)` before the end of the script.";
 const REGEX_FLAGS_HINT_SUBSTR: &str =
-    "Pass the pattern via `vars` (e.g. `vars.pat`) instead.";
+    "Invalid regex flags or an unexpected token after `/regex/` usually mean an unescaped `/` inside a `/regex/` literal terminated it early.";
+const REGEX_UNCLOSED_HINT_SUBSTR: &str =
+    "A `/regex/` literal was not closed with `/` before the end of the line";
 const OBJECT_KEY_HINT_SUBSTR: &str = "Never pass bare positional values inside `{ ... }`.";
 
 #[test_case::test_case(
@@ -2666,24 +2663,33 @@ fn gather_unclosed_paren_syntax_hint(code: &str, expect_hint: bool) {
 
 #[test_case::test_case(
     "const p = /ACP session/load/;\nreturn String(p);",
-    true
+    REGEX_FLAGS_HINT_SUBSTR
     ; "unescaped_slash_in_regex_literal"
 )]
 #[test_case::test_case(
+    "return await grep({ path: 'server', pattern: /recordings/:recording_id/(events|files)/, limit: 10 });",
+    REGEX_FLAGS_HINT_SUBSTR
+    ; "unescaped_slash_unexpected_token_in_grep_options"
+)]
+#[test_case::test_case(
+    r"return await grep({ path: 'app', pattern: /expired\(|task_type=', limit: 9 });",
+    REGEX_UNCLOSED_HINT_SUBSTR
+    ; "unclosed_regex_literal_with_mismatched_quote"
+)]
+#[test_case::test_case(
     r"const p = /ACP session\/load/; return String(p);",
-    false
+    ""
     ; "escaped_slash_in_regex_literal_succeeds"
 )]
-fn invalid_regex_flags_syntax_hint(code: &str, expect_hint: bool) {
+fn regex_literal_syntax_hints(code: &str, expect_hint: &str) {
     let res = run_code(code);
-    if !expect_hint && res.is_ok() {
+    if expect_hint.is_empty() && res.is_ok() {
         return;
     }
-    let err = res.expect_err("invalid regex flags must fail");
-    assert_eq!(
-        err.contains(REGEX_FLAGS_HINT_SUBSTR),
-        expect_hint,
-        "unexpected regex flags hint state for {code:?}: {err}"
+    let err = res.expect_err("broken regex literal must fail");
+    assert!(
+        err.contains(expect_hint),
+        "expected hint {expect_hint:?} for {code:?}: {err}"
     );
 }
 
@@ -3292,9 +3298,10 @@ fn nested_grep_js_stripped_delimiter_note_precision(code: &str, expect_note: boo
             .nth(1)
             .expect("expected JS string note");
         assert!(note.contains("vars.pat"), "got: {err}");
+        assert!(note.contains('/'), "expected /regex/ rewrite hint: {err}");
         assert!(
             !note.contains("String.raw`"),
-            "JS quote note must steer to vars rather than String.raw: {err}"
+            "JS quote note must steer to /regex/ or vars rather than String.raw: {err}"
         );
     }
 }
