@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const GUTTER_COLS: u16 = 2;
@@ -113,6 +114,7 @@ pub(super) struct SvgPreview {
 #[derive(Default)]
 pub(super) struct Segment {
     lines: Vec<Line<'static>>,
+    live_lines: Option<Arc<Vec<Line<'static>>>>,
     pub images: Vec<InlineImage>,
     pub svgs: Vec<SvgPreview>,
     pub tool_id: Option<String>,
@@ -172,18 +174,20 @@ impl Segment {
         }
     }
 
+    pub fn live(lines: Arc<Vec<Line<'static>>>) -> Self {
+        Self {
+            live_lines: Some(lines),
+            ..Self::default()
+        }
+    }
+
     pub fn lines(&self) -> &[Line<'static>] {
-        &self.lines
+        self.live_lines.as_deref().unwrap_or(&self.lines)
     }
 
     pub fn set_lines(&mut self, lines: Vec<Line<'static>>) {
         self.lines = lines;
         self.stale = false;
-        self.invalidate_height();
-    }
-
-    pub fn push_line(&mut self, line: Line<'static>) {
-        self.lines.push(line);
         self.invalidate_height();
     }
 
@@ -280,7 +284,7 @@ impl Segment {
         {
             return c.height;
         }
-        let h = wrap::total_rows(&self.lines, self.body_width(width));
+        let h = wrap::total_rows(self.lines(), self.body_width(width));
         self.cached_height.set(Some(CachedHeight {
             at_width: width,
             height: h,
@@ -296,7 +300,7 @@ impl Segment {
     /// A cursor parked on the source line that covers display row `start_row`.
     pub fn rows_from(&self, start_row: u16, width: u16) -> RowWalk<'_> {
         let mut walk = RowWalk {
-            lines: &self.lines,
+            lines: self.lines(),
             measure: wrap::Measure::new(self.body_width(width)),
             next_line: 0,
             row: 0,

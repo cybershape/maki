@@ -1,17 +1,15 @@
-//! A reply grows a few characters per frame and every frame renders it again,
-//! so the markdown parser runs once per appended chunk. These benches stream
-//! whole messages the way the transcript draws them: the reply in full, and
-//! live thinking as its collapsed tail.
-
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use maki_config::DEFAULT_THINKING_LINES;
-use maki_ui::bench_support::LiveMessage;
+use maki_ui::bench_support::{LiveMessage, streaming_panel};
 use maki_ui::text_to_lines;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::style::Style;
 
 const WIDTH: u16 = 100;
+const HEIGHT: u16 = 24;
 const CHUNK_BYTES: usize = 4;
 const SECTIONS: usize = 5;
 const LIST_ITEMS: usize = 150;
@@ -105,17 +103,23 @@ fn long_quote() -> String {
 /// Appends `text` a few bytes at a time and draws after each append.
 fn stream(text: &str, mut live: LiveMessage, draw: fn(&mut LiveMessage) -> usize) -> usize {
     let mut drawn = 0;
+    chunks(text, |chunk| {
+        live.push(chunk);
+        drawn += draw(&mut live);
+    });
+    drawn
+}
+
+fn chunks(text: &str, mut push: impl FnMut(&str)) {
     let mut sent = 0;
     while sent < text.len() {
         let mut end = (sent + CHUNK_BYTES).min(text.len());
         while !text.is_char_boundary(end) {
             end += 1;
         }
-        live.push(&text[sent..end]);
-        drawn += draw(&mut live);
+        push(&text[sent..end]);
         sent = end;
     }
-    drawn
 }
 
 fn draw_reply(live: &mut LiveMessage) -> usize {
@@ -139,6 +143,15 @@ fn bench_streaming(c: &mut Criterion) {
 
     let mut g = c.benchmark_group("streaming");
     g.sample_size(SAMPLES);
+    g.bench_function("panel_message", |b| {
+        b.iter(|| {
+            let mut panel = streaming_panel();
+            let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+            chunks(black_box(&message), |chunk| {
+                terminal.draw(|frame| panel(chunk, frame)).unwrap();
+            });
+        })
+    });
     for (name, text) in [
         ("message", &message),
         ("long_list", &list),

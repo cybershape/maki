@@ -2082,7 +2082,7 @@ impl MessagesPanel {
             .cache
             .segments_mut()
             .get_mut(self.live_start..)
-            .and_then(|live| live.last_mut())
+            .and_then(|live| live.iter_mut().rfind(|seg| !seg.svgs.is_empty()))
             .map(|seg| mem::take(&mut seg.svgs))
             .or_else(|| self.cache.take_svgs(None))
             .unwrap_or_default();
@@ -2307,10 +2307,14 @@ impl MessagesPanel {
                 },
             );
             let drawn_collapsed = collapsed.is_some();
-            let lines =
-                collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(body).to_vec());
+            let seg = if let Some(lines) = collapsed {
+                Segment::with_lines(lines, None)
+            } else {
+                self.streaming_thinking.tick_visible();
+                Segment::live(self.streaming_thinking.shared_lines(body))
+            };
             self.push_live_segment(
-                lines,
+                seg,
                 drawn_collapsed,
                 thinking_style().gutter(),
                 seg_frame,
@@ -2319,42 +2323,32 @@ impl MessagesPanel {
         }
         if !self.streaming_text.is_empty() {
             let text = self.streaming_text.tick_visible();
-            let lines = self
+            let seg = self
                 .image_picker
                 .as_ref()
                 .and_then(|_| svg_lines(text, body, &mut svgs, true, self.mermaid_theme))
-                .unwrap_or_else(|| self.streaming_text.visible_lines(body).to_vec());
-            self.push_live_segment(lines, false, assistant_style().gutter(), seg_frame, svgs);
+                .map_or_else(
+                    || Segment::live(self.streaming_text.shared_lines(body)),
+                    |lines| Segment::with_lines(lines, None),
+                );
+            self.push_live_segment(seg, false, assistant_style().gutter(), seg_frame, svgs);
         }
         // One blank framed row below the content lets an open box float. Live
         // only, so a closed box keeps exactly its flushed rows.
         if seg_frame == SegmentFrame::ScopeBox {
-            match self
-                .cache
-                .segments_mut()
-                .get_mut(self.live_start..)
-                .and_then(<[Segment]>::last_mut)
-            {
-                Some(last) => last.push_line(Line::raw("")),
-                None => {
-                    let mut tail = Segment::with_lines(vec![Line::raw("")], None);
-                    tail.frame = seg_frame;
-                    self.cache.push(tail);
-                }
-            }
+            self.cache.push(Segment::framed_spacer(seg_frame));
         }
     }
 
     fn push_live_segment(
         &mut self,
-        lines: Vec<Line<'static>>,
+        mut seg: Segment,
         collapsed: bool,
         gutter: Span<'static>,
         frame: SegmentFrame,
         svgs: Vec<SvgPreview>,
     ) {
         self.cache.push_spacer_if_needed(frame);
-        let mut seg = Segment::with_lines(lines, None);
         seg.gutter = Some(gutter);
         seg.frame = frame;
         seg.truncation.output = collapsed;

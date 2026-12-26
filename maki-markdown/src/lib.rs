@@ -238,6 +238,61 @@ impl<'a> Iterator for CodeFences<'a> {
     }
 }
 
+pub fn streaming_prefix_len(text: &str) -> usize {
+    let Some(end) = text.rfind('\n') else {
+        return 0;
+    };
+    let complete = &text[..=end];
+    let mut fences = CodeFences {
+        text: complete,
+        pos: 0,
+    };
+    let mut stable = 0;
+    while let Some((base, fence)) = fences.next() {
+        if !fence.closed {
+            return base + fence.before_end;
+        }
+        if complete[..fences.pos].ends_with('\n') {
+            stable = fences.pos;
+        }
+    }
+    let mut math_end: Option<&str> = None;
+    let mut offset = fences.pos;
+    for line in complete[fences.pos..].split_inclusive('\n') {
+        offset += line.len();
+        let trimmed = line.trim();
+        if let Some(end) = math_end {
+            if !trimmed.ends_with(end) {
+                continue;
+            }
+            math_end = None;
+        } else if let Some(end) = multiline_math_end(trimmed) {
+            math_end = Some(end);
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            stable = offset;
+        }
+    }
+    stable
+}
+
+fn multiline_math_end(line: &str) -> Option<&'static str> {
+    if line
+        .strip_prefix("$$")
+        .is_some_and(|rest| !rest.contains("$$"))
+    {
+        Some("$$")
+    } else if line
+        .strip_prefix("\\[")
+        .is_some_and(|rest| !rest.contains("\\]"))
+    {
+        Some("\\]")
+    } else {
+        None
+    }
+}
+
 fn split_normal_blocks(text: &str) -> Vec<Block> {
     let mut lines_with_offsets: Vec<(usize, &str)> = Vec::new();
     let mut offset = 0;
@@ -273,7 +328,7 @@ fn split_normal_blocks(text: &str) -> Vec<Block> {
             continue;
         }
 
-        if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
+        if let Some(delimiter) = multiline_math_end(trimmed) {
             if let Some(ns) = normal_start.take() {
                 let start = lines_with_offsets[ns].0;
                 let end = lines_with_offsets[i].0;
@@ -286,44 +341,7 @@ fn split_normal_blocks(text: &str) -> Vec<Block> {
             let mut closed = false;
             while j < lines_with_offsets.len() {
                 let t = lines_with_offsets[j].1.trim();
-                if t == "$$" || t.ends_with("$$") {
-                    closed = true;
-                    break;
-                }
-                j += 1;
-            }
-            let end_idx = if closed {
-                j
-            } else {
-                lines_with_offsets.len() - 1
-            };
-            let start = lines_with_offsets[i].0;
-            let end = lines_with_offsets[end_idx].0 + lines_with_offsets[end_idx].1.len();
-            blocks.push(Block::Math {
-                source: text[start..end].to_owned(),
-            });
-            i = if closed {
-                j + 1
-            } else {
-                lines_with_offsets.len()
-            };
-            continue;
-        }
-
-        if trimmed == "\\[" || (trimmed.starts_with("\\[") && !trimmed[2..].contains("\\]")) {
-            if let Some(ns) = normal_start.take() {
-                let start = lines_with_offsets[ns].0;
-                let end = lines_with_offsets[i].0;
-                let slice = text[start..end].trim_matches('\n');
-                if !slice.is_empty() {
-                    blocks.push(Block::Lines(lines_to_blocks(slice)));
-                }
-            }
-            let mut j = i + 1;
-            let mut closed = false;
-            while j < lines_with_offsets.len() {
-                let t = lines_with_offsets[j].1.trim();
-                if t == "\\]" || t.ends_with("\\]") {
+                if t.ends_with(delimiter) {
                     closed = true;
                     break;
                 }

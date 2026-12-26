@@ -134,14 +134,21 @@ pub(crate) fn render_tail(
             Some(live) => live.render(text, start, width),
             None => Renderer::new().render(&text[start..], width),
         };
-        let mut lines = paint_semantic(&semantic, "", text_style, Style::default());
-        while lines.last().is_some_and(is_blank) {
-            lines.pop();
+        let end = semantic
+            .iter()
+            .rposition(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()))
+            .map_or(0, |last| last + 1);
+        let hidden = end.saturating_sub(rows);
+        if should_truncate(hidden) {
+            return Some(paint_semantic(
+                &semantic[hidden..end],
+                "",
+                text_style,
+                Style::default(),
+            ));
         }
-        let hidden = lines.len().saturating_sub(rows);
-        let truncates = should_truncate(hidden);
-        if truncates || whole {
-            return truncates.then(|| lines.split_off(hidden));
+        if whole {
+            return None;
         }
         source_lines = source_lines.saturating_mul(2);
     }
@@ -157,10 +164,6 @@ fn tail_start(text: &str, min_lines: usize) -> usize {
     code_block_start(text, newline + 1)
 }
 
-fn is_blank(line: &Line<'_>) -> bool {
-    line.spans.iter().all(|s| s.content.trim().is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +172,10 @@ mod tests {
     const WIDTH: u16 = 24;
     const MANY: usize = 40;
     const CHUNK_BYTES: usize = 7;
+
+    fn is_blank(line: &Line<'_>) -> bool {
+        line.spans.iter().all(|s| s.content.trim().is_empty())
+    }
 
     fn rows_text(lines: &[Line<'_>]) -> Vec<String> {
         lines
@@ -233,6 +240,31 @@ mod tests {
         let expected = Some(rows_text(&full[shown - TAIL_ROWS..shown]));
         assert_eq!(tail_text(&text), expected);
         assert_eq!(streamed_tail_text(&text), expected);
+    }
+
+    #[test]
+    fn moving_tail_matches_fresh_highlighting_across_fences_and_widths() {
+        let text = format!(
+            "{}\n{}\n```python\nvalue = '中文'\n```\n\n{}\n   ",
+            steps(MANY),
+            fenced_code(),
+            steps(MANY)
+        );
+        let mut live = LiveTail::default();
+        let style = Style::default();
+        for (index, (offset, _)) in text.match_indices('\n').enumerate() {
+            let visible = &text[..=offset];
+            let width = if index.is_multiple_of(2) {
+                WIDTH
+            } else {
+                WIDTH * 2
+            };
+            assert_eq!(
+                render_tail(visible, TAIL_ROWS, width, style, Some(&mut live)),
+                render_tail(visible, TAIL_ROWS, width, style, None),
+                "offset {offset}"
+            );
+        }
     }
 
     #[test_case(TAIL_ROWS + MIN_TRUNCATABLE_LINES - 1 => false ; "too_little_hidden")]

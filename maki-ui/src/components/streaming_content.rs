@@ -3,58 +3,48 @@ use crate::components::thinking::{self, LiveTail};
 use crate::markdown::paint_semantic;
 use crate::theme;
 
-use maki_markdown::render::Renderer;
+use maki_markdown::render::{Line as SemanticLine, Renderer, truncate_long_lines_at};
+use maki_markdown::streaming_prefix_len;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 pub(super) const STREAMING_MAX_LINE_BYTES: usize = 5_000;
 
-/// Block-level streaming markdown cache.
-///
-/// Memoizes the rendered line tree under a content-addressed key so
-/// repaints during streaming are free when nothing changed. The key
-/// combines a 64-bit hash of the visible text, its byte length, the
-/// render width, and the theme generation. Length is part of the key
-/// alongside the hash because hashing alone could in principle collide;
-/// requiring both makes accidental reuse on different buffers
-/// astronomically unlikely.
 #[derive(Default)]
 struct StreamingCache {
     key: Option<CacheKey>,
-    lines: Vec<Line<'static>>,
+    lines: Arc<Vec<Line<'static>>>,
+    stable_bytes: usize,
+    stable_lines: usize,
+    trailing_blank: bool,
+    code_lines: usize,
+    code_rows: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
-    hash: u64,
     byte_len: usize,
     width: u16,
     theme_gen: u64,
 }
 
 impl CacheKey {
-    fn for_text(text: &str, width: u16, theme_gen: u64) -> Self {
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
+    fn new(text: &str, width: u16) -> Self {
         Self {
-            hash: hasher.finish(),
             byte_len: text.len(),
             width,
-            theme_gen,
+            theme_gen: theme::generation(),
         }
     }
 }
 
 impl StreamingCache {
     fn invalidate(&mut self) {
-        self.key = None;
-        self.lines.clear();
+        *self = Self::default();
     }
 
-    /// Returns `true` when the cache was repopulated. The caller passes a
-    /// renderer so the highlighter/table-width state persists across calls
-    /// for a stable streamed view.
     fn get_or_update(
         &mut self,
         renderer: &mut Renderer,
@@ -64,13 +54,87 @@ impl StreamingCache {
         prefix_style: Style,
         width: u16,
     ) -> bool {
-        let key = CacheKey::for_text(visible, width, theme::generation());
+        let key = CacheKey::new(visible, width);
         if self.key == Some(key) {
             return false;
         }
-        let text = maki_markdown::render::truncate_long_lines_at(visible, STREAMING_MAX_LINE_BYTES);
-        let semantic = renderer.render(text.as_ref(), width);
-        self.lines = paint_semantic(&semantic, prefix, text_style, prefix_style);
+        if self.key.is_some_and(|old| {
+            old.width != width || old.theme_gen != key.theme_gen || old.byte_len > visible.len()
+        }) {
+            self.invalidate();
+            *renderer = Renderer::streaming();
+        }
+        let new_start = self.key.map_or(0, |old| old.byte_len);
+        let pending = &visible[self.stable_bytes..];
+        if pending.len() > STREAMING_MAX_LINE_BYTES
+            && let Cow::Owned(truncated) = truncate_long_lines_at(pending, STREAMING_MAX_LINE_BYTES)
+        {
+            let text = if self.stable_bytes == 0 {
+                Cow::Owned(truncated)
+            } else {
+                self.invalidate();
+                *renderer = Renderer::streaming();
+                truncate_long_lines_at(visible, STREAMING_MAX_LINE_BYTES)
+            };
+            let semantic = renderer.render(&text, width);
+            self.lines = Arc::new(paint_semantic(&semantic, prefix, text_style, prefix_style));
+            self.key = Some(key);
+            return true;
+        }
+        let cut = if visible[new_start..].contains('\n') {
+            streaming_prefix_len(pending)
+        } else {
+            0
+        };
+        let lines = Arc::make_mut(&mut self.lines);
+        if cut > 0 {
+            self.code_lines = 0;
+            self.code_rows = 0;
+        }
+        lines.truncate(self.stable_lines + self.code_rows);
+        let append = |lines: &mut Vec<Line<'static>>, semantic: &[SemanticLine], gap: bool| {
+            if semantic.is_empty() {
+                return;
+            }
+            if gap && !semantic[0].is_blank() {
+                if lines.is_empty() {
+                    lines.extend(paint_semantic(&[], prefix, text_style, prefix_style));
+                } else {
+                    lines.push(Line::default());
+                }
+            }
+            let label = if lines.is_empty() { prefix } else { "" };
+            lines.extend(paint_semantic(semantic, label, text_style, prefix_style));
+        };
+        let (complete, tail) = pending.split_at(cut);
+        if let Some(body) = complete.strip_suffix('\n') {
+            let (semantic, blank) = renderer.render_with_trailing_blank(body, width);
+            let gap = self.trailing_blank || (self.stable_lines > 0 && complete.starts_with('\n'));
+            append(lines, &semantic, gap);
+            self.trailing_blank = blank || (semantic.is_empty() && gap);
+            self.stable_bytes += cut;
+            self.stable_lines = lines.len();
+            *renderer = Renderer::streaming();
+        }
+        if !tail.is_empty() {
+            if let Some(code) = renderer.render_open_code(tail, width, self.code_lines) {
+                append(lines, &code.lines, false);
+                self.code_lines = code.complete;
+                if self.code_lines > 0 {
+                    self.code_rows = lines.len() - self.stable_lines - code.partial_rows;
+                }
+            } else {
+                lines.truncate(self.stable_lines);
+                self.code_lines = 0;
+                self.code_rows = 0;
+                let semantic = renderer.render(tail, width);
+                let gap = self.trailing_blank || (self.stable_lines > 0 && tail.starts_with('\n'));
+                append(lines, &semantic, gap);
+            }
+        }
+        if lines.is_empty() {
+            lines.extend(paint_semantic(&[], prefix, text_style, prefix_style));
+        }
         self.key = Some(key);
         true
     }
@@ -86,6 +150,7 @@ pub(crate) struct StreamingContent {
     tail: TailCache,
     live_tail: LiveTail,
     renderer: Renderer,
+    newlines: usize,
     prefix: &'static str,
     text_style: Style,
     prefix_style: Style,
@@ -104,6 +169,7 @@ impl StreamingContent {
             tail: None,
             live_tail: LiveTail::default(),
             renderer: Renderer::streaming(),
+            newlines: 0,
             prefix,
             text_style,
             prefix_style,
@@ -111,6 +177,7 @@ impl StreamingContent {
     }
 
     pub fn push(&mut self, text: &str) {
+        self.newlines += text.bytes().filter(|&b| b == b'\n').count();
         self.typewriter.push(text);
     }
 
@@ -120,6 +187,7 @@ impl StreamingContent {
 
     pub fn take_all(&mut self) -> String {
         self.cache.invalidate();
+        self.newlines = 0;
         self.tail = None;
         self.live_tail = LiveTail::default();
         self.renderer = Renderer::streaming();
@@ -132,7 +200,7 @@ impl StreamingContent {
 
     /// Counts everything streamed so far, revealed or not.
     pub fn line_count(&self) -> usize {
-        thinking::line_count(self.typewriter.buffer())
+        self.newlines + usize::from(!self.is_empty())
     }
 
     pub fn is_animating(&self) -> bool {
@@ -144,6 +212,7 @@ impl StreamingContent {
         self.text_style = text_style;
         self.prefix_style = prefix_style;
         self.cache.invalidate();
+        self.renderer = Renderer::streaming();
         self.tail = None;
     }
 
@@ -162,7 +231,12 @@ impl StreamingContent {
         self.typewriter.visible()
     }
 
-    pub fn visible_lines(&mut self, width: u16) -> &[Line<'static>] {
+    pub fn shared_lines(&mut self, width: u16) -> Arc<Vec<Line<'static>>> {
+        self.visible_lines(width);
+        Arc::clone(&self.cache.lines)
+    }
+
+    fn visible_lines(&mut self, width: u16) -> &[Line<'static>] {
         self.cache.get_or_update(
             &mut self.renderer,
             self.typewriter.visible(),
@@ -178,10 +252,7 @@ impl StreamingContent {
     pub fn render_tail(&mut self, rows: usize, width: u16) -> Option<&[Line<'static>]> {
         self.typewriter.tick();
         let visible = self.typewriter.visible();
-        let key = (
-            CacheKey::for_text(visible, width, theme::generation()),
-            rows,
-        );
+        let key = (CacheKey::new(visible, width), rows);
         if self.tail.as_ref().is_none_or(|(cached, _)| *cached != key) {
             let lines = thinking::render_tail(
                 visible,
@@ -202,6 +273,8 @@ impl StreamingContent {
 
     #[cfg(test)]
     pub fn set_buffer(&mut self, text: &str) {
+        self.clear();
+        self.newlines = text.bytes().filter(|&b| b == b'\n').count();
         self.typewriter.set_buffer(text);
     }
 }
@@ -422,19 +495,18 @@ mod tests {
     fn cache_invalidates_on_equal_length_content_change() {
         let style = Style::default();
         let width = 80;
-        let mut cache = StreamingCache::default();
-        let mut renderer = fresh_renderer();
+        let mut stream = StreamingContent::new("", style, style, INSTANT);
 
         let first = "**bold text**";
         let second = "*italic txt*!";
         assert_eq!(first.len(), second.len());
 
-        cache.get_or_update(&mut renderer, first, "", style, style, width);
-        let first_lines = cache_lines_text(&cache);
+        stream.set_buffer(first);
+        let first_lines = lines_text(stream.render_lines(width));
         assert_eq!(first_lines, full_render_lines(first, "", width));
 
-        cache.get_or_update(&mut renderer, second, "", style, style, width);
-        let second_lines = cache_lines_text(&cache);
+        stream.set_buffer(second);
+        let second_lines = lines_text(stream.render_lines(width));
         assert_eq!(second_lines, full_render_lines(second, "", width));
         assert_ne!(
             first_lines, second_lines,
@@ -588,6 +660,102 @@ mod tests {
             .collect();
         assert!(after.iter().any(|l| l.contains("new> ")));
         assert!(!after.iter().any(|l| l.contains("old> ")));
+    }
+
+    #[test_case("\n\n# title\n\n**bold**\n* x\n  - 中\n> quote\n\n> end\n\n" ; "list_and_quote")]
+    #[test_case("intro\n\n```rust\nfn main() {\n\n    /* 中\n    */\n}\n```\n\nnext\n```python\nx = 1" ; "fenced_code")]
+    #[test_case("```rust\nlet words = \"抱歉\";\n\nlet long = \"a very long string to wrap across several rows when the width is small or large\";\n```\nlast" ; "wrapped_open_code")]
+    #[test_case("````rust\n```\nfoo\n````tail\n\n```\n```\nafter" ; "longer_fence_and_inline_suffix")]
+    #[test_case("lead\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n\nlast\nmore" ; "table")]
+    #[test_case("a\n| a |\n| b |\n| - |\n| body |\nother\nnew" ; "late_separator")]
+    #[test_case("$$\nx + y\n\n= z\n$$\ntext\n\\[\n1+2\n\\]\nend" ; "display_math")]
+    #[test_case("#\nplain\n\n#\nend\n\n" ; "empty_heading")]
+    #[test_case("\n\nfirst\n\n\nsecond\n\n#\n\ntext\n---\nlast" ; "blank_lines")]
+    #[test_case("first\r\n\r\nsecond\r\n```txt\r\ncode\r\n```\r\nend" ; "crlf")]
+    fn every_streamed_frame_matches_full_render(text: &str) {
+        let style = Style::default();
+        let prefix = "p> ";
+        for step in [1, CHUNK_BYTES, 19] {
+            let mut stream = StreamingContent::new(prefix, style, style, INSTANT);
+            let mut full = Renderer::streaming();
+            let mut start = 0;
+            while start < text.len() {
+                let end = text.ceil_char_boundary((start + step).min(text.len()));
+                stream.push(&text[start..end]);
+                let visible = &text[..end];
+                let expected =
+                    paint_semantic(&full.render(visible, TEST_WIDTH), prefix, style, style);
+                assert_eq!(
+                    stream.render_lines(TEST_WIDTH),
+                    expected,
+                    "step {step}, {visible:?}"
+                );
+                start = end;
+            }
+            for width in [20, TEST_WIDTH] {
+                let expected = paint_semantic(
+                    &Renderer::streaming().render(text, width),
+                    prefix,
+                    style,
+                    style,
+                );
+                assert_eq!(stream.render_lines(width), expected, "resize {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_reflows_earlier_crlf_and_keeps_utf8_boundaries() {
+        let style = Style::default();
+        let mut stream = StreamingContent::new("", style, style, INSTANT);
+        let long = "中".repeat(STREAMING_MAX_LINE_BYTES / '中'.len_utf8() + 1);
+        for part in ["first\r\n", &long, "\nlast", "\nmore"] {
+            stream.push(part);
+            let expected = text_to_lines(
+                stream.buffer(),
+                "",
+                style,
+                style,
+                TEST_WIDTH,
+                Some(STREAMING_MAX_LINE_BYTES),
+            );
+            assert_eq!(stream.render_lines(TEST_WIDTH), expected);
+        }
+    }
+
+    #[test]
+    fn completed_lines_survive_appends_and_idle_frames() {
+        let style = Style::default();
+        let mut stream = StreamingContent::new("", style, style, INSTANT);
+        stream.push("first line\npartial");
+        let first = stream.shared_lines(TEST_WIDTH);
+        let original = first[0].spans[0].content.as_ptr();
+        assert!(Arc::ptr_eq(&first, &stream.shared_lines(TEST_WIDTH)));
+        drop(first);
+        stream.push(" text\nmore");
+        let next = stream.shared_lines(TEST_WIDTH);
+        assert_eq!(next[0].spans[0].content.as_ptr(), original);
+        assert_eq!(stream.line_count(), 3);
+        assert_eq!(stream.cache.stable_lines, 2);
+    }
+
+    #[test]
+    fn completed_code_rows_are_reused_until_the_fence_closes() {
+        let style = Style::default();
+        let mut stream = StreamingContent::new("", style, style, INSTANT);
+        stream.push("```rust\nlet a = 1;\nlet b");
+        let lines = stream.render_lines(TEST_WIDTH);
+        let original = lines[1].spans[0].content.as_ptr();
+        stream.push(" = 2;\nlet c");
+        assert_eq!(
+            stream.render_lines(TEST_WIDTH)[1].spans[0].content.as_ptr(),
+            original
+        );
+        assert_eq!(stream.cache.code_lines, 2);
+        stream.push(" = 3;\n```\n");
+        stream.render_lines(TEST_WIDTH);
+        assert_eq!(stream.cache.code_lines, 0);
+        assert_eq!(stream.cache.stable_lines, 4);
     }
 
     #[test]

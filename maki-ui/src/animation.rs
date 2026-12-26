@@ -33,9 +33,8 @@ const BACKLOG_WINDOW_MS: u64 = 200;
 
 pub struct Typewriter {
     buffer: String,
-    visible_len: usize,
     visible_byte_offset: usize,
-    anim_target: usize,
+    pending_chars: usize,
     last_tick: Instant,
     carry: f64,
     ms_per_char: u64,
@@ -55,9 +54,8 @@ impl Typewriter {
     pub fn with_speed(ms_per_char: u64) -> Self {
         Self {
             buffer: String::new(),
-            visible_len: 0,
             visible_byte_offset: 0,
-            anim_target: 0,
+            pending_chars: 0,
             last_tick: Instant::now(),
             carry: 0.0,
             ms_per_char,
@@ -68,18 +66,22 @@ impl Typewriter {
         // Once the reveal catches up we stop rendering, so nothing ticks. Without
         // this the next tick would count that whole quiet gap as reveal time and
         // show the new chunk in one go.
-        if !self.is_animating() {
+        if self.ms_per_char > 0 && !self.is_animating() {
             self.last_tick = Instant::now();
             self.carry = 0.0;
         }
         self.buffer.push_str(text);
-        self.anim_target = self.buffer.chars().count();
         if self.ms_per_char == 0 {
-            self.advance_visible(self.anim_target);
+            self.reveal_all();
+        } else {
+            self.pending_chars += text.chars().count();
         }
     }
 
     pub fn tick(&mut self) {
+        if !self.is_animating() {
+            return;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick);
         self.last_tick = now;
@@ -90,16 +92,29 @@ impl Typewriter {
     /// type too slowly. We go by elapsed time instead and keep the leftover
     /// fraction of a char for the next tick.
     fn advance(&mut self, elapsed: Duration) {
-        let backlog = self.anim_target - self.visible_len;
-        if backlog == 0 {
-            return;
-        }
         let base = 1.0 / self.ms_per_char as f64;
-        let catch_up = backlog as f64 / BACKLOG_WINDOW_MS as f64;
+        let catch_up = self.pending_chars as f64 / BACKLOG_WINDOW_MS as f64;
         self.carry += base.max(catch_up) * elapsed.as_secs_f64() * 1_000.0;
         let step = self.carry.floor();
         self.carry -= step;
-        self.advance_visible((self.visible_len + step as usize).min(self.anim_target));
+        let step = step as usize;
+        if step == 0 {
+            return;
+        }
+        if step >= self.pending_chars {
+            self.reveal_all();
+            return;
+        }
+
+        let pending = &self.buffer[self.visible_byte_offset..];
+        if pending.len() == self.pending_chars {
+            self.visible_byte_offset += step;
+        } else {
+            let mut chars = pending.chars();
+            chars.nth(step - 1);
+            self.visible_byte_offset = self.buffer.len() - chars.as_str().len();
+        }
+        self.pending_chars -= step;
     }
 
     pub fn visible(&self) -> &str {
@@ -107,7 +122,7 @@ impl Typewriter {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible_len < self.anim_target
+        self.pending_chars > 0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -120,7 +135,7 @@ impl Typewriter {
 
     pub fn clear(&mut self) {
         self.buffer.clear();
-        self.reset_anim();
+        self.reveal_all();
     }
 
     pub fn ms_per_char(&self) -> u64 {
@@ -128,34 +143,20 @@ impl Typewriter {
     }
 
     pub fn take_all(&mut self) -> String {
-        self.reset_anim();
-        mem::take(&mut self.buffer)
+        let buffer = mem::take(&mut self.buffer);
+        self.reveal_all();
+        buffer
     }
 
     #[cfg(test)]
     pub(crate) fn set_buffer(&mut self, text: &str) {
         self.buffer = text.into();
-        let len = self.buffer.chars().count();
-        self.visible_len = len;
+        self.reveal_all();
+    }
+
+    fn reveal_all(&mut self) {
         self.visible_byte_offset = self.buffer.len();
-        self.anim_target = len;
-    }
-
-    fn reset_anim(&mut self) {
-        self.visible_len = 0;
-        self.visible_byte_offset = 0;
-        self.anim_target = 0;
-    }
-
-    fn advance_visible(&mut self, new_len: usize) {
-        let skip = new_len - self.visible_len;
-        if skip > 0 {
-            self.visible_byte_offset = self.buffer[self.visible_byte_offset..]
-                .char_indices()
-                .nth(skip)
-                .map_or(self.buffer.len(), |(i, _)| self.visible_byte_offset + i);
-        }
-        self.visible_len = new_len;
+        self.pending_chars = 0;
     }
 }
 
@@ -203,6 +204,45 @@ mod tests {
         tw.push("bbb");
         assert_eq!(tw.visible(), "aa");
         assert!(tw.is_animating());
+    }
+
+    #[test]
+    fn unicode_pushes_reveal_one_scalar_per_step() {
+        let mut tw = Typewriter::with_speed(MS_PER_CHAR);
+        let step = Duration::from_millis(MS_PER_CHAR);
+        tw.push("中é");
+        tw.advance(step);
+        tw.push("🦀e");
+        tw.push("\u{301}");
+        assert_eq!(tw.visible(), "中");
+
+        for expected in ["中é", "中é🦀", "中é🦀e", "中é🦀e\u{301}"] {
+            assert!(tw.is_animating());
+            tw.advance(step);
+            assert_eq!(tw.visible(), expected);
+        }
+        assert!(!tw.is_animating());
+    }
+
+    #[test_case(Typewriter::clear, "" ; "clear")]
+    #[test_case(|tw| assert_eq!(tw.take_all(), "中🦀"), "" ; "take_all")]
+    #[test_case(|tw| tw.set_buffer("é"), "é" ; "set_buffer")]
+    fn reset_discards_pending_unicode(reset: fn(&mut Typewriter), prefix: &str) {
+        let mut tw = Typewriter::with_speed(MS_PER_CHAR);
+        let step = Duration::from_millis(MS_PER_CHAR);
+        tw.push("中🦀");
+        tw.advance(step);
+        reset(&mut tw);
+        assert_eq!(tw.visible(), prefix);
+        assert!(!tw.is_animating());
+
+        tw.push("🌍ab");
+        tw.advance(step * 2);
+        assert_eq!(tw.visible(), format!("{prefix}🌍a"));
+        assert!(tw.is_animating());
+        tw.advance(step);
+        assert_eq!(tw.visible(), format!("{prefix}🌍ab"));
+        assert!(!tw.is_animating());
     }
 
     #[test]

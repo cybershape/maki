@@ -15,11 +15,13 @@ use maki_lua::{
 };
 use maki_providers::Model;
 use maki_storage::StateDir;
+use ratatui::Frame;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::OpenSession;
 use crate::app::App;
+use crate::components::messages::MessagesPanel;
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
 use crate::storage_writer::StorageWriter;
@@ -253,6 +255,21 @@ pub fn settle_parse(app: &mut App) {
 /// A reply as the transcript streams it. The typewriter shows each push at
 /// once, so the numbers are the render work alone.
 pub struct LiveMessage(StreamingContent);
+
+pub fn streaming_panel() -> impl FnMut(&str, &mut Frame<'_>) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            typewriter_ms_per_char: INSTANT_REVEAL,
+            inline_images: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    move |chunk, frame| {
+        panel.text_delta(chunk);
+        panel.view(frame, frame.area(), false, false, &[]);
+    }
+}
 
 impl LiveMessage {
     pub fn text() -> Self {

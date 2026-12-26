@@ -171,6 +171,44 @@ impl Renderer {
     }
 
     pub fn render(&mut self, text: &str, width: u16) -> Vec<Line> {
+        self.render_with_trailing_blank(text, width).0
+    }
+
+    pub fn render_open_code(&mut self, text: &str, width: u16, skip: usize) -> Option<CodeTail> {
+        let fence = crate::find_code_fence(text)?;
+        if fence.before_end != 0
+            || fence.closed
+            || fence.lang.eq_ignore_ascii_case("math")
+            || fence.lang.eq_ignore_ascii_case("latex")
+        {
+            return None;
+        }
+        if self.highlighters.is_empty() {
+            self.highlighters.push(CodeHighlighter::new(fence.lang));
+        }
+        let segments = self.highlighters[0].update(fence.code);
+        let partial = !fence.code.is_empty() && !fence.code.ends_with('\n');
+        let complete = segments.len().saturating_sub(usize::from(partial));
+        let mut lines = Vec::new();
+        if skip == 0 && !segments.is_empty() {
+            lines.push(Line::blank());
+        }
+        append_code_lines(
+            &mut lines,
+            segments.get(skip..complete)?.iter().cloned(),
+            width,
+        );
+        let committed = lines.len();
+        append_code_lines(&mut lines, segments[complete..].iter().cloned(), width);
+        let partial_rows = lines.len() - committed;
+        Some(CodeTail {
+            lines,
+            complete,
+            partial_rows,
+        })
+    }
+
+    pub fn render_with_trailing_blank(&mut self, text: &str, width: u16) -> (Vec<Line>, bool) {
         let theme_gen = maki_highlight::theme_generation();
         if theme_gen != self.theme_gen {
             self.highlighters.clear();
@@ -197,9 +235,16 @@ impl Renderer {
 
         state.highlighters.truncate(state.code_idx);
         state.table_col_widths.truncate(state.table_idx);
+        let trailing_blank = lines.last().is_some_and(Line::is_blank);
         finalize_lines(&mut lines);
-        lines
+        (lines, trailing_blank)
     }
+}
+
+pub struct CodeTail {
+    pub lines: Vec<Line>,
+    pub complete: usize,
+    pub partial_rows: usize,
 }
 
 struct RenderCtx {
@@ -220,8 +265,8 @@ impl RenderState<'_> {
     /// pays only for the lines that just arrived. Everyone else renders text
     /// that is already finished, where the shared content cache turns a
     /// re-render at a new width into a lookup.
-    fn code_segments(&mut self, lang: &str, code: &str) -> Vec<Vec<StyledSegment>> {
-        if !self.incremental {
+    fn code_segments(&mut self, lang: &str, code: &str, cached: bool) -> Vec<Vec<StyledSegment>> {
+        if !self.incremental || cached {
             return maki_highlight::highlight_block(lang, code).as_ref().clone();
         }
         self.highlighters[self.code_idx].update(code).to_vec()
@@ -251,6 +296,34 @@ fn coalesce_adjacent_spans(spans: &mut Vec<Span>) {
     spans.truncate(write + 1);
 }
 
+fn append_code_lines(
+    lines: &mut Vec<Line>,
+    segments: impl IntoIterator<Item = Vec<StyledSegment>>,
+    width: u16,
+) {
+    let start = lines.len();
+    for segs in segments {
+        let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
+        for seg in segs {
+            spans.push(Span::new(
+                seg.text,
+                StyleToken::Highlight {
+                    fg: seg.fg,
+                    bold: seg.bold,
+                    italic: seg.italic,
+                    underline: seg.underline,
+                },
+            ));
+        }
+        coalesce_adjacent_spans(&mut spans);
+        lines.push(Line {
+            kind: LineKind::Code,
+            spans,
+        });
+    }
+    wrap_code_lines(lines, start, width);
+}
+
 fn render_block(
     block: &Block,
     lines: &mut Vec<Line>,
@@ -277,28 +350,8 @@ fn render_block(
                     spans: vec![Span::new(row, StyleToken::Text)],
                 }));
             } else {
-                let segments = state.code_segments(lang, code);
-                let start = lines.len();
-                for segs in segments {
-                    let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
-                    for seg in segs {
-                        spans.push(Span::new(
-                            seg.text,
-                            StyleToken::Highlight {
-                                fg: seg.fg,
-                                bold: seg.bold,
-                                italic: seg.italic,
-                                underline: seg.underline,
-                            },
-                        ));
-                    }
-                    coalesce_adjacent_spans(&mut spans);
-                    lines.push(Line {
-                        kind: LineKind::Code,
-                        spans,
-                    });
-                }
-                wrap_code_lines(lines, start, ctx.width);
+                let segments = state.code_segments(lang, code, *closed && ctx.wrap_paragraphs);
+                append_code_lines(lines, segments, ctx.width);
             }
             ensure_blank_line(lines);
             state.code_idx += 1;
