@@ -835,7 +835,7 @@ fn compaction_cut(transcript: &[Message], keep: u32, carry_len: usize) -> usize 
     if recent == transcript.len() && carry == transcript.len() {
         return transcript.len();
     }
-    let spine = SpineState::from_messages(transcript);
+    let spine = SpineState::for_model(transcript);
     for scope in &spine.closed {
         if scope.open_msg_idx < recent && recent <= scope.close_result_msg_idx {
             recent = next_segment(transcript, scope.close_result_msg_idx + 1);
@@ -938,7 +938,7 @@ fn result_budget(
 ) -> Option<u32> {
     let post = normalize(config.post_compaction_instructions.as_deref())
         .map(|text| Message::synthetic(text.to_owned()));
-    let carried = SpineState::from_messages(carried).model_view(carried);
+    let carried = SpineState::for_model(carried).model_view(carried);
     let kept = estimate_prompt_tokens(
         &carried,
         frame.stored.prefix().unwrap_or_default(),
@@ -1010,7 +1010,7 @@ pub(super) fn land(
     history.restart(messages, frame);
     // The measurement the gauge holds describes the transcript that was just
     // summarized away, so what is left is all it may count.
-    let spine = SpineState::from_messages(history.as_slice());
+    let spine = SpineState::for_model(history.as_slice());
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(&spine.model_view(history.as_slice()), system, tools);
     }
@@ -1307,7 +1307,7 @@ impl Summarizer<'_> {
         let mut read = replaced.read(inputs)?;
         let mut prompt = summary_prompt(inputs);
         let spine = if inputs.input.is_none() || inputs.mode == SummaryMode::Fork {
-            SpineState::from_messages(&read)
+            SpineState::for_model(&read)
         } else {
             SpineState::default()
         };
@@ -1387,7 +1387,7 @@ impl Summarizer<'_> {
             return refused("the prompt cache is cold");
         }
         let sent = replaced.history.as_slice().get(..live.messages_len)?;
-        let prefix = SpineState::from_messages(sent).model_view(sent);
+        let prefix = SpineState::for_model(sent).model_view(sent);
         if !messages.starts_with(&prefix) {
             return refused("the folded input changed the last request");
         }
@@ -1855,7 +1855,7 @@ pub async fn compact(
     let plan = if history.is_empty() {
         CompactionPlan::Skipped
     } else {
-        let spine = SpineState::from_messages(history.as_slice());
+        let spine = SpineState::for_model(history.as_slice());
         let open_scope = spine.active_scope(hooks.registry).map(|s| s.goal.as_str());
         steer_compaction(hooks, config, &trigger, false, open_scope).await
     };

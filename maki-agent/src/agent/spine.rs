@@ -77,138 +77,92 @@ pub struct SpineState {
     pub active: Option<ActiveScope>,
 }
 
-struct ScopeResultInfo {
-    msg_idx: usize,
-    is_error: bool,
-    created_at: Option<u64>,
-}
-
 impl SpineState {
     pub fn from_messages(messages: &[Message]) -> Self {
-        let mut results: HashMap<&str, ScopeResultInfo> = HashMap::new();
+        let mut state = Self::for_model(messages);
+        for scope in &mut state.closed {
+            let span = &messages[scope.open_msg_idx..scope.span_end_exclusive];
+            let work_end = scope.span_end_exclusive.min(scope.close_msg_idx + 1);
+            (scope.turn_count, scope.tool_count) =
+                count_scope_work(&messages[scope.open_msg_idx..work_end]);
+            scope.saved_tokens =
+                estimate_saved_tokens(span, &scope.open_call_id, &scope.goal, &scope.outcome);
+        }
+        state
+    }
+
+    pub(super) fn for_model(messages: &[Message]) -> Self {
+        let mut calls = Vec::new();
+        let mut results = HashMap::new();
         for (msg_idx, msg) in messages.iter().enumerate() {
-            if !matches!(msg.role, Role::User) {
-                continue;
-            }
-            for block in &msg.content {
-                if let ContentBlock::ToolResult {
-                    tool_use_id,
-                    is_error,
-                    ..
-                } = block
-                {
-                    results.insert(
-                        tool_use_id.as_str(),
-                        ScopeResultInfo {
-                            msg_idx,
-                            is_error: *is_error,
-                            created_at: msg.created_at,
-                        },
-                    );
+            match msg.role {
+                Role::Assistant => {
+                    for (id, name, input) in msg.tool_uses() {
+                        if let Some(kind) = ScopeToolKind::from_name(name) {
+                            calls.push((msg_idx, id, kind, input));
+                            results.entry(id).or_insert(None);
+                        }
+                    }
                 }
+                Role::User if !results.is_empty() => {
+                    for block in &msg.content {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            is_error,
+                            ..
+                        } = block
+                            && let Some(result) = results.get_mut(tool_use_id.as_str())
+                        {
+                            *result = (!is_error).then_some(msg_idx);
+                        }
+                    }
+                }
+                Role::User => {}
             }
         }
 
-        let mut closed = Vec::new();
-        let mut active: Option<ActiveScope> = None;
-
-        for (msg_idx, msg) in messages.iter().enumerate() {
-            if !matches!(msg.role, Role::Assistant) {
+        let mut state = Self::default();
+        for (msg_idx, call_id, kind, input) in calls {
+            let Some(&Some(result_idx)) = results.get(call_id) else {
+                continue;
+            };
+            if result_idx <= msg_idx {
                 continue;
             }
-            for (call_id, name, input) in msg.tool_uses() {
-                let Some(kind) = ScopeToolKind::from_name(name) else {
+            let started_at = messages[msg_idx].created_at;
+            let completed_at = messages[result_idx].created_at.or(started_at);
+            let next = kind == ScopeToolKind::Next;
+            if kind != ScopeToolKind::Open {
+                let Some(open) = state.active.take() else {
                     continue;
                 };
-                let Some(result) = results.get(call_id) else {
-                    continue;
-                };
-                if result.is_error || result.msg_idx <= msg_idx {
-                    continue;
-                }
-                match kind {
-                    ScopeToolKind::Open => {
-                        if active.is_none() {
-                            active = Some(ActiveScope {
-                                open_msg_idx: msg_idx,
-                                open_call_id: call_id.to_owned(),
-                                goal: string_field(input, GOAL_KEY),
-                                started_at_ms: msg.created_at,
-                                started_by_next: false,
-                            });
-                        }
-                    }
-                    ScopeToolKind::Close => {
-                        if let Some(open) = active.take() {
-                            let span_end_exclusive = (result.msg_idx + 1).min(messages.len());
-                            let outcome = string_field(input, OUTCOME_KEY);
-                            let (turn_count, tool_count) =
-                                count_scope_work(&messages[open.open_msg_idx..=msg_idx]);
-                            let saved_tokens = estimate_saved_tokens(
-                                &messages[open.open_msg_idx..span_end_exclusive],
-                                &open.open_call_id,
-                                &open.goal,
-                                &outcome,
-                            );
-                            closed.push(ClosedScope {
-                                open_msg_idx: open.open_msg_idx,
-                                span_end_exclusive,
-                                close_msg_idx: msg_idx,
-                                close_result_msg_idx: result.msg_idx,
-                                open_call_id: open.open_call_id,
-                                close_call_id: call_id.to_owned(),
-                                goal: open.goal,
-                                outcome,
-                                started_at_ms: open.started_at_ms,
-                                ended_at_ms: result.created_at.or(msg.created_at),
-                                turn_count,
-                                tool_count,
-                                saved_tokens,
-                            });
-                        }
-                    }
-                    ScopeToolKind::Next => {
-                        if let Some(open) = active.take() {
-                            let span_end_exclusive = msg_idx;
-                            let outcome = string_field(input, OUTCOME_KEY);
-                            let next_goal = string_field(input, GOAL_KEY);
-                            let (turn_count, tool_count) =
-                                count_scope_work(&messages[open.open_msg_idx..msg_idx]);
-                            let saved_tokens = estimate_saved_tokens(
-                                &messages[open.open_msg_idx..span_end_exclusive],
-                                &open.open_call_id,
-                                &open.goal,
-                                &outcome,
-                            );
-                            closed.push(ClosedScope {
-                                open_msg_idx: open.open_msg_idx,
-                                span_end_exclusive,
-                                close_msg_idx: msg_idx,
-                                close_result_msg_idx: result.msg_idx,
-                                open_call_id: open.open_call_id,
-                                close_call_id: call_id.to_owned(),
-                                goal: open.goal,
-                                outcome,
-                                started_at_ms: open.started_at_ms,
-                                ended_at_ms: msg.created_at,
-                                turn_count,
-                                tool_count,
-                                saved_tokens,
-                            });
-                            active = Some(ActiveScope {
-                                open_msg_idx: msg_idx,
-                                open_call_id: call_id.to_owned(),
-                                goal: next_goal,
-                                started_at_ms: result.created_at.or(msg.created_at),
-                                started_by_next: true,
-                            });
-                        }
-                    }
-                }
+                state.closed.push(ClosedScope {
+                    open_msg_idx: open.open_msg_idx,
+                    span_end_exclusive: if next { msg_idx } else { result_idx + 1 },
+                    close_msg_idx: msg_idx,
+                    close_result_msg_idx: result_idx,
+                    open_call_id: open.open_call_id,
+                    close_call_id: call_id.to_owned(),
+                    goal: open.goal,
+                    outcome: string_field(input, OUTCOME_KEY),
+                    started_at_ms: open.started_at_ms,
+                    ended_at_ms: if next { started_at } else { completed_at },
+                    turn_count: 0,
+                    tool_count: 0,
+                    saved_tokens: 0,
+                });
+            }
+            if kind != ScopeToolKind::Close && state.active.is_none() {
+                state.active = Some(ActiveScope {
+                    open_msg_idx: msg_idx,
+                    open_call_id: call_id.to_owned(),
+                    goal: string_field(input, GOAL_KEY),
+                    started_at_ms: if next { completed_at } else { started_at },
+                    started_by_next: next,
+                });
             }
         }
-
-        Self { closed, active }
+        state
     }
 
     pub fn active_scope(&self, registry: &ToolRegistry) -> Option<&ActiveScope> {
@@ -476,6 +430,7 @@ mod tests {
         assert_eq!(active.open_msg_idx, 1);
         assert_eq!(active.goal, "run tests");
         assert_eq!(active.started_at_ms, Some(1000));
+        assert!(matches!(state.model_view(&msgs), Cow::Borrowed(_)));
         assert_eq!(state.compile_for_model(&msgs), msgs);
     }
 
@@ -614,8 +569,16 @@ mod tests {
         let active = state.active.as_ref().expect("second scope active");
         assert_eq!(active.goal, "step 2");
         assert!(active.started_by_next);
+        assert_eq!(active.started_at_ms, Some(3001));
+        let closed = &state.closed[0];
+        assert_eq!(closed.ended_at_ms, Some(3000));
+        assert_eq!((closed.turn_count, closed.tool_count), (1, 1));
+        assert!(closed.saved_tokens > 0);
 
         let compiled = state.compile_for_model(&msgs);
+        let request = SpineState::for_model(&msgs);
+        assert_eq!(request.active, state.active);
+        assert_eq!(request.model_view(&msgs).as_ref(), compiled);
         assert_eq!(compiled.len(), 7);
         assert!(compiled[3].content.iter().all(|b| !b.is_thinking()));
         assert_eq!(compiled[5], msgs[7]);

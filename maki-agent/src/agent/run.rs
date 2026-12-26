@@ -31,7 +31,7 @@ use super::spine::SpineState;
 use super::streaming::{
     OutputBudget, StreamError, StreamRequest, StreamedResponse, stream_with_retry,
 };
-use super::tool_dispatch::{self, RecentCalls};
+use super::tool_dispatch::{self, RecentCalls, ToolRound};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -498,10 +498,12 @@ impl<'h> Agent<'h> {
     }
 
     async fn drive(&mut self) -> Result<DoneReason, AgentError> {
-        if let Some((system, tools)) = self.history.request_prefix() {
-            let spine = SpineState::from_messages(self.history.as_slice());
-            let compiled = spine.compile_for_model(self.history.as_slice());
-            self.gauge.seed_if_empty(&compiled, system, tools);
+        if self.gauge.size() == 0
+            && let Some((system, tools)) = self.history.request_prefix()
+        {
+            let messages = self.history.as_slice();
+            let compiled = SpineState::for_model(messages).model_view(messages);
+            self.gauge.reset(&compiled, system, tools);
         }
 
         // Every frontend enters here, so busy time is measured here; a turn
@@ -853,9 +855,8 @@ impl<'h> Agent<'h> {
         }
         self.prepare_request().await?;
         let mut chain = self.history.take_response_chain(&self.model);
-        let spine = SpineState::from_messages(self.history.as_slice());
-        let closed_before = spine.closed.len();
-        let compiled = spine.compile_for_model(self.history.as_slice());
+        let spine = SpineState::for_model(self.history.as_slice());
+        let compiled = spine.model_view(self.history.as_slice());
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
@@ -958,22 +959,17 @@ impl<'h> Agent<'h> {
 
         if has_tools {
             let history_len_before = self.history.len();
-            self.moved_last_round = self.process_tool_calls(response).await?;
-            let spine_after = SpineState::from_messages(self.history.as_slice());
-            if spine_after.closed.len() > closed_before {
-                let compiled_after = spine_after.compile_for_model(self.history.as_slice());
-                if let Some((system, tools)) = self.history.request_prefix() {
-                    self.gauge.recount(&compiled_after, system, tools);
-                    if !compaction::is_overflow(
-                        u64::from(self.gauge.size()),
-                        &self.model,
-                        &self.config,
-                    ) {
-                        self.gauge.clear_defer();
-                    }
-                } else {
-                    self.gauge
-                        .append(&self.history.as_slice()[history_len_before..]);
+            let round = self.process_tool_calls(response, &spine).await?;
+            self.moved_last_round = round.backgrounded;
+            if round.closed_scope
+                && let Some((system, tools)) = self.history.request_prefix()
+            {
+                let messages = self.history.as_slice();
+                let compiled = SpineState::for_model(messages).model_view(messages);
+                self.gauge.recount(&compiled, system, tools);
+                if !compaction::is_overflow(u64::from(self.gauge.size()), &self.model, &self.config)
+                {
+                    self.gauge.clear_defer();
                 }
             } else {
                 self.gauge
@@ -1220,7 +1216,7 @@ impl<'h> Agent<'h> {
     /// blame, our guess was wrong, so we take the blame back and show the
     /// real error.
     fn recover_refused_body(
-        &mut self,
+        &self,
         compiled: &[Message],
         err: AgentError,
     ) -> Result<TurnOutcome, AgentError> {
@@ -1362,16 +1358,26 @@ impl<'h> Agent<'h> {
     }
 
     /// Fails closed: the filter is the frame's, and without one no tool may
-    /// run under some other set. `true` when a call moved to the background.
-    async fn process_tool_calls(&mut self, response: StreamResponse) -> Result<bool, AgentError> {
+    /// run under some other set.
+    async fn process_tool_calls(
+        &mut self,
+        response: StreamResponse,
+        spine: &SpineState,
+    ) -> Result<ToolRound, AgentError> {
         let filter = self
             .history
             .live_frame()
             .map(|live| Arc::clone(live.tools.filter()))
             .ok_or_else(no_frame)?;
         let ctx = self.tool_context(filter);
-        tool_dispatch::process_tool_calls(response, &mut self.recent_calls, self.history, &ctx)
-            .await
+        tool_dispatch::process_tool_calls(
+            response,
+            &mut self.recent_calls,
+            spine,
+            self.history,
+            &ctx,
+        )
+        .await
     }
 
     fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
@@ -1447,7 +1453,7 @@ impl<'h> Agent<'h> {
     async fn compact_now(&mut self, trigger: CompactTrigger) -> Result<bool, AgentError> {
         let requeue = self.mailbox.as_ref().filter(|_| self.task_id.is_none());
         let can_defer = trigger.can_defer(self.gauge, &self.model, requeue);
-        let spine = SpineState::from_messages(self.history.as_slice());
+        let spine = SpineState::for_model(self.history.as_slice());
         let open_scope = spine.active_scope(&self.registry).map(|s| s.goal.as_str());
         let plan = compaction::steer_compaction(
             &self.hooks(),
@@ -4620,7 +4626,7 @@ mod tests {
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
         let err = agent
-            .process_tool_calls(tool_call_response("glob", "t1"))
+            .process_tool_calls(tool_call_response("glob", "t1"), &SpineState::default())
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Config { message } if message == NO_FRAME));
@@ -7640,6 +7646,41 @@ mod tests {
                 .to_string()
                 .contains(crate::SCOPE_CLOSE_TOOL)
         );
+    }
+
+    #[test_case(crate::SCOPE_OPEN_TOOL, crate::SCOPE_CLOSE_TOOL, true ; "close")]
+    #[test_case(crate::SCOPE_OPEN_TOOL, crate::SCOPE_NEXT_TOOL, true ; "advance")]
+    #[test_case(crate::SCOPE_OPEN_TOOL, "bash", false ; "ordinary_tool")]
+    #[test_case("bash", crate::SCOPE_CLOSE_TOOL, false ; "rejected_close")]
+    #[tokio::test]
+    async fn tool_round_recounts_only_after_folding(first: &str, second: &str, folded: bool) {
+        let mut history = History::new(vec![Message::user("inspect".into())]);
+        let provider = MockProvider::new(vec![
+            scope_tool_call("first", first, json!({"goal": "inspect"}), 0),
+            scope_tool_call(
+                "second",
+                second,
+                json!({"outcome": "done", "goal": "verify"}),
+                u64::from(DEFER_GAUGE),
+            ),
+        ]);
+        let (mut agent, _rx) = make_agent(provider, &mut history);
+        agent.registry = scope_mock_registry();
+        agent.turn().await.unwrap();
+        let before = agent.history.len();
+        agent.turn().await.unwrap();
+
+        let messages = agent.history.as_slice();
+        let spine = SpineState::from_messages(messages);
+        assert_eq!(!spine.closed.is_empty(), folded);
+        let mut expected = ContextGauge::restored(DEFER_GAUGE);
+        if folded {
+            let (system, tools) = agent.history.request_prefix().unwrap();
+            expected.reset(&spine.model_view(messages), system, tools);
+        } else {
+            expected.append(&messages[before..]);
+        }
+        assert_eq!(agent.gauge.size(), expected.size());
     }
 
     #[tokio::test]

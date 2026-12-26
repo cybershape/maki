@@ -1481,13 +1481,19 @@ fn scope_guard_error(
     }
 }
 
-/// `true` when one of them moved to the background.
+#[derive(Debug)]
+pub(super) struct ToolRound {
+    pub backgrounded: bool,
+    pub closed_scope: bool,
+}
+
 pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
     recent_calls: &mut RecentCalls,
+    spine: &SpineState,
     history: &mut super::history::History,
     ctx: &ToolContext,
-) -> Result<bool, AgentError> {
+) -> Result<ToolRound, AgentError> {
     let tool_uses: Vec<(String, String, Value, Option<String>)> = response
         .message
         .tool_uses_with_input_errors()
@@ -1502,18 +1508,17 @@ pub(super) async fn process_tool_calls(
         .collect();
 
     let scopes_enabled = ctx.registry.has(SCOPE_CLOSE_TOOL);
-    let spine_before = if scopes_enabled {
-        SpineState::from_messages(history.as_slice())
+    let scope_receipts_before = if scopes_enabled && ctx.mailbox.is_some() {
+        spine.scope_receipts(history.as_slice())
     } else {
-        SpineState::default()
+        Vec::new()
     };
-    let scope_receipts_before = spine_before.scope_receipts(history.as_slice());
     if let Some(mailbox) = &ctx.mailbox {
         mailbox.set_scope_receipts(scope_receipts_before.clone());
     }
     let total_calls = tool_uses.len();
     let in_work_scope = scopes_enabled
-        && (spine_before.has_open_scope()
+        && (spine.has_open_scope()
             || tool_uses.iter().any(|(_, name, _, err)| {
                 err.is_none() && ScopeToolKind::from_name(name) == Some(ScopeToolKind::Open)
             }));
@@ -1540,8 +1545,7 @@ pub(super) async fn process_tool_calls(
                 true,
             ));
         } else if scopes_enabled
-            && let Some(scope_err) =
-                scope_guard_error(&name, &spine_before, total_calls, &mut seen_open)
+            && let Some(scope_err) = scope_guard_error(&name, spine, total_calls, &mut seen_open)
         {
             warn!(tool = %name, reason = scope_err, "scope invariant rejected tool call");
             immediate_errors.push(ToolDoneEvent::new(
@@ -1604,7 +1608,7 @@ pub(super) async fn process_tool_calls(
         })
         .collect();
 
-    let moved = results.iter().any(|done| done.backgrounded);
+    let backgrounded = results.iter().any(|done| done.backgrounded);
     let closed_scope = results.iter().any(|done| {
         !done.is_error && matches!(done.tool.as_ref(), SCOPE_CLOSE_TOOL | SCOPE_NEXT_TOOL)
     });
@@ -1622,7 +1626,10 @@ pub(super) async fn process_tool_calls(
         }
         mailbox.set_scope_receipts(Vec::new());
     }
-    Ok(moved)
+    Ok(ToolRound {
+        backgrounded,
+        closed_scope,
+    })
 }
 
 /// Low-cardinality buckets, because a raw error message would give the
@@ -3194,9 +3201,15 @@ mod tests {
             ));
             Vec::new()
         });
-        process_tool_calls(turn, &mut RecentCalls::new(&[]), &mut history, &ctx)
-            .await
-            .unwrap();
+        process_tool_calls(
+            turn,
+            &mut RecentCalls::new(&[]),
+            &SpineState::for_model(history.as_slice()),
+            &mut history,
+            &ctx,
+        )
+        .await
+        .unwrap();
         let results = &history.as_slice().last().unwrap().content;
         for id in [PROBE_TOOL, TASK_TOOL] {
             assert!(
@@ -3228,6 +3241,7 @@ mod tests {
         process_tool_calls(
             probe_turn(&["first", "second"]),
             &mut RecentCalls::new(&[]),
+            &SpineState::for_model(history.as_slice()),
             &mut history,
             &ctx,
         )
@@ -3916,6 +3930,7 @@ mod tests {
         process_tool_calls(
             probe_turn(ids),
             &mut RecentCalls::new(&[]),
+            &SpineState::default(),
             &mut History::new(Vec::new()),
             &ctx,
         )
@@ -3958,6 +3973,7 @@ mod tests {
         process_tool_calls(
             malformed_response(),
             &mut RecentCalls::new(&[]),
+            &SpineState::default(),
             &mut History::new(Vec::new()),
             &ctx,
         )
@@ -3988,9 +4004,15 @@ mod tests {
         let mut history = History::new(Vec::new());
 
         for attempt in 1..=DOOM_LOOP_THRESHOLD {
-            process_tool_calls(malformed_response(), &mut recent_calls, &mut history, &ctx)
-                .await
-                .unwrap();
+            process_tool_calls(
+                malformed_response(),
+                &mut recent_calls,
+                &SpineState::default(),
+                &mut history,
+                &ctx,
+            )
+            .await
+            .unwrap();
             let text = iter::from_fn(|| rx.try_recv().ok())
                 .find_map(|env| match env.event {
                     AgentEvent::ToolDone(done) => Some(done.output.as_text()),
@@ -4054,6 +4076,7 @@ mod tests {
         process_tool_calls(
             probe_turn(&[SLOW_ID, PANICKING_ID, FAST_ID]),
             &mut RecentCalls::new(&[]),
+            &SpineState::for_model(history.as_slice()),
             &mut history,
             &ctx,
         )
