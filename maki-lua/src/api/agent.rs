@@ -28,7 +28,7 @@ use maki_agent::{
     CallScope, Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
     EventStreamGuard, History, InputSource, McpSession, RunContext, RunContextBuilder, RunLedger,
     RunTotals, SessionControl, SessionEvents, SessionMailbox, SessionStub, SubagentInfo, TaskHome,
-    ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, is_continue_prompt, run_turns,
+    ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, asks_to_go_on, event_stream, run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use maki_providers::model::ModelError;
@@ -2088,7 +2088,7 @@ fn final_answer(messages: &[Message]) -> String {
             ContentBlock::Text { text } => Some(text.as_str()),
             _ => None,
         }));
-        if !newest_first.next().is_some_and(is_continue_prompt) {
+        if !newest_first.next().is_some_and(asks_to_go_on) {
             break;
         }
     }
@@ -4534,6 +4534,12 @@ mod tests {
         response("", StopReason::MaxTokens),
         response("auth.rs, line 7.", StopReason::EndTurn),
     ] ; "with_an_empty_part")]
+    #[test_case(vec![
+        tool_response(FIRST_REPLY),
+        response("The bug is in ", StopReason::MaxTokens),
+        response("", StopReason::EndTurn),
+        response("auth.rs, line 7.", StopReason::EndTurn),
+    ] ; "nudged_after_an_empty_part")]
     #[test_case(vec![
         response("The bug ", StopReason::MaxTokens),
         response("is in ", StopReason::MaxTokens),

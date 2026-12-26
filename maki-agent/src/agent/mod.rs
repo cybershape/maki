@@ -30,7 +30,7 @@ pub use instructions::{
 #[cfg(test)]
 pub(crate) use run::testing;
 pub use run::{
-    Agent, AgentParams, AgentRunParams, ModelSlot, is_continue_prompt, resolve_compaction_model,
+    Agent, AgentParams, AgentRunParams, ModelSlot, asks_to_go_on, resolve_compaction_model,
     tool_retry_prompt,
 };
 pub use spine::{
