@@ -24,6 +24,8 @@ use crate::app::App;
 use crate::components::messages::MessagesPanel;
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
+use crate::components::{DisplayMessage, DisplayRole};
+use crate::repaint::{Cadence, Dirty};
 use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
@@ -255,6 +257,33 @@ pub fn settle_parse(app: &mut App) {
 /// A reply as the transcript streams it. The typewriter shows each push at
 /// once, so the numbers are the render work alone.
 pub struct LiveMessage(StreamingContent);
+
+pub struct HistoryPanel(MessagesPanel);
+
+impl HistoryPanel {
+    pub fn new(count: usize, text: &str) -> Self {
+        let mut panel =
+            MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+        for _ in 0..count {
+            panel.push(DisplayMessage::new(DisplayRole::Assistant, text.to_owned()));
+        }
+        Self(panel)
+    }
+
+    pub fn idle(&mut self) -> bool {
+        let dirty = self.0.tick();
+        let cadence = self.0.cadence();
+        dirty == Dirty::NO && cadence == Cadence::IDLE
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame<'_>, width: u16) {
+        let area = Rect {
+            width,
+            ..frame.area()
+        };
+        self.0.view(frame, area, false, false, &[]);
+    }
+}
 
 pub fn streaming_panel() -> impl FnMut(&str, &mut Frame<'_>) {
     let mut panel = MessagesPanel::new(

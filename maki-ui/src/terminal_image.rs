@@ -216,6 +216,10 @@ impl InlineImage {
         matches!(&self.source, PreviewSource::Raster(old) if Arc::ptr_eq(&old.data, &source.data))
     }
 
+    pub fn pending(&self) -> bool {
+        matches!(self.state, ImageState::Pending { .. })
+    }
+
     pub fn failed(&self) -> bool {
         matches!(self.state, ImageState::Failed)
     }

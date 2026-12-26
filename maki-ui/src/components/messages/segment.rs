@@ -9,7 +9,7 @@ use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -192,8 +192,8 @@ impl Segment {
     }
 
     /// Rows the lines take at `width`, measured at that width whatever
-    /// [`Self::stale`] says. Render, [`super::scroll::Layout`], the scrollbar
-    /// and the copy path all read this one number, so none of them can
+    /// [`Self::stale`] says. Render, [`super::scroll::Layout`] and the
+    /// copy path all read this one number, so none of them can
     /// disagree on how tall a segment is.
     pub fn height(&self, width: u16) -> u16 {
         if self.hidden_by_scope {
@@ -226,6 +226,15 @@ impl Segment {
                     .unwrap_or_else(|| InlineImage::new(source, fallback))
             })
             .collect();
+    }
+
+    fn pending_images(&self) -> bool {
+        self.images.iter().any(InlineImage::pending)
+            || self.svgs.iter().any(|svg| svg.image.pending())
+    }
+
+    fn animated(&self) -> bool {
+        self.gutter_spins || !self.spinner_lines.is_empty() || self.elapsed.is_some()
     }
 
     pub fn poll_images(&mut self) -> Dirty {
@@ -506,22 +515,27 @@ impl<'a> RowWalk<'a> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
+    animated: BTreeSet<usize>,
+    resident_images: BTreeSet<usize>,
+    pending_images: BTreeSet<usize>,
+    row_ends: Vec<u32>,
     msg_count: usize,
     saved_svgs: HashMap<Option<usize>, Vec<SvgPreview>>,
 }
 
 impl SegmentCache {
     pub fn new() -> Self {
-        Self {
-            segments: Vec::new(),
-            msg_count: 0,
-            saved_svgs: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn clear(&mut self) {
+        self.animated.clear();
+        self.resident_images.clear();
+        self.pending_images.clear();
+        self.row_ends.clear();
         for seg in self.segments.drain(..) {
             if !seg.svgs.is_empty() {
                 self.saved_svgs.insert(seg.msg_index, seg.svgs);
@@ -539,11 +553,105 @@ impl SegmentCache {
     }
 
     pub fn push(&mut self, seg: Segment) {
+        let index = self.len();
+        if seg.animated() {
+            self.animated.insert(index);
+        }
+        let has_svg = !seg.svgs.is_empty();
         self.segments.push(seg);
+        if has_svg {
+            self.track_images(index);
+        }
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.segments.truncate(len);
+        if len < self.len() {
+            self.segments.truncate(len);
+            self.row_ends.truncate(len);
+            self.animated.retain(|&i| i < len);
+            self.resident_images.retain(|&i| i < len);
+            self.pending_images.retain(|&i| i < len);
+        }
+    }
+
+    pub fn track_images(&mut self, index: usize) {
+        self.resident_images.insert(index);
+        if self.segments[index].pending_images() {
+            self.pending_images.insert(index);
+        }
+    }
+
+    pub fn poll_images(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        self.pending_images.retain(|&index| {
+            let seg = &mut self.segments[index];
+            if seg.poll_images() == Dirty::YES {
+                self.row_ends.truncate(index);
+                dirty = Dirty::YES;
+            }
+            seg.pending_images()
+        });
+        dirty
+    }
+
+    pub fn release_images_outside(&mut self, keep: Range<usize>) {
+        self.resident_images.retain(|&index| {
+            if keep.contains(&index) && !self.segments[index].hidden_by_scope {
+                return true;
+            }
+            self.segments[index].release_images();
+            self.pending_images.remove(&index);
+            false
+        });
+    }
+
+    pub fn animated(&self) -> impl Iterator<Item = &Segment> {
+        self.animated.iter().map(|&index| &self.segments[index])
+    }
+
+    pub fn update_animations(&mut self, mut update: impl FnMut(&mut Segment)) {
+        for &index in &self.animated {
+            let seg = &mut self.segments[index];
+            update(seg);
+            if seg.cached_height.get().is_none() {
+                self.row_ends.truncate(index);
+            }
+        }
+    }
+
+    pub fn update_tool(
+        &mut self,
+        index: usize,
+        lines: ToolLines,
+        worker: &RenderWorker,
+    ) -> &mut Segment {
+        self.row_ends.truncate(index);
+        let seg = &mut self.segments[index];
+        seg.update_with_reuse(lines, worker, index);
+        if seg.animated() {
+            self.animated.insert(index);
+        } else {
+            self.animated.remove(&index);
+        }
+        seg
+    }
+
+    pub fn scrollbar_rows(&mut self, width: u16, start: usize) -> (u32, u32) {
+        let mut total = self.row_ends.last().copied().unwrap_or_default();
+        for seg in &self.segments[self.row_ends.len()..] {
+            let measured_width = seg
+                .cached_height
+                .get()
+                .filter(|_| seg.stale)
+                .map_or(width, |h| h.at_width);
+            total = total.saturating_add(u32::from(seg.height(measured_width)));
+            self.row_ends.push(total);
+        }
+        let top = self.row_ends[..start.min(self.len())]
+            .last()
+            .copied()
+            .unwrap_or_default();
+        (total, top)
     }
 
     /// Books the spacer and instruction slots a tool fills in later, when its
@@ -593,8 +701,17 @@ impl SegmentCache {
         &self.segments
     }
 
-    pub fn segments_mut(&mut self) -> &mut [Segment] {
-        &mut self.segments
+    pub fn for_render(&mut self, index: usize) -> &mut Segment {
+        &mut self.segments[index]
+    }
+
+    pub fn take_live_svgs(&mut self, start: usize) -> Vec<SvgPreview> {
+        self.segments
+            .get_mut(start..)
+            .and_then(|live| live.iter_mut().rfind(|seg| !seg.svgs.is_empty()))
+            .map(|seg| mem::take(&mut seg.svgs))
+            .or_else(|| self.take_svgs(None))
+            .unwrap_or_default()
     }
 
     pub fn get(&self, idx: usize) -> Option<&Segment> {
@@ -602,6 +719,7 @@ impl SegmentCache {
     }
 
     pub fn get_mut(&mut self, idx: usize) -> Option<&mut Segment> {
+        self.row_ends.truncate(idx);
         self.segments.get_mut(idx)
     }
 
@@ -624,11 +742,13 @@ impl SegmentCache {
     }
 
     pub fn set_scope_hidden(&mut self, end: usize, hidden: bool) {
-        for seg in self.segments[..end]
+        for (index, seg) in self.segments[..end]
             .iter_mut()
+            .enumerate()
             .rev()
-            .take_while(|s| s.frame == SegmentFrame::ScopeBox)
+            .take_while(|(_, s)| s.frame == SegmentFrame::ScopeBox)
         {
+            self.row_ends.truncate(index);
             seg.hidden_by_scope = hidden;
             if hidden {
                 seg.release_images();
@@ -659,6 +779,45 @@ mod tests {
 
     const OTHER_THEME: &str = "dracula";
     const WIDTH: u16 = 20;
+
+    #[test]
+    fn scrollbar_reuses_only_the_unchanged_prefix() {
+        let mut cache = SegmentCache::default();
+        cache.push(seg_with_base(2, None));
+        cache.push(seg_with_base(3, None));
+        cache.push(seg_with_base(4, None));
+        assert_eq!(cache.scrollbar_rows(WIDTH, 2), (9, 5));
+        cache
+            .get_mut(1)
+            .unwrap()
+            .set_lines(vec![Line::raw("short")]);
+        assert_eq!(cache.row_ends, [2]);
+        assert_eq!(cache.scrollbar_rows(WIDTH, 2), (7, 3));
+        cache.truncate(2);
+        cache.push(seg_with_base(5, None));
+        assert_eq!(cache.scrollbar_rows(WIDTH, 2), (8, 3));
+        cache.clear();
+        assert_eq!(cache.scrollbar_rows(WIDTH, 0), (0, 0));
+    }
+
+    #[test]
+    fn scrollbar_estimates_stale_rows_until_reflow() {
+        const NARROW: u16 = WIDTH / 2;
+        let mut cache = SegmentCache::default();
+        let lines = vec![Line::raw("a".repeat(usize::from(WIDTH - GUTTER_COLS)))];
+        cache.push(Segment::with_lines(lines.clone(), Some(0)));
+        cache.push(seg_with_base(1, None));
+        assert_eq!(cache.scrollbar_rows(WIDTH, 1), (2, 1));
+        cache.mark_all_stale();
+        cache.get_mut(1).unwrap().set_lines(vec![Line::raw("a")]);
+        assert_eq!(cache.scrollbar_rows(NARROW, 1), (2, 1));
+        let first = &cache.segments()[0];
+        assert_eq!(first.cached_height.get().unwrap().at_width, WIDTH);
+        let actual = u32::from(first.height(NARROW));
+        assert!(actual > 1);
+        cache.get_mut(0).unwrap().set_lines(lines);
+        assert_eq!(cache.scrollbar_rows(NARROW, 1), (actual + 1, actual));
+    }
 
     fn seg_with_base(line_count: usize, base: Option<usize>) -> Segment {
         Segment {

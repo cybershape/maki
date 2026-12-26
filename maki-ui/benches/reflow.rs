@@ -2,8 +2,11 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use maki_markdown::render::Renderer;
+use maki_ui::bench_support::HistoryPanel;
 use maki_ui::text_to_lines;
 use maki_ui::wrap;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use syntect::highlighting::{Highlighter as SynHighlighter, Theme as SynTheme, ThemeSet};
@@ -13,6 +16,8 @@ const MESSAGE_COUNT: usize = 600;
 const KIND_COUNT: usize = 120;
 const WIDE: u16 = 100;
 const NARROW: u16 = 80;
+const HEIGHT: u16 = 24;
+const HISTORY_SIZES: [usize; 2] = [100, 5_000];
 
 const PROSE: &str = "\
 The agent loop pulls a message off the channel and hands it to the provider, then
@@ -173,5 +178,30 @@ fn bench_reflow(c: &mut Criterion) {
     kinds.finish();
 }
 
-criterion_group!(benches, bench_reflow, bench_highlight);
+fn bench_history(c: &mut Criterion) {
+    let mut group = c.benchmark_group("history");
+    for n in HISTORY_SIZES {
+        let mut panel = HistoryPanel::new(n, PROSE);
+        let mut terminal = Terminal::new(TestBackend::new(WIDE, HEIGHT)).unwrap();
+        terminal.draw(|frame| panel.draw(frame, WIDE)).unwrap();
+        group.bench_function(format!("idle/{n}"), |b| {
+            b.iter(|| black_box(&mut panel).idle())
+        });
+        group.bench_function(format!("redraw/{n}"), |b| {
+            b.iter(|| {
+                terminal.draw(|frame| panel.draw(frame, WIDE)).unwrap();
+            })
+        });
+        let mut width = WIDE;
+        group.bench_function(format!("resize/{n}"), |b| {
+            b.iter(|| {
+                width = if width == WIDE { NARROW } else { WIDE };
+                terminal.draw(|frame| panel.draw(frame, width)).unwrap();
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_reflow, bench_highlight, bench_history);
 criterion_main!(benches);

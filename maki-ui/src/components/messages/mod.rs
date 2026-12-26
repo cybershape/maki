@@ -43,6 +43,7 @@ use maki_config::{ClockFormat, MermaidTheme, ThinkingLines, ToolOutputLines, UiC
 use maki_markdown::DiagramLang;
 use ratatui_image::picker::Picker;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::Arc;
@@ -104,6 +105,8 @@ pub struct PromptProgress {
 
 pub struct MessagesPanel {
     messages: Vec<DisplayMessage>,
+    in_progress: OnceCell<usize>,
+    open_scope: OnceCell<Option<usize>>,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     started_at: Instant,
@@ -171,6 +174,8 @@ impl MessagesPanel {
         let ms = ui_config.typewriter_ms_per_char;
         Self {
             messages: Vec::new(),
+            in_progress: OnceCell::new(),
+            open_scope: OnceCell::new(),
             streaming_thinking: StreamingContent::new(
                 thinking.label,
                 thinking.text_style,
@@ -286,6 +291,15 @@ impl MessagesPanel {
     /// Hands back the index of the message, which [`Self::replace`] needs to
     /// correct it later.
     pub fn push(&mut self, msg: DisplayMessage) -> usize {
+        match msg.role {
+            DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) => {
+                self.in_progress.take();
+            }
+            DisplayRole::ScopeDivider(_) => {
+                self.open_scope.take();
+            }
+            _ => {}
+        }
         self.messages.push(msg);
         self.messages.len() - 1
     }
@@ -299,15 +313,21 @@ impl MessagesPanel {
             return;
         };
         *slot = msg;
+        self.in_progress.take();
+        self.open_scope.take();
         self.cache.clear();
     }
 
     pub fn insert(&mut self, index: usize, msg: DisplayMessage) {
+        self.in_progress.take();
+        self.open_scope.take();
         self.messages.insert(index.min(self.messages.len()), msg);
         self.cache.clear();
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.in_progress.take();
+        self.open_scope.take();
         self.messages = msgs;
         self.cache.clear();
         self.cache.discard_svgs();
@@ -345,6 +365,7 @@ impl MessagesPanel {
         }) = self.messages.last_mut()
             && !g.sealed
         {
+            self.in_progress.take();
             g.sealed = true;
             g.waiting_since = None;
             if g.duration.is_none() {
@@ -411,6 +432,7 @@ impl MessagesPanel {
                         let start_time = wait_start
                             .or_else(|| (g.entries.len() <= 1).then_some(g.started_at).flatten())
                             .unwrap_or_else(Instant::now);
+                        self.in_progress.take();
                         g.entries.push(GroupEntry::Thinking(GroupThinkingEntry {
                             id: g.entries.len(),
                             text: text.to_string(),
@@ -421,6 +443,7 @@ impl MessagesPanel {
                         }));
                     }
                 } else {
+                    self.in_progress.take();
                     let start_time = wait_start.or(g.started_at).unwrap_or_else(Instant::now);
                     g.entries.push(GroupEntry::Thinking(GroupThinkingEntry {
                         id: g.entries.len(),
@@ -453,7 +476,7 @@ impl MessagesPanel {
                     waiting_since: None,
                     expanded: false,
                 };
-                self.messages.push(DisplayMessage::new(
+                self.push(DisplayMessage::new(
                     DisplayRole::ToolGroup(Box::new(group)),
                     String::new(),
                 ));
@@ -472,6 +495,7 @@ impl MessagesPanel {
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
+        self.in_progress.take();
         if is_scope_tool(name) {
             self.flush_streaming_text();
             self.seal_open_group();
@@ -577,6 +601,7 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
+        self.in_progress.take();
         if is_scope_tool(&event.tool) {
             if let Some(msg) = self.find_tool_msg_mut(&event.id) {
                 if let DisplayRole::Tool(t) = &mut msg.role {
@@ -896,6 +921,7 @@ impl MessagesPanel {
         event: ToolDoneEvent,
         scope_stats: Option<String>,
     ) {
+        self.in_progress.take();
         if is_scope_tool(&event.tool)
             && !event.is_error
             && self.handle_scope_tool_done(&event, scope_stats)
@@ -1103,6 +1129,7 @@ impl MessagesPanel {
 
     /// Ends a row that no `ToolDone` will reach.
     pub fn settle_tool(&mut self, tool_id: &str, status: ToolStatus) {
+        self.in_progress.take();
         self.update_tool(tool_id, |msg| {
             if let DisplayRole::Tool(tool) = &mut msg.role {
                 tool.status = status;
@@ -1296,7 +1323,7 @@ impl MessagesPanel {
         else {
             return;
         };
-        let seg = &mut self.cache.segments_mut()[seg_idx];
+        let seg = &self.cache.segments()[seg_idx];
         let expanded = seg
             .tool_id
             .as_ref()
@@ -1307,9 +1334,12 @@ impl MessagesPanel {
             body_width(seg.inner_width(self.viewport_width)),
             expanded,
         );
-        seg.msg_index = Some(msg_idx);
-        seg.update_with_reuse(tl, &self.hl_worker, seg_idx);
-        let spacer = &mut self.cache.segments_mut()[seg_idx - 1];
+        self.cache
+            .update_tool(seg_idx, tl, &self.hl_worker)
+            .msg_index = Some(msg_idx);
+        let Some(spacer) = self.cache.get_mut(seg_idx - 1) else {
+            return;
+        };
         if spacer.lines().is_empty() {
             spacer.set_lines(vec![Line::default()]);
         }
@@ -1369,6 +1399,7 @@ impl MessagesPanel {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        self.in_progress.take();
         let affected_ids: Vec<String> = self
             .messages
             .iter_mut()
@@ -1460,21 +1491,23 @@ impl MessagesPanel {
     }
 
     pub fn in_progress_count(&self) -> usize {
-        self.messages
-            .iter()
-            .map(|m| match &m.role {
-                DisplayRole::Tool(t) if t.status == ToolStatus::InProgress => 1,
-                DisplayRole::ToolGroup(g) => g
-                    .entries
-                    .iter()
-                    .filter(|e| match e {
-                        GroupEntry::Tool(t) => t.status == ToolStatus::InProgress,
-                        GroupEntry::Thinking(th) => th.active,
-                    })
-                    .count(),
-                _ => 0,
-            })
-            .sum()
+        *self.in_progress.get_or_init(|| {
+            self.messages
+                .iter()
+                .map(|m| match &m.role {
+                    DisplayRole::Tool(t) if t.status == ToolStatus::InProgress => 1,
+                    DisplayRole::ToolGroup(g) => g
+                        .entries
+                        .iter()
+                        .filter(|e| match e {
+                            GroupEntry::Tool(t) => t.status == ToolStatus::InProgress,
+                            GroupEntry::Thinking(th) => th.active,
+                        })
+                        .count(),
+                    _ => 0,
+                })
+                .sum()
+        })
     }
 
     pub fn current_turn_thinking_ms(&self) -> Option<u64> {
@@ -1987,8 +2020,7 @@ impl MessagesPanel {
         let has_open_scope = self.has_open_scope();
         let moved_spinner = self
             .cache
-            .segments()
-            .iter()
+            .animated()
             .any(|seg| !seg.spinner_lines.is_empty());
         Cadence::any([
             // A running tool draws a spinner, and so may a moved row. Its
@@ -2020,12 +2052,7 @@ impl MessagesPanel {
     fn refresh_images(&mut self) -> Dirty {
         let generation = terminal_image::generation();
         if generation == self.image_generation {
-            return Dirty::any(
-                self.cache
-                    .segments_mut()
-                    .iter_mut()
-                    .map(Segment::poll_images),
-            );
+            return self.cache.poll_images();
         }
         self.image_generation = generation;
         self.cache.discard_svgs();
@@ -2035,9 +2062,7 @@ impl MessagesPanel {
         if had_picker != self.image_picker.is_some() {
             self.cache.mark_all_stale();
         }
-        for seg in self.cache.segments_mut() {
-            seg.release_images();
-        }
+        self.cache.release_images_outside(0..0);
         Dirty::YES
     }
 
@@ -2046,12 +2071,8 @@ impl MessagesPanel {
     /// make a one row scroll thrash, so segments just outside keep theirs.
     fn release_images_outside(&mut self, last_drawn: usize) {
         let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
-            ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
-        for (i, seg) in self.cache.segments_mut().iter_mut().enumerate() {
-            if !keep.contains(&i) {
-                seg.release_images();
-            }
-        }
+            ..last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS + 1);
+        self.cache.release_images_outside(keep);
     }
 
     pub fn view(
@@ -2078,14 +2099,7 @@ impl MessagesPanel {
 
         // Last frame's streaming segments go first. Otherwise a message that
         // `flush` just committed would be built after them and show up twice.
-        let mut live_svgs = self
-            .cache
-            .segments_mut()
-            .get_mut(self.live_start..)
-            .and_then(|live| live.iter_mut().rfind(|seg| !seg.svgs.is_empty()))
-            .map(|seg| mem::take(&mut seg.svgs))
-            .or_else(|| self.cache.take_svgs(None))
-            .unwrap_or_default();
+        let mut live_svgs = self.cache.take_live_svgs(self.live_start);
         self.cache.truncate(self.live_start);
         if self.show_idle_splash() {
             let accent = self.accent.resolve();
@@ -2115,7 +2129,10 @@ impl MessagesPanel {
                 .messages
                 .last()
                 .is_some_and(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if !g.sealed));
-        if self.in_progress_count() > 0 || compact_animating || self.elapsed_due().is_some() {
+        if self.in_progress_count() > 0
+            || compact_animating
+            || self.cache.animated().next().is_some()
+        {
             if self.compact_tools
                 && let Some(gid) = self.messages.iter().rev().find_map(|m| match &m.role {
                     DisplayRole::ToolGroup(g) if !g.sealed => Some(g.id.clone()),
@@ -2144,16 +2161,11 @@ impl MessagesPanel {
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
 
         let mut last_drawn = self.scroll.seg;
-        for (i, seg) in self
-            .cache
-            .segments_mut()
-            .iter_mut()
-            .enumerate()
-            .skip(self.scroll.seg)
-        {
+        for i in self.scroll.seg..self.cache.len() {
             if cursor.past_bottom() {
                 break;
             }
+            let seg = self.cache.for_render(i);
             if seg.hidden_by_scope {
                 continue;
             }
@@ -2186,6 +2198,9 @@ impl MessagesPanel {
                     &mut self.visible_images,
                     frame,
                 );
+            }
+            if !seg.images.is_empty() || !seg.svgs.is_empty() {
+                self.cache.track_images(i);
             }
             last_drawn = i;
         }
@@ -2232,14 +2247,15 @@ impl MessagesPanel {
             );
         }
 
-        // Both walks are O(transcript) and a resize makes each one re-wrap
-        // every segment it touches, so they stay behind the toggle that
-        // decides whether anything is drawn from them.
         if scrollbar::is_enabled() {
-            let layout = self.layout();
-            let total_rows = layout.total_rows();
+            let (total_rows, top) = self.cache.scrollbar_rows(width, self.scroll.seg);
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(
+                    frame,
+                    area,
+                    total_rows,
+                    top.saturating_add(u32::from(self.scroll.row)),
+                );
             }
         }
     }
@@ -2828,22 +2844,27 @@ impl MessagesPanel {
         true
     }
 
-    pub fn active_scope_goal(&self) -> Option<&str> {
-        self.messages.iter().rev().find_map(|msg| match &msg.role {
-            DisplayRole::ScopeDivider(div) => match &div.kind {
-                ScopeDividerKind::Start {
-                    goal,
-                    closed: false,
-                    ..
-                } => Some(goal.as_str()),
-                _ => None,
-            },
-            _ => None,
+    fn open_scope_index(&self) -> Option<usize> {
+        *self.open_scope.get_or_init(|| {
+            self.messages.iter().rposition(|msg| {
+                matches!(&msg.role, DisplayRole::ScopeDivider(div)
+                if matches!(div.kind, ScopeDividerKind::Start { closed: false, .. }))
+            })
         })
     }
 
+    pub fn active_scope_goal(&self) -> Option<&str> {
+        let DisplayRole::ScopeDivider(div) = &self.messages[self.open_scope_index()?].role else {
+            return None;
+        };
+        match &div.kind {
+            ScopeDividerKind::Start { goal, .. } => Some(goal),
+            _ => None,
+        }
+    }
+
     pub fn has_open_scope(&self) -> bool {
-        self.active_scope_goal().is_some()
+        self.open_scope_index().is_some()
     }
 
     fn mark_last_open_scope_closed(&mut self, before: usize) -> Option<String> {
@@ -2861,6 +2882,7 @@ impl MessagesPanel {
             return None;
         };
         *closed = true;
+        self.open_scope.take();
         Some(start_div.scope_id.clone())
     }
 
@@ -2895,6 +2917,7 @@ impl MessagesPanel {
         };
         let tool = event.tool.as_ref();
         if tool == SCOPE_OPEN_TOOL {
+            self.open_scope.take();
             let goal = scope_string_arg(
                 self.messages[idx].tool_raw_input.as_deref(),
                 "goal",
@@ -3029,15 +3052,10 @@ impl MessagesPanel {
     }
 
     fn rebuild_open_scope_segment(&mut self) {
-        let Some((msg_idx, div)) = self.messages.iter().enumerate().rev().find_map(|(i, m)| {
-            if let DisplayRole::ScopeDivider(div) = &m.role
-                && matches!(div.kind, ScopeDividerKind::Start { closed: false, .. })
-            {
-                Some((i, div))
-            } else {
-                None
-            }
-        }) else {
+        let Some(msg_idx) = self.open_scope_index() else {
+            return;
+        };
+        let DisplayRole::ScopeDivider(div) = &self.messages[msg_idx].role else {
             return;
         };
         let Some(seg_idx) = self.cache.find_by_msg_index(msg_idx) else {
@@ -3063,11 +3081,7 @@ impl MessagesPanel {
     }
 
     fn elapsed_due(&self) -> Option<Duration> {
-        self.cache
-            .segments()
-            .iter()
-            .filter_map(Segment::elapsed_due)
-            .min()
+        self.cache.animated().filter_map(Segment::elapsed_due).min()
     }
 
     fn update_spinners(&mut self) {
@@ -3075,7 +3089,7 @@ impl MessagesPanel {
         let spinner_span = Span::styled(spinner_str(elapsed), theme::current().spinner);
         let (frame, style) = tool_group::busy_spinner_frame(elapsed);
         let group_spinner_span = Span::styled(format!("{frame} "), style);
-        for seg in self.cache.segments_mut() {
+        self.cache.update_animations(|seg| {
             let is_group = seg
                 .msg_index
                 .and_then(|index| self.messages.get(index))
@@ -3086,7 +3100,7 @@ impl MessagesPanel {
                 &spinner_span
             });
             seg.update_elapsed();
-        }
+        });
     }
 
     fn drain_highlights(&mut self) -> Dirty {
@@ -3329,15 +3343,17 @@ impl MessagesPanel {
             ),
             _ => return,
         };
-        let seg = &mut self.cache.segments_mut()[seg_idx];
-        seg.update_with_reuse(tl, &self.hl_worker, seg_idx);
-        seg.set_images(message_images(msg));
+        self.cache
+            .update_tool(seg_idx, tl, &self.hl_worker)
+            .set_images(message_images(msg));
     }
 
     fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {
         if let Some(div) = self.scope_divider(seg_idx) {
             let lines = self.scope_lines(div, seg_idx);
-            self.cache.segments_mut()[seg_idx].set_lines(lines);
+            if let Some(seg) = self.cache.get_mut(seg_idx) {
+                seg.set_lines(lines);
+            }
             return;
         }
         let Some(seg) = self.cache.get_mut(seg_idx) else {

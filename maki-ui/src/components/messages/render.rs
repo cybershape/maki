@@ -232,10 +232,26 @@ impl RenderCursor {
         if highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
-        let left_inset = seg.left_inset(self.viewport.width);
-        let right_inset = seg.right_inset(self.viewport.width);
-        let frame_cols = seg.frame_cols(self.viewport.width);
-        let gutter_cols = seg.gutter_cols(self.viewport.width);
+        let width = self.viewport.width;
+        let chrome = |first: bool| RowChrome {
+            left_inset: seg.left_inset(width),
+            right_inset: seg.right_inset(width),
+            frame_cols: seg.frame_cols(width),
+            gutter_cols: seg.gutter_cols(width),
+            marker: seg.gutter.as_ref().filter(|_| first),
+        };
+        if h < u16::MAX && usize::from(h) == seg.lines().len() {
+            let skip = self.skip;
+            self.skip = 0;
+            self.render(
+                &seg.lines()[usize::from(skip)..],
+                h - skip,
+                base,
+                chrome(skip == 0),
+                frame,
+            );
+            return;
+        }
         let mut walk = seg.rows_from(self.skip, self.viewport.width);
         while self.y < self.bottom
             && let Some((lines, rows)) = walk.next_chunk(self.bottom - self.y)
@@ -246,21 +262,11 @@ impl RenderCursor {
             self.skip = self.skip.saturating_sub(rows.start);
             // The gutter paints from the top of what is visible, so the marker
             // only goes in while the segment's first row is on screen.
-            let marker = seg
-                .gutter
-                .as_ref()
-                .filter(|_| rows.start == 0 && self.skip == 0);
             self.render(
                 lines,
                 rows.end - rows.start,
                 base,
-                RowChrome {
-                    left_inset,
-                    right_inset,
-                    frame_cols,
-                    gutter_cols,
-                    marker,
-                },
+                chrome(rows.start == 0 && self.skip == 0),
                 frame,
             );
         }
@@ -498,10 +504,21 @@ mod tests {
         Ok(())
     }
 
-    #[test_case(0, &["● abcdef", "  ghijkl"] ; "first_row_carries_the_marker")]
-    #[test_case(1, &["  ghijkl"] ; "no_marker_once_the_first_row_scrolls_off")]
-    fn gutter_shows_the_marker_on_the_first_row_only(skip: u16, expected: &[&str]) -> Result<()> {
-        let mut seg = Segment::with_lines(vec![Line::raw("abcdefghijkl")], None);
+    #[test_case(false, 0, &["● abcdef", "  ghijkl"] ; "first_row_carries_the_marker")]
+    #[test_case(false, 1, &["  ghijkl"] ; "no_marker_once_the_first_row_scrolls_off")]
+    #[test_case(true, 0, &["● abcdef", "  ghijkl"] ; "unwrapped_first_row")]
+    #[test_case(true, 1, &["  ghijkl"] ; "unwrapped_scrolled")]
+    fn gutter_shows_the_marker_on_the_first_row_only(
+        unwrapped: bool,
+        skip: u16,
+        expected: &[&str],
+    ) -> Result<()> {
+        let lines = if unwrapped {
+            vec![Line::raw("abcdef"), Line::raw("ghijkl")]
+        } else {
+            vec![Line::raw("abcdefghijkl")]
+        };
+        let mut seg = Segment::with_lines(lines, None);
         seg.gutter = Some(Span::raw("● "));
         let mut terminal = Terminal::new(TestBackend::new(
             GUTTER_VIEWPORT.width,

@@ -57,6 +57,25 @@ pub(crate) fn visible_lines<'a>(
         if result.len() >= usize::from(height) {
             break;
         }
+        if let [span] = line.spans.as_slice()
+            && !span.content.is_empty()
+            && span.content.len() <= usize::from(width)
+            && span
+                .content
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                result.push(Line {
+                    style: line.style,
+                    alignment: line.alignment,
+                    spans: vec![Span::styled(span.content.as_ref(), span.style)],
+                });
+            }
+            continue;
+        }
         let available = usize::from(height) - result.len();
         let start = result.len();
         let rows = scan(
@@ -148,6 +167,7 @@ mod tests {
     use ratatui::style::{Color, Style};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Paragraph, Widget};
+    use std::borrow::Cow;
     use test_case::test_case;
 
     const SCREENSHOT: &str = "我会新增 progress.md，在 AGENTS.md 中加入修改前回顾决策、提交时记录决策的要求，并补记本次扫码登录调整，然后一起提交并推送当前改动。";
@@ -197,6 +217,20 @@ mod tests {
                 assert_eq!(buffer[(width + 1, y)].symbol(), " ");
             }
         }
+    }
+
+    #[test]
+    fn unwrapped_ascii_borrows_visible_text_and_preserves_style() {
+        let row = Line::from(Span::styled(
+            String::from("a b"),
+            Style::new().fg(Color::Green),
+        ))
+        .style(Style::new().bg(Color::Black))
+        .right_aligned();
+        let lines = [Line::raw("one"), row, Line::raw("end")];
+        let visible = visible_lines(&lines, 4, 1, 1);
+        assert_eq!(visible, lines[1..2]);
+        assert!(matches!(visible[0].spans[0].content, Cow::Borrowed(_)));
     }
 
     #[test]

@@ -101,8 +101,6 @@ impl<'a> Layout<'a> {
             .saturating_sub(u32::from(from.row))
     }
 
-    /// O(transcript): only the scrollbar and `winsaveview` need a document
-    /// row, and both read cached heights rather than re-wrapping.
     pub fn doc_row(&self, pos: ScrollPos) -> u32 {
         self.rows_from(ScrollPos::default(), pos)
     }

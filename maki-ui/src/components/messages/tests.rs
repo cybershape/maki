@@ -370,6 +370,41 @@ fn only_visible_raster_cells_open_an_image_preview(tool: bool) {
     ));
 }
 
+#[test_case(true; "release_pending")]
+#[test_case(false; "release_decoded")]
+fn image_decode_resumes_after_leaving_the_keep_margin(pending: bool) {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::User,
+        String::new(),
+        vec![ImageSource::new(ImageMediaType::Png, PNG.into())],
+    ));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    if !pending {
+        finish_images(&mut panel);
+        assert_eq!(panel.refresh_images(), Dirty::NO);
+    }
+    for _ in 0..usize::from(VIEW_HEIGHT) + IMAGE_KEEP_MARGIN_SEGMENTS {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            THINKING_TEXT.into(),
+        ));
+    }
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    terminal_image::finish_decodes();
+    assert_eq!(panel.refresh_images(), Dirty::NO);
+    panel.scroll_to_top();
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    finish_images(&mut panel);
+    let frame = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&frame).contains(KITTY_MARKER));
+    let view = panel.win_view();
+    assert_eq!(
+        panel.cache.scrollbar_rows(VIEW_WIDTH, 0),
+        (view.line_count, 0)
+    );
+}
+
 #[test]
 fn pasted_image_falls_back_to_text() {
     const PROMPT: &str = "what is in this picture";
@@ -4165,6 +4200,37 @@ fn compact_tools_cancel_in_progress() {
     assert!(t.duration.is_some());
 }
 
+#[test_case(true; "compact")]
+#[test_case(false; "standalone")]
+fn resting_panel_resumes_and_stops_tracking_tool_animation(compact: bool) {
+    const ID: &str = "waiting";
+    let mut panel = panel_with_tools(&[]);
+    panel.compact_tools = compact;
+    panel.push(DisplayMessage::new(DisplayRole::User, THINKING_TEXT.into()));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+    if compact {
+        panel.thinking_delta(THINKING_TEXT);
+        assert_eq!(panel.in_progress_count(), 1);
+        panel.seal_open_group();
+        assert_eq!(panel.in_progress_count(), 0);
+    }
+    panel.tool_pending(ID.into(), BASH_TOOL_NAME);
+    assert_eq!(panel.cadence(), Cadence::SPINNER);
+    panel.tool_start(start(ID, BASH_TOOL_NAME));
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.cache.animated().count(), 1);
+    panel.tool_done(done(ID));
+    panel.flush();
+    assert_eq!(panel.in_progress_count(), 0);
+    assert_eq!(panel.cache.animated().count(), 0);
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+    panel.tool_start(start(ID, BASH_TOOL_NAME));
+    panel.load_messages(Vec::new());
+    assert_eq!(panel.in_progress_count(), 0);
+    assert_eq!(panel.cache.animated().count(), 0);
+}
+
 #[test_case(true; "compact_uses_dots")]
 #[test_case(false; "expanded_uses_spinner")]
 fn spinner_updates_preserve_display_mode(compact: bool) {
@@ -6324,6 +6390,30 @@ fn replayed_scope(id: &str, steps: &str, outcome: &str) -> [DisplayMessage; 3] {
 }
 
 #[test]
+fn open_scope_cache_tracks_message_replacement_and_insertion() {
+    let [mut open, step, _] = replayed_scope("scope", "body", "done");
+    let DisplayRole::ScopeDivider(div) = &mut open.role else {
+        unreachable!()
+    };
+    let ScopeDividerKind::Start { closed, .. } = &mut div.kind else {
+        unreachable!()
+    };
+    *closed = false;
+    let mut panel = panel_with_tools(&[]);
+    assert!(!panel.has_open_scope());
+    panel.push(open.clone());
+    assert_eq!(panel.active_scope_goal(), Some(GROUP_RESIZE_TEXT));
+    panel.insert(0, step.clone());
+    assert_eq!(panel.active_scope_goal(), Some(GROUP_RESIZE_TEXT));
+    panel.replace(1, step);
+    assert!(!panel.has_open_scope());
+    panel.load_messages(vec![open]);
+    assert!(panel.has_open_scope());
+    panel.close_open_scope();
+    assert!(!panel.has_open_scope());
+}
+
+#[test]
 fn hidden_tool_is_deferred_until_search_reveals_it() {
     const SCOPE: &str = "hidden";
     const CALL: &str = "read__inst";
@@ -6414,6 +6504,10 @@ fn scope_toggle_anchors_the_result_after_long_steps(pinned: bool) {
     let hide = scope_control(&expanded, "▴");
     panel.handle_click(hide.y, hide.x, area);
     let folded = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let (rows, top) = panel.cache.scrollbar_rows(VIEW_WIDTH, panel.scroll.seg);
+    let view = panel.win_view();
+    assert_eq!(rows, view.line_count);
+    assert_eq!(top + u32::from(panel.scroll.row), view.scroll_top);
     assert_eq!(scope_control(&folded, "▾"), hide);
     assert!(buffer_text(&folded).contains("last result line"));
     assert_eq!(panel.auto_scroll(), pinned);
