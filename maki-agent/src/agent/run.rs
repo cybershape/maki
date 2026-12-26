@@ -6390,13 +6390,19 @@ mod tests {
             !agent.gauge.defer_used(),
             "the compaction renews the one defer"
         );
+        assert_eq!(
+            nudges(agent.history.as_slice()),
+            0,
+            "the compaction drops the spent nudge"
+        );
 
         agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert_eq!(
             nudges(agent.history.as_slice()),
-            2,
+            1,
             "a new crossing buys a new turn"
         );
+        assert_nudge_shown(&drain_events(&mut event_rx));
         drop(agent);
     }
 
