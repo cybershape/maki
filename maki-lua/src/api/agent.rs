@@ -964,6 +964,7 @@ async fn delegation(
         "project_grant": agent.permissions.project_config().delegation(),
         "no_plugins": crate::herdr::no_plugins(),
         "max_turns": agent.config.max_turns,
+        "record_usage": agent.ledger.records_usage(),
     });
     Ok((Some(json_to_lua(&lua, &settings)?), None))
 }

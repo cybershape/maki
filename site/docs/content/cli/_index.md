@@ -178,16 +178,17 @@ assert(maki.session.new(back))
 ```bash
 maki usage                     # monthly table for the current project
 maki usage --by week --global  # weekly table across all projects
+maki usage --by task           # subagent usage by session and task ID
 maki usage --model sonnet      # only models whose spec contains "sonnet"
 maki usage --since 2026-10-01  # only sessions started from October on
 maki usage --json              # machine-readable JSON
 ```
 
-Reports token usage per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
+Reports token usage per model and provider, grouped by time or subagent task. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
 
 | Flag | Effect |
 |------|--------|
-| `--by <day\|week\|month\|year>` | Bucket size, default `month` |
+| `--by <day\|week\|month\|year\|task>` | Grouping, default `month` |
 | `-g`, `--global` | All projects instead of the current one |
 | `--project <DIR>` | One specific project directory. Conflicts with `--global` |
 | `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
@@ -195,6 +196,8 @@ Reports token usage per model and provider, bucketed by day, week, month (defaul
 | `--since <DATE>` | Only rounds recorded on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
 | `--before <DATE>` | Only rounds recorded before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
 | `--json` | Print a JSON object instead of the table |
+
+With `--by task`, the first column and the JSON `period` field contain `session_id/task_id`. Each round counts once under the subagent that ran it, including compaction. The report skips main-agent rounds and older records without a task ID. Date and project filters still apply to each round.
 
 The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
 

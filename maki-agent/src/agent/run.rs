@@ -1263,7 +1263,8 @@ impl<'h> Agent<'h> {
         timing: TurnTiming,
     ) -> Result<(), AgentError> {
         self.ledger.add(response.usage);
-        self.ledger.record(&self.model.spec(), response.usage);
+        self.ledger
+            .record(&self.model.spec(), response.usage, self.task_id.as_deref());
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
@@ -1760,7 +1761,9 @@ mod tests {
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
     use maki_storage::sessions::SessionClaim;
+    use maki_storage::usage::{UsageLog, usage_scan};
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
@@ -4880,8 +4883,20 @@ mod tests {
             &mut history,
         );
         agent.task_id = Some(Arc::from(CHILD_TASK));
+        let dir = TempDir::new().unwrap();
+        let id = MakiId::generate();
+        let log = UsageLog::new(dir.path().to_owned(), id, Arc::default());
+        agent.ledger = Arc::new(RunLedger::default().with_usage(Some(Arc::new(log))));
 
         agent.run(default_input()).await.unwrap();
+
+        let rows = usage_scan(dir.path()).unwrap();
+        assert_eq!(rows[&id].len(), 2);
+        assert!(
+            rows[&id]
+                .iter()
+                .all(|row| row.task_id.as_deref() == Some(CHILD_TASK))
+        );
 
         let events = drain_events(&mut event_rx);
         assert!(has_event(&events, |e| matches!(

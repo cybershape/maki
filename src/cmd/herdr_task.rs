@@ -2,7 +2,7 @@ mod mail;
 
 use std::borrow::Cow;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use color_eyre::Result;
@@ -20,14 +20,17 @@ use maki_lua::herdr::{self, Core};
 use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
 use maki_providers::models_cache::cached_model_specs;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, Timeouts, provider};
-use maki_storage::id::SessionRef;
-use maki_storage::sessions::StoredThinking;
+use maki_storage::StateDir;
+use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::sessions::{SESSIONS_DIR, StoredThinking};
+use maki_storage::usage::UsageLog;
 use maki_ui::chat::Chat;
 use maki_ui::{TaskStatusReporter, TaskTerminalEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::unbounded_channel;
+use tracing::warn;
 
 const OFF_LABEL: &str = "off";
 
@@ -48,7 +51,7 @@ fn task_title(
 
 #[derive(Deserialize)]
 struct Request {
-    session_id: String,
+    session_id: SessionRef,
     call_id: String,
     cwd: PathBuf,
     model_spec: String,
@@ -67,6 +70,8 @@ struct TaskInput {
 struct Delegation {
     file_history: PathBuf,
     stale_read_check: bool,
+    #[serde(default)]
+    record_usage: bool,
     max_turns: Option<u32>,
     mode: Mode,
     plan_path: Option<PathBuf>,
@@ -121,7 +126,7 @@ async fn execute(
     status: &mut TaskStatusReporter,
 ) -> Result<(TaskEnd, String)> {
     let Request {
-        session_id,
+        session_id: id,
         call_id,
         cwd: delegated_cwd,
         model_spec,
@@ -129,7 +134,6 @@ async fn execute(
         input,
         delegation,
     } = request;
-    let id: SessionRef = session_id.parse()?;
     let mode = delegation.mode()?;
     let opts = RequestOptions {
         thinking: StoredThinking::parse_setting(&delegation.thinking)?.into(),
@@ -198,6 +202,7 @@ async fn execute(
     );
     let mailbox = SessionMailbox::register(id.id());
     let context_window = model.context_window;
+    let session_id = id.to_string();
     let seed = mailbox.publish_seed(AgentSeed::new(
         id,
         Arc::new(
@@ -305,6 +310,16 @@ async fn execute(
     result
 }
 
+fn worker_ledger(storage: &StateDir, session: MakiId, cwd: &Path) -> Arc<RunLedger> {
+    let cwd = Arc::new(cwd.to_string_lossy().into_owned());
+    let log = UsageLog::new(
+        storage.path().join(SESSIONS_DIR),
+        session,
+        Arc::new(cwd.into()),
+    );
+    Arc::new(RunLedger::default().with_usage(Some(Arc::new(log))))
+}
+
 pub(super) async fn run(base: &str) -> Result<()> {
     let core = Core::discover();
     let request = core.get(&format!("{base}-q")).await.map_err(|e| eyre!(e))?;
@@ -324,12 +339,20 @@ pub(super) async fn run(base: &str) -> Result<()> {
     core.set(&format!("{base}-q"), request.version, &value)
         .await
         .map_err(|e| eyre!(e))?;
-    let ledger = Arc::new(RunLedger::default());
+    let mut ledger = Arc::<RunLedger>::default();
     let mut status = None;
     let result: Result<(TaskEnd, String)> = async {
         let spec = core.read_request(base, value).await.map_err(|e| eyre!(e))?;
         let request: Request =
             serde_json::from_value(spec.clone()).context("invalid delegated task")?;
+        if request.delegation.record_usage {
+            match StateDir::resolve() {
+                Ok(storage) => {
+                    ledger = worker_ledger(&storage, request.session_id.id(), &request.cwd)
+                }
+                Err(error) => warn!(%error, "worker usage log unavailable"),
+            }
+        }
         let reporter = status.insert(TaskStatusReporter::new(
             &request.input.name,
             &request.input.description,
@@ -358,9 +381,47 @@ pub(super) async fn run(base: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::task_title;
-    use maki_providers::{Effort, Model, ThinkingConfig, ThinkingSupport};
+    use super::{SESSIONS_DIR, task_title, worker_ledger};
+    use maki_agent::RunLedger;
+    use maki_lua::herdr::Document;
+    use maki_providers::{Effort, Model, ThinkingConfig, ThinkingSupport, TokenUsage};
+    use maki_storage::StateDir;
+    use maki_storage::id::MakiId;
+    use maki_storage::usage::usage_scan;
+    use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
+
+    #[test]
+    fn worker_receipt_updates_parent_without_recording_rounds_twice() {
+        const CALL: &str = "call_worker";
+        const MODEL: &str = "test/worker";
+        let dir = TempDir::new().unwrap();
+        let storage = StateDir::from_path(dir.path().to_owned());
+        let id = MakiId::generate();
+        let parent = worker_ledger(&storage, id, dir.path());
+        let worker = worker_ledger(&storage, id, dir.path());
+        let usage = TokenUsage {
+            input: 13,
+            output: 5,
+            cache_read: 31,
+            cache_creation: 7,
+        };
+        worker.add(usage);
+        worker.record(MODEL, usage, Some(CALL));
+        let doc = Document {
+            version: 1,
+            value: json!({"call_id": CALL, "totals": worker.totals()}),
+        };
+        doc.book_usage(CALL, &RunLedger::child(&parent)).unwrap();
+        assert_eq!(parent.totals().usage, usage);
+        let logs = usage_scan(&storage.path().join(SESSIONS_DIR)).unwrap();
+        let rows = &logs[&id];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_id.as_deref(), Some(CALL));
+        assert_eq!(rows[0].model, MODEL);
+        assert_eq!(rows[0].usage, usage.into());
+    }
 
     #[test_case(ThinkingConfig::Effort(Effort::High), ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [high]" ; "effort_shown")]
     #[test_case(ThinkingConfig::Adaptive, ThinkingSupport::Yes, None => "Lynx · find bugs · responses/default [adaptive]" ; "adaptive_shown")]

@@ -1379,10 +1379,14 @@ impl RunLedger {
         })
     }
 
+    pub fn records_usage(&self) -> bool {
+        self.usage.is_some()
+    }
+
     /// Record one round in the session log under the model that ran it.
-    pub fn record(&self, model: &str, usage: TokenUsage) {
+    pub fn record(&self, model: &str, usage: TokenUsage, task_id: Option<&str>) {
         if let Some(log) = &self.usage {
-            log.record(model, usage.into());
+            log.record_round(model, usage.into(), task_id);
         }
     }
 
@@ -2219,6 +2223,7 @@ mod tests {
     #[test_case(false, Some(ROUNDS_PER_SESSION) ; "attached")]
     #[test_case(true, None ; "unattached")]
     fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
+        const TASK: &str = "call_child";
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let ledger = if unattached {
@@ -2230,8 +2235,10 @@ mod tests {
                 Arc::new(ArcSwap::from_pointee(LEDGER_PROJECT.to_owned())),
             ))))
         };
-        ledger.record(LEDGER_MODEL, usage(FIRST_INPUT));
-        RunLedger::child(&Arc::new(ledger)).record(LEDGER_MODEL, usage(SECOND_INPUT));
+        ledger.record(LEDGER_MODEL, usage(FIRST_INPUT), None);
+        let child = RunLedger::child(&Arc::new(ledger));
+        assert_eq!(child.records_usage(), !unattached);
+        child.record(LEDGER_MODEL, usage(SECOND_INPUT), Some(TASK));
 
         let rows = usage_scan(tmp.path()).unwrap();
         let recorded = rows.get(&id);
@@ -2239,6 +2246,10 @@ mod tests {
         let Some(recorded) = recorded else {
             return;
         };
+        for row in recorded {
+            let expected_task = (row.usage.input == SECOND_INPUT).then_some(TASK);
+            assert_eq!(row.task_id.as_deref(), expected_task);
+        }
         assert!(
             recorded.iter().all(|row| row.model == LEDGER_MODEL),
             "{ROW_MODEL_MSG}"

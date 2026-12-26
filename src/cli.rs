@@ -84,6 +84,7 @@ pub enum UsagePeriod {
     Day,
     Week,
     Year,
+    Task,
 }
 
 #[derive(Parser)]
@@ -428,9 +429,9 @@ pub enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
-    /// Token usage per model and provider by day, week, month or year
+    /// Token usage per model and provider by period or subagent task
     Usage {
-        /// Bucket size: day, week, month (default) or year
+        /// Group by day, week, month (default), year or subagent task
         #[arg(long, value_enum, default_value_t = UsagePeriod::Month)]
         by: UsagePeriod,
         /// Include sessions from all projects, not just the current one

@@ -33,6 +33,9 @@ const NO_USAGE: &str = "No usage found";
 
 const NOTE_BUCKETING: &str = "Each recorded round counts toward the period it ran in. A session with no recorded rounds counts toward the period it began in.";
 
+const NOTE_TASKS: &str = "Only recorded subagent rounds with a task ID are included. Each round counts toward the task that ran it.";
+const TASK_HEADER: &str = "SESSION/TASK";
+
 const DAY_FORMAT: &str = "%Y-%m-%d";
 const WEEK_FORMAT: &str = "%G-W%V";
 const MONTH_FORMAT: &str = "%Y-%m";
@@ -50,7 +53,11 @@ pub struct Options {
 }
 
 pub fn run(opts: Options, storage: &StateDir) -> Result<()> {
-    let sessions = usage_all(storage).context("scan sessions for usage")?;
+    let sessions = if opts.period == UsagePeriod::Task {
+        Vec::new()
+    } else {
+        usage_all(storage).context("scan sessions for usage")?
+    };
     let ledgers = usage_scan(&storage.path().join(SESSIONS_DIR)).context("scan usage ledgers")?;
     let tz = TimeZone::system();
     let cwd = scope_cwd(&opts)?;
@@ -77,8 +84,8 @@ pub fn run(opts: Options, storage: &StateDir) -> Result<()> {
     }
     // A ledger outlives the session it records, so a deleted chat still
     // counts toward the month it ran in.
-    for rows in ledgers.iter().filter(|(id, _)| !live.contains(id)) {
-        record_rounds(rows.1, &opts, &tz, cwd.as_deref(), &range, &mut usage);
+    for (&id, rows) in ledgers.iter().filter(|(id, _)| !live.contains(id)) {
+        record_rounds(id, rows, &opts, &tz, cwd.as_deref(), &range, &mut usage);
     }
     if opts.json {
         println!(
@@ -86,7 +93,7 @@ pub fn run(opts: Options, storage: &StateDir) -> Result<()> {
             serde_json::to_string(&report(&usage, &opts)).context("serialize usage report")?
         );
     } else {
-        render_table(&usage);
+        render_table(&usage, opts.period);
     }
     Ok(())
 }
@@ -192,6 +199,7 @@ fn period_of(epoch: u64, period: UsagePeriod, tz: &TimeZone) -> Option<String> {
         UsagePeriod::Week => WEEK_FORMAT,
         UsagePeriod::Month => MONTH_FORMAT,
         UsagePeriod::Year => YEAR_FORMAT,
+        UsagePeriod::Task => return None,
     };
     let ts = Timestamp::from_second(epoch as i64).ok()?;
     Some(ts.to_zoned(tz.clone()).strftime(fmt).to_string())
@@ -212,7 +220,7 @@ fn attribute_rounds(
     usage: &mut Accumulator,
 ) {
     let filters = Filters::new(opts);
-    record_rounds(rows, opts, tz, cwd, range, usage);
+    record_rounds(session.id, rows, opts, tz, cwd, range, usage);
     // The leftover has no round to read a project from, so it follows the
     // session's own directory.
     if !in_project(session, cwd) || !range.keeps(session.created_at) {
@@ -253,6 +261,7 @@ fn leftover(session: &SessionUsage, rows: &[TurnUsage]) -> HashMap<String, Store
 }
 
 fn record_rounds(
+    session_id: MakiId,
     rows: &[TurnUsage],
     opts: &Options,
     tz: &TimeZone,
@@ -265,7 +274,14 @@ fn record_rounds(
         if !cwd.is_none_or(|cwd| row.cwd == cwd) || !range.keeps(row.at) {
             continue;
         }
-        if let Some(period) = period_of(row.at, opts.period, tz) {
+        let key = match opts.period {
+            UsagePeriod::Task => row
+                .task_id
+                .as_deref()
+                .map(|id| format!("{session_id}/{id}")),
+            period => period_of(row.at, period, tz),
+        };
+        if let Some(period) = key {
             usage.add_model(&period, &row.model, row.usage, &filters);
         }
     }
@@ -395,7 +411,7 @@ fn report(usage: &Accumulator, opts: &Options) -> Report {
             .map(|(period, spec, entry)| row(period, spec, entry))
             .collect(),
         subtotals: period_totals(usage),
-        notes: [NOTE_BUCKETING],
+        notes: [usage_note(opts.period)],
     }
 }
 
@@ -465,10 +481,23 @@ fn granularity(period: UsagePeriod) -> String {
         UsagePeriod::Week => "week".to_owned(),
         UsagePeriod::Month => "month".to_owned(),
         UsagePeriod::Year => "year".to_owned(),
+        UsagePeriod::Task => "task".to_owned(),
     }
 }
 
-fn render_table(usage: &Accumulator) {
+fn usage_note(period: UsagePeriod) -> &'static str {
+    if period == UsagePeriod::Task {
+        NOTE_TASKS
+    } else {
+        NOTE_BUCKETING
+    }
+}
+
+fn render_table(usage: &Accumulator, by: UsagePeriod) {
+    let mut headers = HEADERS;
+    if by == UsagePeriod::Task {
+        headers[0] = TASK_HEADER;
+    }
     let mut rows: Vec<[String; HEADERS.len()]> = Vec::new();
     let mut period: Option<&str> = None;
     let mut subtotal = StoredTokenUsage::default();
@@ -494,25 +523,25 @@ fn render_table(usage: &Accumulator) {
     if rows.is_empty() {
         out.push_str(NO_USAGE);
     } else {
-        let mut widths = HEADERS.map(UnicodeWidthStr::width);
+        let mut widths = headers.map(UnicodeWidthStr::width);
         for row in &rows {
             for (w, cell) in widths.iter_mut().zip(row) {
                 *w = (*w).max(cell.width());
             }
         }
-        out.push_str(&format_row(&HEADERS, &widths));
+        out.push_str(&format_row(&headers, &widths));
         for row in &rows {
             let cells: [&str; HEADERS.len()] = std::array::from_fn(|i| row[i].as_str());
             out.push('\n');
             out.push_str(&format_row(&cells, &widths));
         }
     }
-    println!("{out}\n{NOTE_BUCKETING}");
+    println!("{out}\n{}", usage_note(by));
 }
 
 fn cells(period: &str, model: &str, usage: StoredTokenUsage) -> [String; HEADERS.len()] {
     [
-        period.to_owned(),
+        period.replace(char::is_control, "�"),
         model.to_owned(),
         fmt_tokens(usage.input),
         fmt_tokens(usage.output),
@@ -631,6 +660,7 @@ mod tests {
             at,
             cwd: PROJECT.to_owned(),
             model: model.to_owned(),
+            task_id: None,
             usage: StoredTokenUsage {
                 input,
                 output,
@@ -973,6 +1003,61 @@ mod tests {
     }
 
     #[test]
+    fn task_buckets_isolate_sessions_and_skip_unattributed_usage() {
+        const TASK: &str = "call_child";
+        let opts = Options {
+            period: UsagePeriod::Task,
+            ..default_opts()
+        };
+        let child = |at, amounts| TurnUsage {
+            task_id: Some(TASK.into()),
+            ..round(at, GLM, amounts)
+        };
+        let mut usage = Accumulator::default();
+        let first = session(EPOCH, SONNET, &[], USAGE_SUM);
+        let second = MakiId::generate();
+        let range = DateRange {
+            since: Some(EPOCH),
+            before: None,
+        };
+        attribute_rounds(
+            &first,
+            &[
+                round(EPOCH, SONNET, USAGE_DAY_A),
+                child(EPOCH - DAY, USAGE_DAY_A),
+                child(EPOCH, USAGE_DAY_B),
+            ],
+            &opts,
+            &TimeZone::UTC,
+            &range,
+            Some(PROJECT),
+            &mut usage,
+        );
+        record_rounds(
+            second,
+            &[child(EPOCH, USAGE_DAY_A)],
+            &opts,
+            &TimeZone::UTC,
+            Some(PROJECT),
+            &range,
+            &mut usage,
+        );
+        assert_eq!(
+            tokens(&spec(&usage, &format!("{}/{TASK}", first.id), GLM)),
+            USAGE_DAY_B
+        );
+        assert_eq!(
+            tokens(&spec(&usage, &format!("{second}/{TASK}"), GLM)),
+            USAGE_DAY_A
+        );
+        assert_eq!(tokens(&usage.total_row()), USAGE_SUM);
+        let report = report(&usage, &opts);
+        assert_eq!(report.granularity, "task");
+        assert_eq!(report.subtotals.len(), 2);
+        assert_eq!(report.notes, [NOTE_TASKS]);
+    }
+
+    #[test]
     fn a_range_keeps_the_rounds_recorded_inside_it() {
         let mut usage = Accumulator::default();
         let s = session(EPOCH, SONNET, &[], USAGE_SUM);
@@ -1047,6 +1132,7 @@ mod tests {
         let rows = [round(EPOCH, SONNET, USAGE_DAY_A)];
         let mut same = Accumulator::default();
         record_rounds(
+            MakiId::generate(),
             &rows,
             &default_opts(),
             &TimeZone::UTC,
@@ -1058,6 +1144,7 @@ mod tests {
 
         let mut other = Accumulator::default();
         record_rounds(
+            MakiId::generate(),
             &rows,
             &default_opts(),
             &TimeZone::UTC,

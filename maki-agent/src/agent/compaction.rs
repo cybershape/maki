@@ -1454,7 +1454,7 @@ impl Summarizer<'_> {
                 Ok(answered) => {
                     let usage = answered.response.usage;
                     // An unusable summary still consumed tokens.
-                    self.ledger.record(&model.spec(), usage);
+                    self.ledger.record(&model.spec(), usage, self.hooks.task_id);
                     self.ledger.add(usage);
                     if answered.response.message.has_tool_calls() {
                         called_tool_message = Some(answered.response.message.clone());

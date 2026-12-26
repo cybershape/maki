@@ -38,6 +38,8 @@ pub struct TurnUsage {
     pub cwd: String,
     /// The model spec the round ran on, e.g. `anthropic/claude-sonnet-4`.
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub usage: StoredTokenUsage,
 }
 
@@ -63,10 +65,15 @@ impl UsageLog {
 
     /// Record a round, logging any failure without interrupting the turn.
     pub fn record(&self, model: &str, usage: StoredTokenUsage) {
+        self.record_round(model, usage, None);
+    }
+
+    pub fn record_round(&self, model: &str, usage: StoredTokenUsage, task_id: Option<&str>) {
         let row = TurnUsage {
             at: now_epoch(),
             cwd: self.cwd.load().to_string(),
             model: model.to_owned(),
+            task_id: task_id.map(str::to_owned),
             usage,
         };
         if let Err(e) = self.append(&row) {
@@ -230,6 +237,7 @@ mod tests {
         let rows = usage_scan(tmp.path()).unwrap().remove(&id).unwrap();
         assert_eq!(rows[0].usage, tokens());
         let saved = serde_json::to_value(&rows[0]).unwrap();
+        assert!(!saved.as_object().unwrap().contains_key("task_id"));
         assert_eq!(
             saved["usage"],
             json!({
@@ -291,6 +299,7 @@ mod tests {
             at: 7,
             cwd: PROJECT.into(),
             model: SONNET.into(),
+            task_id: None,
             usage: tokens(),
         };
         fs::write(
