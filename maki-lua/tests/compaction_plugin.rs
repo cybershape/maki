@@ -357,7 +357,15 @@ fn the_plugin_writes_the_prompts_and_leaves_the_instructions_to_maki(instruction
             assert!(text.contains(term), "missing {term} in {text}");
         }
     }
-    assert!(prompt.contains("## Sub-tasks / Background tasks"));
+    for term in [
+        "## Sub-tasks / Background tasks",
+        "pending delivery",
+        "`after`",
+        "Omit settled task IDs",
+        "verification results",
+    ] {
+        assert!(prompt.contains(term), "missing {term} in {prompt}");
+    }
     assert_eq!(glued(&prompt), None);
     assert!(instructions.is_none_or(|instructions| !prompt.contains(instructions)));
     assert_eq!(served.instructions.as_deref(), instructions);
