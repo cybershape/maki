@@ -1,3 +1,4 @@
+mod preview;
 mod render;
 mod scroll;
 mod segment;
@@ -5,6 +6,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::preview::ImagePreview;
 pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
@@ -33,7 +35,7 @@ use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
 use crate::svg::MAX_SVG_BYTES;
-use crate::terminal_image::{self, InlineImage};
+use crate::terminal_image::{self, InlineImage, PreviewSource};
 use crate::theme;
 use crate::update;
 use crate::wrap::{Measure, split_first_row, total_rows};
@@ -80,7 +82,7 @@ const NOTICE_DETAIL_DIM: f32 = 0.25;
 pub(crate) const SCROLL_TO_BOTTOM_CHAR: &str = "▼";
 
 /// What a click in the transcript asks of the app.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClickOutcome {
     None,
     Handled,
@@ -90,6 +92,7 @@ pub enum ClickOutcome {
     MoveCall(String),
     /// A compact row: open what the call actually did.
     OpenCompact(CompactTarget),
+    PreviewImage(PreviewSource),
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +114,7 @@ pub struct MessagesPanel {
     cache: SegmentCache,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
+    visible_images: Vec<(Rect, PreviewSource)>,
     inline_images: bool,
     image_generation: u64,
     theme_generation: u64,
@@ -185,6 +189,7 @@ impl MessagesPanel {
             cache: SegmentCache::new(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
+            visible_images: Vec::new(),
             inline_images: ui_config.inline_images,
             image_generation: terminal_image::generation(),
             theme_generation: theme::generation(),
@@ -302,6 +307,7 @@ impl MessagesPanel {
         self.messages = msgs;
         self.cache.clear();
         self.cache.discard_svgs();
+        self.visible_images.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
@@ -1680,6 +1686,13 @@ impl MessagesPanel {
             self.enable_auto_scroll();
             return ClickOutcome::Handled;
         }
+        if let Some((_, source)) = self
+            .visible_images
+            .iter()
+            .find(|(rect, _)| rect.contains((col, row).into()))
+        {
+            return ClickOutcome::PreviewImage(source.clone());
+        }
         match self.compact_hit_at(row, col, area, true) {
             Some((index, CompactHover::Hidden(id))) => {
                 let DisplayRole::ToolGroup(group) = &mut self.messages[index].role else {
@@ -1995,6 +2008,7 @@ impl MessagesPanel {
         }
         self.image_generation = generation;
         self.cache.discard_svgs();
+        self.visible_images.clear();
         let had_picker = self.image_picker.is_some();
         self.image_picker = terminal_image::picker(self.inline_images);
         if had_picker != self.image_picker.is_some() {
@@ -2027,6 +2041,7 @@ impl MessagesPanel {
         images_visible: bool,
         lua_commands: &[LuaCommandInfo],
     ) {
+        self.visible_images.clear();
         self.viewport_height = area.height;
         let width = area.width;
         let theme_gen = theme::generation();
@@ -2140,10 +2155,17 @@ impl MessagesPanel {
                 style,
                 highlight,
                 self.image_picker.as_ref().filter(|_| images_visible),
+                &mut self.visible_images,
                 frame,
             );
             for image in &mut seg.images {
-                cursor.render_image(image, self.image_picker.as_ref(), images_visible, frame);
+                cursor.render_image(
+                    image,
+                    self.image_picker.as_ref(),
+                    images_visible,
+                    &mut self.visible_images,
+                    frame,
+                );
             }
             last_drawn = i;
         }

@@ -27,6 +27,7 @@ use crate::highlight::TAB_SPACES;
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
+use crate::terminal_image::PreviewSource;
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use crate::theme;
 use arc_swap::ArcSwap;
@@ -14800,6 +14801,31 @@ fn open_compact_detail_follows_tool_args_and_output() {
     assert!(popup.contains("final output"), "{popup}");
 }
 
+#[test_case(true; "click")]
+#[test_case(false; "escape")]
+fn image_preview_closes_without_forwarding_input(click: bool) {
+    let mut app = test_app();
+    open_owner(&mut app, KeyboardOwner::ImagePreview);
+    let (caret, buffer) = draw_sized(&mut app, RENDERED_WIDTH, RENDERED_HEIGHT);
+    assert!(caret.is_none());
+    assert_eq!(buffer[(2, 2)].symbol(), "╭");
+    assert_eq!(
+        buffer[(RENDERED_WIDTH - 3, RENDERED_HEIGHT - 3)].symbol(),
+        "╯"
+    );
+    app.update(Msg::Paste("ignored".into()));
+    assert!(app.input_box.buffer.is_empty());
+    if click {
+        app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    } else {
+        press(&mut app, KeyCode::Esc);
+    }
+    assert!(!app.any_overlay_open());
+    assert!(app.selection_state.is_none());
+    assert!(app.last_esc.is_none());
+}
+
 #[test]
 fn clicking_outside_compact_detail_closes_it() {
     let mut app = test_app();
@@ -14925,6 +14951,9 @@ fn open_file_picker(app: &mut App) {
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
         KeyboardOwner::Alert => open_alert(app),
+        KeyboardOwner::ImagePreview => app.handle_click_outcome(ClickOutcome::PreviewImage(
+            PreviewSource::Svg("<svg/>".into()),
+        )),
         KeyboardOwner::CompactDetail => open_thinking_detail(app),
         KeyboardOwner::Permission => open_permission_prompt(app),
         KeyboardOwner::PackReview => open_pack_review(app),
@@ -14949,6 +14978,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 }
 
 #[test_case(KeyboardOwner::Alert ; "alert")]
+#[test_case(KeyboardOwner::ImagePreview ; "image_preview")]
 #[test_case(KeyboardOwner::CompactDetail ; "compact_detail")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
@@ -14993,7 +15023,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     assert!(!app.any_overlay_open(), "{OWNER_NOT_CLOSED}: {owner:?}");
 }
 
-#[test_case(KeyboardOwner::Alert, KeyboardOwner::CompactDetail ; "alert_over_compact_detail")]
+#[test_case(KeyboardOwner::Alert, KeyboardOwner::ImagePreview ; "alert_over_image_preview")]
+#[test_case(KeyboardOwner::ImagePreview, KeyboardOwner::CompactDetail ; "image_preview_over_compact_detail")]
 #[test_case(KeyboardOwner::CompactDetail, KeyboardOwner::FocusedFloat ; "compact_detail_over_focused_float")]
 #[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
@@ -15052,6 +15083,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 /// lets the help open. Left out is the help itself, which closes on `<C-h>`,
 /// so a leak would look the same.
 #[test_case(KeyboardOwner::Alert ; "alert")]
+#[test_case(KeyboardOwner::ImagePreview ; "image_preview")]
 #[test_case(KeyboardOwner::CompactDetail ; "compact_detail")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]

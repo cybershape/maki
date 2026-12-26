@@ -9,7 +9,7 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
-use crate::terminal_image::{IMAGE_TOP_PADDING, InlineImage};
+use crate::terminal_image::{IMAGE_TOP_PADDING, InlineImage, PreviewSource, inline_bounds};
 use crate::theme;
 use crate::wrap;
 
@@ -58,6 +58,7 @@ impl RenderCursor {
         image: &mut InlineImage,
         picker: Option<&Picker>,
         visible: bool,
+        visible_images: &mut Vec<(Rect, PreviewSource)>,
         frame: &mut Frame,
     ) {
         if self.past_bottom() {
@@ -67,14 +68,14 @@ impl RenderCursor {
         // zero rows tall until its protocol lands, and the check below reads
         // zero rows as scrolled past, so it would never get around to asking.
         if let Some(picker) = picker.filter(|_| visible) {
-            image.prepare(picker, self.viewport.width);
+            image.prepare(picker, inline_bounds(self.viewport.width));
         }
         let height = image.height();
         if self.skip >= height {
             self.skip -= height;
             return;
         }
-        let Some(protocol) = image.protocol(self.viewport.width) else {
+        let Some(protocol) = image.protocol(inline_bounds(self.viewport.width)) else {
             let fallback = image.fallback().map(Line::from);
             self.render(
                 fallback.as_slice(),
@@ -102,35 +103,13 @@ impl RenderCursor {
             .saturating_sub(self.skip)
             .min(self.bottom.saturating_sub(self.y));
         let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
-        if let SlicedProtocol::Sliced(rows) = protocol {
-            // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
-            // rows into `area`, which is `skip` rows too many when an image is
-            // clipped at the top and the bottom at once, so it draws past `area`
-            // into the segments below. Placing each row ourselves cannot overdraw.
-            for (offset, row) in rows
-                .iter()
-                .skip(self.skip as usize)
-                .take(visible_rows as usize)
-                .enumerate()
-            {
-                frame.render_widget(
-                    Image::new(row),
-                    Rect::new(area.x, area.y + offset as u16, area.width, 1),
-                );
-            }
-        } else {
-            let position = SignedPosition::from((0, -(self.skip as i16)));
-            frame.render_widget(SlicedImage::new(protocol, position), area);
-            if let SlicedProtocol::Kitty(_) = protocol
-                && let Some(cell) = frame.buffer_mut().cell_mut((area.x, area.y))
-                && let Some((header, payload)) = cell.symbol().split_once(KITTY_PLACEMENT)
-            {
-                let size = protocol.size();
-                cell.set_symbol(&format!(
-                    "{header}{KITTY_PLACEMENT}c={},r={},{payload}",
-                    size.width, size.height
-                ));
-            }
+        if visible && !area.is_empty() {
+            draw_protocol(frame, protocol, area, self.skip);
+            let drawn = Rect {
+                width: protocol.size().width.min(area.width),
+                ..area
+            };
+            visible_images.push((drawn, image.source().clone()));
         }
         self.skip = 0;
         self.y += visible_rows;
@@ -208,6 +187,7 @@ impl RenderCursor {
         style: Option<Style>,
         highlight: bool,
         picker: Option<&Picker>,
+        visible_images: &mut Vec<(Rect, PreviewSource)>,
         frame: &mut Frame,
     ) {
         let (top, skip) = (self.y, self.skip);
@@ -218,7 +198,7 @@ impl RenderCursor {
         let width = seg.body_width(self.viewport.width);
         let x = self.viewport.x + seg.left_cols(self.viewport.width);
         for svg in &mut seg.svgs {
-            svg.image.prepare(picker, width);
+            svg.image.prepare(picker, inline_bounds(width));
             let Some(row) = svg.row else { continue };
             let y = top.saturating_add(row.saturating_sub(skip));
             let area = Rect::new(x, y, width, self.bottom.saturating_sub(y));
@@ -226,6 +206,7 @@ impl RenderCursor {
                 &mut svg.image,
                 None,
                 true,
+                visible_images,
                 frame,
             );
         }
@@ -282,6 +263,39 @@ impl RenderCursor {
                 },
                 frame,
             );
+        }
+    }
+}
+
+pub(super) fn draw_protocol(frame: &mut Frame, protocol: &SlicedProtocol, area: Rect, skip: u16) {
+    if let SlicedProtocol::Sliced(rows) = protocol {
+        // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
+        // rows into `area`, which is `skip` rows too many when an image is
+        // clipped at the top and the bottom at once, so it draws past `area`
+        // into the segments below. Placing each row ourselves cannot overdraw.
+        for (offset, row) in rows
+            .iter()
+            .skip(skip as usize)
+            .take(area.height as usize)
+            .enumerate()
+        {
+            frame.render_widget(
+                Image::new(row),
+                Rect::new(area.x, area.y + offset as u16, area.width, 1),
+            );
+        }
+    } else {
+        let position = SignedPosition::from((0, -(skip as i16)));
+        frame.render_widget(SlicedImage::new(protocol, position), area);
+        if let SlicedProtocol::Kitty(_) = protocol
+            && let Some(cell) = frame.buffer_mut().cell_mut((area.x, area.y))
+            && let Some((header, payload)) = cell.symbol().split_once(KITTY_PLACEMENT)
+        {
+            let size = protocol.size();
+            cell.set_symbol(&format!(
+                "{header}{KITTY_PLACEMENT}c={},r={},{payload}",
+                size.width, size.height
+            ));
         }
     }
 }
@@ -382,7 +396,7 @@ mod tests {
         let spacer = Segment::framed_spacer(reply.frame);
         let frame = terminal.draw(|frame| {
             let mut cursor = RenderCursor::new(skip, AREA);
-            cursor.render_image(&mut image, Some(&picker), true, frame);
+            cursor.render_image(&mut image, Some(&picker), true, &mut Vec::new(), frame);
             cursor.render_segment(&spacer, None, false, frame);
             cursor.render_segment(&reply, None, false, frame);
         })?;
@@ -435,6 +449,7 @@ mod tests {
                     &mut image,
                     Some(&picker),
                     true,
+                    &mut Vec::new(),
                     frame,
                 );
             })?
@@ -443,7 +458,7 @@ mod tests {
         let mut cursor = RenderCursor::new(TOP_SKIP, VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();
-            cursor.render_image(&mut image, Some(&picker), true, frame);
+            cursor.render_image(&mut image, Some(&picker), true, &mut Vec::new(), frame);
             let after = frame.buffer_mut();
             for y in before.area.y..before.area.bottom() {
                 for x in before.area.x..before.area.right() {

@@ -115,6 +115,7 @@ impl App {
             | KeyboardOwner::HistoryPicker
             | KeyboardOwner::Permissions => picker,
             KeyboardOwner::Alert
+            | KeyboardOwner::ImagePreview
             | KeyboardOwner::CompactDetail
             | KeyboardOwner::PackReview
             | KeyboardOwner::PlanForm
@@ -488,6 +489,11 @@ impl App {
                 },
             ),
             self.float_mgr.view(frame, full, caret),
+            if self.alert_modal.is_open() {
+                Rect::default()
+            } else {
+                self.image_preview.view(frame)
+            },
             self.alert_modal.view(frame, full),
         ]
         .into_iter()

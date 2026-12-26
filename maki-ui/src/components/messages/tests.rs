@@ -27,6 +27,8 @@ use std::time::Duration;
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
+pub(super) const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const UNDECODABLE_IMAGE: &str = "invalid image";
 const INDEX_HEADER: &str = "~/src/agents/maki/README.md (16 lines)";
 const VIEW_WIDTH: u16 = 80;
@@ -88,6 +90,15 @@ fn svg_stream_renders_in_place_and_survives_flush(protocol: ProtocolType, marker
     assert!(rows.next().unwrap().contains(marker));
     assert!(!rows.next().unwrap().contains(marker));
     assert!(rows.next().unwrap().contains("after"));
+    let buffer = clipped.backend().buffer();
+    let col = (0..VIEW_WIDTH)
+        .find(|&x| buffer[(x, 0)].symbol().contains(marker))
+        .unwrap();
+    assert_eq!(
+        panel.handle_click(0, col, buffer.area),
+        ClickOutcome::PreviewImage(PreviewSource::Svg(SVG_CODE.into()))
+    );
+    assert_eq!(panel.handle_click(1, col, buffer.area), ClickOutcome::None);
     let height = panel.cache.segments()[0].height(VIEW_WIDTH);
     let resizing = render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
     assert!(!buffer_text(&resizing).contains("<svg"));
@@ -136,8 +147,26 @@ fn mermaid_fence_renders_as_image_and_hides_source() {
     panel.push(DisplayMessage::new(DisplayRole::Assistant, reply));
     rebuild(&mut panel);
     finish_images(&mut panel);
-    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
-    assert!(text.contains(KITTY_MARKER));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    let buffer = terminal.backend().buffer();
+    let row = (0..VIEW_HEIGHT)
+        .find(|&y| (0..VIEW_WIDTH).any(|x| buffer[(x, y)].symbol().contains(KITTY_MARKER)))
+        .unwrap();
+    let col = (0..VIEW_WIDTH)
+        .find(|&x| buffer[(x, row)].symbol().contains(KITTY_MARKER))
+        .unwrap();
+    assert_eq!(
+        panel.handle_click(row, col, buffer.area),
+        ClickOutcome::PreviewImage(PreviewSource::Mermaid {
+            source: MERMAID_CODE.into(),
+            theme: panel.mermaid_theme
+        })
+    );
+    assert_eq!(
+        panel.handle_click(row, VIEW_WIDTH - 1, buffer.area),
+        ClickOutcome::None
+    );
     assert!(text.contains("before"));
     assert!(text.contains("after"));
     assert!(!text.contains("A[Start]"));
@@ -286,6 +315,58 @@ fn media_read_replaces_a_provisional_line_range(compact: bool) {
     if !compact {
         assert!(screen.contains(SUMMARY), "{screen}");
     }
+}
+
+#[test_case(false; "pasted")]
+#[test_case(true; "tool_result")]
+fn only_visible_raster_cells_open_an_image_preview(tool: bool) {
+    const ID: &str = "image_tool";
+    let source = ImageSource::new(ImageMediaType::Png, PNG.into());
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    if tool {
+        panel.tool_start(start(ID, BASH_TOOL_NAME));
+        panel.tool_done(ToolDoneEvent {
+            call: None,
+            output: Arc::new(ToolOutput::Image {
+                source: source.clone(),
+                text: String::new(),
+            }),
+            ..done(ID)
+        });
+    } else {
+        panel.push(DisplayMessage::with_images(
+            DisplayRole::User,
+            String::new(),
+            vec![source.clone()],
+        ));
+    }
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let mut terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let area = terminal.backend().buffer().area;
+    let row = (0..VIEW_HEIGHT)
+        .find(|&y| {
+            terminal.backend().buffer()[(0, y)]
+                .symbol()
+                .contains(KITTY_MARKER)
+        })
+        .unwrap();
+    assert_eq!(
+        panel.handle_click(row, 0, area),
+        ClickOutcome::PreviewImage(PreviewSource::Raster(source))
+    );
+    assert!(!matches!(
+        panel.handle_click(row, 1, area),
+        ClickOutcome::PreviewImage(_)
+    ));
+    terminal
+        .draw(|f| panel.view(f, area, false, false, &[]))
+        .unwrap();
+    assert!(!buffer_text(&terminal).contains(KITTY_MARKER));
+    assert!(!matches!(
+        panel.handle_click(row, 0, area),
+        ClickOutcome::PreviewImage(_)
+    ));
 }
 
 #[test]

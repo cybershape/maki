@@ -47,6 +47,7 @@ use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
+use crate::components::messages::ImagePreview;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
@@ -228,6 +229,7 @@ pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 enum KeyboardOwner {
     /// Drawn above everything else, so it answers keys before anything else.
     Alert,
+    ImagePreview,
     CompactDetail,
     /// A focused floating Lua window, drawn under only [`Self::Alert`], so it
     /// answers before the permission prompt, pack review and plan form. The
@@ -645,6 +647,7 @@ pub struct App {
     pub(super) history_picker: HistoryPicker,
     pub(super) rewind_picker: RewindPicker,
     pub(super) alert_modal: AlertModal,
+    pub(super) image_preview: ImagePreview,
     pub(super) compact_detail: CompactDetailModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -822,6 +825,7 @@ impl App {
             history_picker: HistoryPicker::new(),
             rewind_picker: RewindPicker::new(),
             alert_modal: AlertModal::new(),
+            image_preview: ImagePreview::default(),
             compact_detail: CompactDetailModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),
@@ -1026,6 +1030,7 @@ impl App {
         if idx == self.active_chat {
             return;
         }
+        self.image_preview.close();
         self.compact_detail.close();
         let draft = mem::take(&mut self.chats[idx].draft);
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
@@ -1546,6 +1551,9 @@ impl App {
     }
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
+        if self.image_preview.is_open() {
+            return None;
+        }
         if self.btw_modal.is_open() {
             self.btw_modal.scroll(delta);
             return None;
@@ -1667,6 +1675,10 @@ impl App {
         match owner {
             KeyboardOwner::Alert => {
                 self.alert_modal.handle_key(key);
+                Some(vec![])
+            }
+            KeyboardOwner::ImagePreview => {
+                self.image_preview.handle_key(key);
                 Some(vec![])
             }
             KeyboardOwner::CompactDetail => {
@@ -2770,6 +2782,7 @@ impl App {
     fn overlay(&self, owner: KeyboardOwner) -> Option<&dyn Overlay> {
         Some(match owner {
             KeyboardOwner::Alert => &self.alert_modal,
+            KeyboardOwner::ImagePreview => &self.image_preview,
             KeyboardOwner::CompactDetail => &self.compact_detail,
             KeyboardOwner::Permission => &self.permission_prompt,
             KeyboardOwner::PackReview => &self.pack_review,
@@ -2796,6 +2809,7 @@ impl App {
     fn overlay_mut(&mut self, owner: KeyboardOwner) -> Option<&mut dyn Overlay> {
         Some(match owner {
             KeyboardOwner::Alert => &mut self.alert_modal,
+            KeyboardOwner::ImagePreview => &mut self.image_preview,
             KeyboardOwner::CompactDetail => &mut self.compact_detail,
             KeyboardOwner::Permission => &mut self.permission_prompt,
             KeyboardOwner::PackReview => &mut self.pack_review,
@@ -2887,6 +2901,7 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_paste()
             | self.poll_mouse_paste()
+            | self.image_preview.poll()
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
@@ -3029,6 +3044,7 @@ impl App {
         let text = &normalize_line_endings(text);
         match self.keyboard_owner() {
             KeyboardOwner::Alert
+            | KeyboardOwner::ImagePreview
             | KeyboardOwner::CompactDetail
             | KeyboardOwner::PackReview
             | KeyboardOwner::PlanForm

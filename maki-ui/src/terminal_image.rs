@@ -130,19 +130,19 @@ enum ImageState {
         height: u16,
     },
     Pending {
-        width: u16,
+        bounds: Size,
         height: u16,
         result: Receiver<Result<SlicedProtocol>>,
     },
     Ready {
-        width: u16,
+        bounds: Size,
         protocol: SlicedProtocol,
     },
     Failed,
 }
 
-#[derive(Clone)]
-enum Source {
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewSource {
     Raster(ImageSource),
     Svg(Arc<str>),
     Mermaid {
@@ -152,7 +152,7 @@ enum Source {
 }
 
 pub(crate) struct InlineImage {
-    source: Source,
+    source: PreviewSource,
     state: ImageState,
     /// The line a terminal without graphics gets instead of the pixels, or
     /// `None` where the text around the image already names it. Both the row
@@ -163,7 +163,7 @@ pub(crate) struct InlineImage {
 impl InlineImage {
     pub fn new(source: ImageSource, fallback: Option<&'static str>) -> Self {
         Self {
-            source: Source::Raster(source),
+            source: PreviewSource::Raster(source),
             state: ImageState::Idle { height: 0 },
             fallback,
         }
@@ -171,44 +171,49 @@ impl InlineImage {
 
     #[cfg(test)]
     pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
-        let source = Source::Raster(source);
-        let protocol = encode(&source, picker, width)?;
+        let source = PreviewSource::Raster(source);
+        let bounds = inline_bounds(width);
+        let protocol = encode(&source, picker, bounds, Resize::default())?;
         Ok(Self {
             source,
-            state: ImageState::Ready { width, protocol },
+            state: ImageState::Ready { bounds, protocol },
             fallback: None,
         })
     }
 
-    pub fn svg(code: &str) -> Self {
+    pub fn preview(source: PreviewSource) -> Self {
         Self {
-            source: Source::Svg(Arc::from(code)),
+            source,
             state: ImageState::Idle { height: 0 },
             fallback: None,
         }
+    }
+
+    pub fn source(&self) -> &PreviewSource {
+        &self.source
+    }
+
+    pub fn svg(code: &str) -> Self {
+        Self::preview(PreviewSource::Svg(Arc::from(code)))
     }
 
     pub fn matches_svg(&self, code: &str) -> bool {
-        matches!(&self.source, Source::Svg(source) if source.as_ref() == code)
+        matches!(&self.source, PreviewSource::Svg(source) if source.as_ref() == code)
     }
 
     pub fn mermaid(code: &str, theme: MermaidTheme) -> Self {
-        Self {
-            source: Source::Mermaid {
-                source: Arc::from(code),
-                theme,
-            },
-            state: ImageState::Idle { height: 0 },
-            fallback: None,
-        }
+        Self::preview(PreviewSource::Mermaid {
+            source: Arc::from(code),
+            theme,
+        })
     }
 
     pub fn matches_mermaid(&self, code: &str, theme: MermaidTheme) -> bool {
-        matches!(&self.source, Source::Mermaid { source, theme: t } if source.as_ref() == code && *t == theme)
+        matches!(&self.source, PreviewSource::Mermaid { source, theme: t } if source.as_ref() == code && *t == theme)
     }
 
     pub fn matches_raster(&self, source: &ImageSource) -> bool {
-        matches!(&self.source, Source::Raster(old) if Arc::ptr_eq(&old.data, &source.data))
+        matches!(&self.source, PreviewSource::Raster(old) if Arc::ptr_eq(&old.data, &source.data))
     }
 
     pub fn failed(&self) -> bool {
@@ -238,35 +243,42 @@ impl InlineImage {
         }
     }
 
-    pub fn prepare(&mut self, picker: &Picker, width: u16) {
-        if width == 0 {
+    pub fn prepare(&mut self, picker: &Picker, bounds: Size) {
+        self.prepare_with(picker, bounds, Resize::default());
+    }
+
+    pub fn prepare_preview(&mut self, picker: &Picker, bounds: Size) {
+        self.prepare_with(picker, bounds, Resize::Scale(None));
+    }
+
+    fn prepare_with(&mut self, picker: &Picker, bounds: Size, resize: Resize) {
+        if bounds.width == 0 || bounds.height == 0 {
             return;
         }
         match &self.state {
             ImageState::Pending { .. } | ImageState::Failed => return,
             ImageState::Ready {
-                width: encoded_width,
-                ..
-            } if *encoded_width == width => return,
+                bounds: encoded, ..
+            } if *encoded == bounds => return,
             _ => {}
         }
         let (tx, result) = oneshot::channel();
         let source = self.source.clone();
         let picker = picker.clone();
         self.state = ImageState::Pending {
-            width,
+            bounds,
             height: self.height(),
             result,
         };
         let _ = DECODE_JOBS.send(Box::new(move || {
             if !tx.is_closed() {
-                let _ = tx.send(encode(&source, &picker, width));
+                let _ = tx.send(encode(&source, &picker, bounds, resize));
             }
         }));
     }
 
     pub fn poll(&mut self) -> Dirty {
-        let ImageState::Pending { width, result, .. } = &mut self.state else {
+        let ImageState::Pending { bounds, result, .. } = &mut self.state else {
             return Dirty::NO;
         };
         let result = match result.try_recv() {
@@ -279,7 +291,7 @@ impl InlineImage {
         };
         self.state = match result {
             Ok(protocol) => ImageState::Ready {
-                width: *width,
+                bounds: *bounds,
                 protocol,
             },
             Err(error) => {
@@ -290,12 +302,12 @@ impl InlineImage {
         Dirty::YES
     }
 
-    pub fn protocol(&self, width: u16) -> Option<&SlicedProtocol> {
+    pub fn protocol(&self, bounds: Size) -> Option<&SlicedProtocol> {
         match &self.state {
             ImageState::Ready {
-                width: encoded_width,
+                bounds: encoded,
                 protocol,
-            } if *encoded_width == width => Some(protocol),
+            } if *encoded == bounds => Some(protocol),
             _ => None,
         }
     }
@@ -320,20 +332,29 @@ fn decode_raster(source: &ImageSource) -> Result<DynamicImage> {
     Ok(DynamicImage::from_decoder(decoder)?)
 }
 
-fn encode(source: &Source, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
+pub(crate) fn inline_bounds(width: u16) -> Size {
+    Size::new(width, MAX_IMAGE_ROWS)
+}
+
+fn encode(
+    source: &PreviewSource,
+    picker: &Picker,
+    bounds: Size,
+    resize: Resize,
+) -> Result<SlicedProtocol> {
     let font = picker.font_size();
     let size = Size::new(
-        width.min(u16::MAX / font.width),
-        MAX_IMAGE_ROWS.min(u16::MAX / font.height),
+        bounds.width.min(u16::MAX / font.width),
+        bounds.height.min(u16::MAX / font.height),
     );
     let image = match source {
-        Source::Raster(source) => decode_raster(source)?,
-        Source::Svg(source) => svg::rasterize(
+        PreviewSource::Raster(source) => decode_raster(source)?,
+        PreviewSource::Svg(source) => svg::rasterize(
             source,
             u32::from(size.width * font.width),
             u32::from(size.height * font.height),
         )?,
-        Source::Mermaid { source, theme } => {
+        PreviewSource::Mermaid { source, theme } => {
             let rendered = svg::render_mermaid(source, *theme)?;
             svg::rasterize(
                 &rendered,
@@ -342,9 +363,16 @@ fn encode(source: &Source, picker: &Picker, width: u16) -> Result<SlicedProtocol
             )?
         }
     };
-    let resize = Resize::default();
     let size = resize.size_for(&image, font, size);
-    let image = if picker.protocol_type() == ProtocolType::Iterm2 {
+    let upscale = matches!(source, PreviewSource::Raster(_)) && matches!(resize, Resize::Scale(_));
+    if upscale {
+        ensure!(
+            u64::from(size.width * font.width) * u64::from(size.height * font.height)
+                <= MAX_IMAGE_PIXELS as u64,
+            "Image exceeds pixel limit"
+        );
+    }
+    let image = if upscale || picker.protocol_type() == ProtocolType::Iterm2 {
         resize.resize(&image, font, size, None)
     } else {
         image
@@ -376,13 +404,13 @@ mod tests {
     use maki_providers::{IMAGE_PLACEHOLDER, ImageMediaType, ImageSource};
     use ratatui::layout::Size;
     use ratatui_image::{
-        FontSize,
+        FontSize, Resize,
         picker::{Picker, ProtocolType},
     };
     use test_case::test_case;
     use tokio::sync::oneshot;
 
-    use super::{ImageState, InlineImage, MermaidTheme, encode, parse_cell_reply};
+    use super::{ImageState, InlineImage, MermaidTheme, encode, inline_bounds, parse_cell_reply};
     use crate::repaint::Dirty;
 
     const MERMAID_SOURCE: &str = "graph TD\nA-->B";
@@ -432,13 +460,14 @@ mod tests {
         let mut picker = Picker::from_fontsize(FontSize::new(1, 1));
         picker.set_protocol_type(ProtocolType::Halfblocks);
         let mut image = InlineImage::new(source, Some(IMAGE_PLACEHOLDER));
-        image.prepare(&picker, 0);
+        let bounds = inline_bounds(IMAGE_WIDTH);
+        image.prepare(&picker, inline_bounds(0));
         assert!(
             matches!(image.state, ImageState::Idle { .. }),
             "{EXPECTED_IDLE}"
         );
         assert_eq!(image.height(), 1);
-        image.prepare(&picker, IMAGE_WIDTH);
+        image.prepare(&picker, bounds);
         assert!(
             matches!(image.state, ImageState::Pending { .. }),
             "{EXPECTED_PENDING}"
@@ -448,9 +477,12 @@ mod tests {
         // decode thread, which is how this test would start failing at 3am on a
         // loaded machine.
         let (tx, result) = oneshot::channel();
-        assert!(tx.send(encode(&image.source, &picker, IMAGE_WIDTH)).is_ok());
+        assert!(
+            tx.send(encode(&image.source, &picker, bounds, Resize::default()))
+                .is_ok()
+        );
         image.state = ImageState::Pending {
-            width: IMAGE_WIDTH,
+            bounds,
             height: 1,
             result,
         };
@@ -459,18 +491,18 @@ mod tests {
         if malformed {
             assert!(matches!(image.state, ImageState::Failed));
             assert_eq!(image.height(), 1);
-            assert!(image.protocol(IMAGE_WIDTH).is_none());
+            assert!(image.protocol(bounds).is_none());
             return Ok(());
         }
         assert_eq!(image.height(), IMAGE_HEIGHT + 1);
         assert_eq!(
-            image.protocol(IMAGE_WIDTH).map(|protocol| protocol.size()),
+            image.protocol(bounds).map(|protocol| protocol.size()),
             Some(Size::new(IMAGE_WIDTH, IMAGE_HEIGHT))
         );
         image.release();
         assert_eq!(image.height(), IMAGE_HEIGHT + 1, "{HEIGHT_KEPT}");
-        assert!(image.protocol(IMAGE_WIDTH).is_none());
-        image.prepare(&picker, IMAGE_WIDTH);
+        assert!(image.protocol(bounds).is_none());
+        image.prepare(&picker, bounds);
         assert!(
             matches!(image.state, ImageState::Pending { .. }),
             "{EXPECTED_PENDING}"

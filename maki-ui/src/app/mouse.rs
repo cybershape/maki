@@ -10,6 +10,7 @@ use crate::selection::{
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::components::Overlay;
 use crate::components::input::InputAction;
 use crate::image;
 use crate::repaint::Dirty;
@@ -23,6 +24,12 @@ pub(super) const FLASH_COPIED: &str = "Copied selection";
 
 impl App {
     pub(super) fn handle_mouse(&mut self, event: MouseEvent) {
+        if self.image_preview.is_open() {
+            if !self.alert_modal.is_open() {
+                self.image_preview.handle_mouse(event);
+            }
+            return;
+        }
         match event.kind {
             // Mouse capture turns the terminal's middle-click paste into a
             // plain button event, so the selection is read back and routed
@@ -138,6 +145,9 @@ impl App {
                 self.move_to_background(Some(&id));
             }
             ClickOutcome::OpenCompact(target) => self.open_compact_detail(target),
+            ClickOutcome::PreviewImage(source) => {
+                self.open_prompt(|app| app.image_preview.open(source))
+            }
             ClickOutcome::Handled | ClickOutcome::None => {}
         }
     }

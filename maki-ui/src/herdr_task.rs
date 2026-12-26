@@ -28,7 +28,7 @@ use crate::chat::{Chat, ChatEventResult};
 use crate::components::compact_detail::CompactDetailModal;
 use crate::components::input::{InputAction, InputBox, Placeholder};
 use crate::components::keybindings::key;
-use crate::components::messages::ClickOutcome;
+use crate::components::messages::{ClickOutcome, ImagePreview};
 use crate::components::permission_prompt::{PermissionPrompt, ProjectAnswers};
 use crate::components::{
     Overlay,
@@ -54,6 +54,7 @@ struct Pane {
     permission: PermissionPrompt,
     replies: VecDeque<UnboundedSender<String>>,
     detail: CompactDetailModal,
+    image_preview: ImagePreview,
     session: Option<(Arc<SessionControl>, RequestOptions, AgentMode)>,
     context_size: u32,
     context_window: u32,
@@ -71,6 +72,7 @@ impl Pane {
             permission: PermissionPrompt::new(),
             replies: VecDeque::new(),
             detail: CompactDetailModal::new(),
+            image_preview: ImagePreview::default(),
             session: None,
             context_size: 0,
             context_window,
@@ -167,6 +169,7 @@ impl Pane {
                 if let Some(tx) = answers {
                     self.last_esc = None;
                     self.detail.close();
+                    self.image_preview.close();
                     self.permission
                         .push(id, tool, scopes, None, ProjectAnswers::OnceOnly, reason);
                     self.replies.push_back(tx);
@@ -243,6 +246,9 @@ impl Pane {
             {
                 let _ = tx.send(TaggedAnswer::new(&answer.id, answer.answer).encode());
             }
+        } else if self.image_preview.is_open() {
+            self.last_esc = None;
+            self.image_preview.handle_key(key);
         } else if self.detail.is_open() {
             self.last_esc = None;
             self.detail.handle_key(key, self.chat.messages());
@@ -304,7 +310,7 @@ impl Pane {
             frame,
             log,
             false,
-            config.inline_images && !self.detail.is_open(),
+            config.inline_images && !self.detail.is_open() && !self.image_preview.is_open(),
             &[],
         );
         let entries: Vec<_> = queue
@@ -334,7 +340,9 @@ impl Pane {
                 Some(hint),
             )
         };
-        if self.detail.is_open() {
+        if self.image_preview.is_open() {
+            self.image_preview.view(frame);
+        } else if self.detail.is_open() {
             self.detail.view(frame, area, self.chat.messages());
         } else if let Some(caret) = caret {
             frame.set_cursor_position(caret);
@@ -343,6 +351,10 @@ impl Pane {
     }
 
     fn mouse(&mut self, event: MouseEvent, [log, bottom]: [Rect; 2], lines: i32) {
+        if self.image_preview.is_open() {
+            self.image_preview.handle_mouse(event);
+            return;
+        }
         let pos = Position::new(event.column, event.row);
         match event.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -376,6 +388,7 @@ impl Pane {
                     self.chat.enable_auto_scroll();
                 } else {
                     match self.chat.handle_click(event.row, event.column, log) {
+                        ClickOutcome::PreviewImage(source) => self.image_preview.open(source),
                         ClickOutcome::OpenCompact(target) => {
                             self.detail.open_target(&mut self.chat, target)
                         }
@@ -437,7 +450,10 @@ pub async fn interact_with_task(
             .map_or(0, |(control, _, _)| control.len());
         dirty |= (pending != queue_len).into();
         queue_len = pending;
-        dirty |= pane.chat.tick() | pane.input.poll_decor().into() | pane.clear_expired_esc();
+        dirty |= pane.chat.tick()
+            | pane.image_preview.poll()
+            | pane.input.poll_decor().into()
+            | pane.clear_expired_esc();
         if dirty.take() {
             terminal.draw(|frame| areas = pane.view(frame, ui_config))?;
         }
@@ -453,7 +469,7 @@ pub async fn interact_with_task(
                 match event.ok_or_eyre("terminal input closed")?? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => if pane.key(key) { return Ok(()); },
                     Event::Paste(text) if pane.permission.is_open() => pane.permission.handle_paste(&text),
-                    Event::Paste(text) if !pane.detail.is_open() => { pane.input.handle_paste(&text); }
+                    Event::Paste(text) if !pane.detail.is_open() && !pane.image_preview.is_open() => { pane.input.handle_paste(&text); }
                     Event::Mouse(event) => pane.mouse(event, areas, lines),
                     Event::Resize(..) => terminal_image::resize(),
                     _ => {}
