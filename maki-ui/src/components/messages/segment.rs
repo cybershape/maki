@@ -129,6 +129,7 @@ pub(super) struct Segment {
     pub gutter: Option<Span<'static>>,
     gutter_spins: bool,
     pub frame: SegmentFrame,
+    pub hidden_by_scope: bool,
     /// Backlink to `self.messages`, set only by `with_lines`. A click on a
     /// collapsed thinking view has no tool_id to route by, so this is how
     /// the click finds its message. Rendering also reads it to give user
@@ -201,6 +202,9 @@ impl Segment {
     /// and the copy path all read this one number, so none of them can
     /// disagree on how tall a segment is.
     pub fn height(&self, width: u16) -> u16 {
+        if self.hidden_by_scope {
+            return 0;
+        }
         self.images
             .iter()
             .fold(self.text_height(width), |height, image| {
@@ -602,6 +606,19 @@ impl SegmentCache {
 
     pub fn len(&self) -> usize {
         self.segments.len()
+    }
+
+    pub fn set_scope_hidden(&mut self, end: usize, hidden: bool) {
+        for seg in self.segments[..end]
+            .iter_mut()
+            .rev()
+            .take_while(|s| s.frame == SegmentFrame::ScopeBox)
+        {
+            seg.hidden_by_scope = hidden;
+            if hidden {
+                seg.release_images();
+            }
+        }
     }
 
     pub fn push_spacer_if_needed(&mut self, frame: SegmentFrame) {

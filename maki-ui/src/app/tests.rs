@@ -19,8 +19,8 @@ use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::{
-    BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
-    test_model,
+    BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
+    ToolStatus, buffer_text, key, test_model,
 };
 use crate::decor_worker;
 use crate::highlight::TAB_SPACES;
@@ -14677,6 +14677,70 @@ fn clicking_outside_compact_detail_closes_it() {
     // Click outside popup: closes the modal
     app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0));
     assert!(!app.compact_detail.is_open());
+}
+
+fn scope_app() -> App {
+    let mut app = test_app();
+    let divider = |kind| {
+        DisplayMessage::new(
+            DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                scope_id: "first".into(),
+                kind,
+            })),
+            String::new(),
+        )
+    };
+    app.active_chat().load_messages(vec![
+        divider(ScopeDividerKind::Start {
+            goal: "check parser".into(),
+            started_at: None,
+            closed: true,
+        }),
+        DisplayMessage::new(DisplayRole::User, "parser input".into()),
+        divider(ScopeDividerKind::End {
+            outcome: "tests pass".into(),
+            stats_line: Some("◷ 2s".into()),
+        }),
+    ]);
+    app
+}
+
+#[test]
+fn scope_step_link_hover_click_and_drag() {
+    let mut app = scope_app();
+    let screen = rendered_buffer(&mut app);
+    let pos = screen
+        .area
+        .positions()
+        .find(|&p| screen[p].symbol() == "▴")
+        .unwrap();
+    let col = pos.x + 2;
+    let underlined = |app: &mut App| {
+        rendered_buffer(app)[(col, pos.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    };
+    assert!(!underlined(&mut app));
+    app.update(mouse_event(MouseEventKind::Moved, col, pos.y));
+    assert!(underlined(&mut app));
+    app.update(mouse_event(MouseEventKind::Moved, pos.x - 1, pos.y));
+    assert!(!underlined(&mut app));
+    let left = MouseButton::Left;
+    app.update(mouse_event(MouseEventKind::Down(left), pos.x - 1, pos.y));
+    app.update(mouse_event(MouseEventKind::Drag(left), col, pos.y));
+    app.update(mouse_event(MouseEventKind::Up(left), col, pos.y));
+    assert!(matches!(
+        app.selection_state.take(),
+        Some(SelectionState::PendingCopy { .. })
+    ));
+    assert!(rendered(&mut app).contains("parser input"));
+    app.update(mouse_event(MouseEventKind::Down(left), col, pos.y));
+    app.update(mouse_event(MouseEventKind::Up(left), col, pos.y));
+    let text = rendered(&mut app);
+    assert!(!text.contains("parser input"));
+    assert!(text.contains("Show steps"));
+    assert!(text.contains("tests pass"));
+    assert!(text.contains("◷ 2s"));
 }
 
 #[test]

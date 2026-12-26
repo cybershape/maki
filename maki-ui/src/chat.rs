@@ -11,7 +11,9 @@ use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, ScrollPos};
 use crate::components::tool_display::{append_annotation, format_timestamp};
-use crate::components::tool_group::{self, CompactHover};
+use crate::components::tool_group;
+#[cfg(test)]
+use crate::components::tool_group::CompactHover;
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, CompactDetail, DisplayMessage, DisplayRole, GroupEntry,
     GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
@@ -36,7 +38,7 @@ use maki_providers::{
 };
 use maki_storage::id::MakiId;
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 
 use crate::repaint::{Cadence, Dirty};
@@ -541,12 +543,12 @@ impl Chat {
         self.messages_panel.toggle_click(row, area)
     }
 
-    pub(crate) fn compact_hover_at(&self, row: u16, col: u16, area: Rect) -> Option<CompactHover> {
-        self.messages_panel.compact_hover_at(row, col, area)
+    pub(crate) fn hover_messages(&mut self, pointer: Option<Position>, area: Rect) {
+        self.messages_panel.hover_messages(pointer, area);
     }
 
-    pub(crate) fn set_hovered_compact(&mut self, target: Option<CompactHover>) -> bool {
-        self.messages_panel.set_hovered_compact(target)
+    pub(crate) fn clear_hover(&mut self) {
+        self.hover_messages(None, Rect::default());
     }
 
     #[cfg(test)]

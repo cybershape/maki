@@ -103,7 +103,7 @@ impl CompactDetailModal {
     pub(crate) fn open_target(&mut self, chat: &mut Chat, target: CompactTarget) {
         self.open(chat.messages(), target);
         if self.is_open() {
-            chat.set_hovered_compact(None);
+            chat.clear_hover();
         }
     }
 

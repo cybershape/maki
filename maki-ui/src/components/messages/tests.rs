@@ -6075,6 +6075,7 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     });
 
     assert_eq!(panel.active_scope_goal(), Some("run parser tests"));
+    assert!(!buffer_text(&render(&mut panel, width, height)).contains("Hide steps"));
 
     panel.text_delta("running test suite");
     panel.tool_pending("b1".into(), BASH_TOOL_NAME);
@@ -6196,6 +6197,181 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
             .any(|r| r.contains("running test suite")),
         "clicking closed scope header must not collapse inner messages"
     );
+    let hide = scope_control(&closed_term, "▴");
+    assert_eq!(
+        panel.handle_click(hide.y, hide.x - 1, area),
+        ClickOutcome::None
+    );
+    assert_eq!(
+        panel.handle_click(hide.y, hide.x, area),
+        ClickOutcome::Handled
+    );
+    let folded = render(&mut panel, width, height);
+    let content = buffer_text(&folded);
+    assert!(content.contains("Scope · run parser tests"));
+    assert!(content.contains("▾ Show steps"));
+    assert!(content.contains("tests pass"));
+    assert!(content.contains(stats_summary));
+    assert!(!content.contains('├'));
+    assert!(!content.contains("running test suite"));
+    assert!(!content.contains("cargo test"));
+    let sel = make_sel(
+        &panel,
+        area,
+        (0, 0),
+        (panel.layout().total_rows() - 1, width - 1),
+    );
+    let copied = panel.extract_selection_text(&sel, area);
+    assert!(copied.contains("tests pass"));
+    assert!(copied.contains(stats_summary));
+    assert!(!copied.contains("running test suite"));
+    let show = scope_control(&folded, "▾");
+    assert_eq!(
+        panel.handle_click(show.y, show.x, area),
+        ClickOutcome::Handled
+    );
+    assert_eq!(rows_at(&mut panel), closed_rows);
+}
+
+fn scope_control(term: &ratatui::Terminal<TestBackend>, arrow: &str) -> Position {
+    let buf = term.backend().buffer();
+    buf.area
+        .positions()
+        .find(|&pos| buf[pos].symbol() == arrow)
+        .expect("scope control")
+}
+
+fn replayed_scope(id: &str, steps: &str, outcome: &str) -> [DisplayMessage; 3] {
+    let divider = |kind| {
+        DisplayMessage::new(
+            DisplayRole::ScopeDivider(Box::new(ScopeDividerRole {
+                scope_id: id.into(),
+                kind,
+            })),
+            String::new(),
+        )
+    };
+    [
+        divider(ScopeDividerKind::Start {
+            goal: GROUP_RESIZE_TEXT.into(),
+            started_at: None,
+            closed: true,
+        }),
+        DisplayMessage::new(DisplayRole::Assistant, steps.into()),
+        divider(ScopeDividerKind::End {
+            outcome: outcome.into(),
+            stats_line: None,
+        }),
+    ]
+}
+
+#[test]
+fn scope_without_steps_has_no_toggle() {
+    let [start, _, end] = replayed_scope("empty", "", "result only");
+    let mut panel = panel_with_msgs(&[], VIEW_WIDTH, VIEW_HEIGHT);
+    panel.load_messages(vec![start, end]);
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(text.contains("result only"));
+    assert!(!text.contains("Hide steps"));
+}
+
+#[test_case(26; "arrow_only")]
+#[test_case(VIEW_WIDTH; "full_label")]
+fn scope_toggle_survives_reflow_and_search_reveals_only_the_match(width: u16) {
+    let mut panel = panel_with_msgs(&[], width, VIEW_HEIGHT);
+    let history = Vec::from_iter(
+        replayed_scope("one", "first step", "first result")
+            .into_iter()
+            .chain(replayed_scope("two", "second step", "second result")),
+    );
+    panel.load_messages(history.clone());
+    let area = Rect::new(0, 0, width, VIEW_HEIGHT);
+    for _ in 0..2 {
+        let hide = scope_control(&render(&mut panel, width, VIEW_HEIGHT), "▴");
+        assert_eq!(
+            panel.handle_click(hide.y, hide.x, area),
+            ClickOutcome::Handled
+        );
+        let folded = render(&mut panel, width, VIEW_HEIGHT);
+        assert_eq!(scope_control(&folded, "▾").x, hide.x);
+    }
+    panel.cache.clear();
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert_eq!(text.matches("Show steps").count(), 2);
+    assert!(!text.contains("first step"));
+    assert!(!text.contains("second step"));
+    assert!(text.contains("first result") && text.contains("second result"));
+    let found = panel
+        .segment_search_texts()
+        .iter()
+        .position(|text| text.contains("second step"))
+        .unwrap();
+    panel.scroll_to_segment(found);
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(!text.contains("first step"));
+    assert!(text.contains("second step"));
+    panel.load_messages(history);
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert_eq!(text.matches("Hide steps").count(), 2);
+}
+
+#[test_case(true; "pinned")]
+#[test_case(false; "scrolled")]
+fn scope_toggle_anchors_the_result_after_long_steps(pinned: bool) {
+    let mut panel = panel_with_msgs(&[], VIEW_WIDTH, VIEW_HEIGHT);
+    let long = "many rows\n".repeat(usize::from(VIEW_HEIGHT) * 2);
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, long.clone()));
+    for msg in replayed_scope("long", &long, "first result line\nlast result line") {
+        panel.push(msg);
+    }
+    if !pinned {
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, long));
+        rebuild(&mut panel);
+        let end = panel.cache.find_by_msg_index(3).unwrap();
+        panel.scroll_to_segment(end);
+        panel.scroll(i32::from(VIEW_HEIGHT / 2));
+    }
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let expanded = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let hide = scope_control(&expanded, "▴");
+    panel.handle_click(hide.y, hide.x, area);
+    let folded = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(scope_control(&folded, "▾"), hide);
+    assert!(buffer_text(&folded).contains("last result line"));
+    assert_eq!(panel.auto_scroll(), pinned);
+    panel.handle_click(hide.y, hide.x, area);
+    assert_eq!(
+        buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT)),
+        buffer_text(&expanded)
+    );
+    if !pinned {
+        let last = area.bottom() - 1;
+        panel.scroll(i32::from(last - hide.y));
+        rebuild(&mut panel);
+        assert_eq!(panel.handle_click(last, hide.x, area), ClickOutcome::None);
+    }
+}
+
+#[test]
+fn scope_hides_inline_svg_and_preview_target() {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    let svg = format!("```svg\n{SVG_CODE}\n```");
+    panel.load_messages(replayed_scope("svg", &svg, "diagram ready").into());
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let hide = scope_control(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT), "▴");
+    assert!(!panel.visible_images.is_empty());
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    panel.handle_click(hide.y, hide.x, area);
+    let folded = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(panel.visible_images.is_empty());
+    assert!(buffer_text(&folded).contains("diagram ready"));
+    let show = scope_control(&folded, "▾");
+    panel.handle_click(show.y, show.x, area);
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    rebuild(&mut panel);
+    assert!(!panel.visible_images.is_empty());
 }
 
 #[test]

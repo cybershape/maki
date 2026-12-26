@@ -77,6 +77,11 @@ const SCOPE_BOX_BL: &str = "╰";
 const SCOPE_BOX_BR: &str = "╯";
 const SCOPE_LABEL: &str = "Scope";
 const MIN_SCOPE_TITLE_WIDTH: usize = 8;
+const HIDE_STEPS: &str = "▴ Hide steps";
+const SHOW_STEPS: &str = "▾ Show steps";
+const HIDE_ARROW: &str = "▴";
+const SHOW_ARROW: &str = "▾";
+const SCOPE_GAP: &str = " ";
 
 pub struct RoleStyle {
     pub marker: &'static str,
@@ -96,8 +101,57 @@ impl RoleStyle {
     }
 }
 
-pub fn build_scope_divider_lines(
+#[derive(PartialEq, Eq)]
+pub(super) enum ScopeSteps {
+    Unavailable,
+    Expanded,
+    Collapsed,
+}
+
+fn scope_title_space(width: usize, tail_width: usize) -> usize {
+    let fixed =
+        SCOPE_BOX_TL.width() + SCOPE_LABEL.width() + ANNOTATION_SEP.width() + SCOPE_GAP.width();
+    width.saturating_sub(fixed + tail_width)
+}
+
+fn scope_toggle(width: usize, steps: ScopeSteps) -> Vec<Span<'static>> {
+    let (label, arrow) = match steps {
+        ScopeSteps::Unavailable => return Vec::new(),
+        ScopeSteps::Expanded => (HIDE_STEPS, HIDE_ARROW),
+        ScopeSteps::Collapsed => (SHOW_STEPS, SHOW_ARROW),
+    };
+    let room = scope_title_space(width, SCOPE_BOX_TR_CLOSED.width() + 2 * SCOPE_GAP.width());
+    let text = if room >= MIN_SCOPE_TITLE_WIDTH + label.width() {
+        label
+    } else if room > arrow.width() {
+        arrow
+    } else {
+        return Vec::new();
+    };
+    vec![
+        Span::raw(SCOPE_GAP),
+        Span::styled(text, theme::current().tool_dim),
+        Span::raw(SCOPE_GAP),
+    ]
+}
+
+pub(super) fn scope_toggle_columns(line: &Line<'_>) -> Option<Range<u16>> {
+    let [.., label, gap, edge] = line.spans.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        label.content.as_ref(),
+        HIDE_STEPS | SHOW_STEPS | HIDE_ARROW | SHOW_ARROW
+    ) {
+        return None;
+    }
+    let end = line.width() - gap.width() - edge.width();
+    Some((end - label.width()) as u16..end as u16)
+}
+
+pub(super) fn build_scope_divider_lines(
     role: &ScopeDividerRole,
+    steps: ScopeSteps,
     width: u16,
     elapsed_ms: u128,
 ) -> Vec<Line<'static>> {
@@ -110,7 +164,9 @@ pub fn build_scope_divider_lines(
             started_at,
             closed,
         } => {
-            let (right_spans, tail) = if *closed {
+            let (right_spans, tail) = if steps == ScopeSteps::Collapsed {
+                (scope_toggle(total_w, steps), SCOPE_BOX_TR_CLOSED)
+            } else if *closed {
                 (Vec::new(), SCOPE_BOX_TR_CLOSED)
             } else {
                 let (spin, spin_style) = busy_spinner_frame(elapsed_ms);
@@ -132,7 +188,14 @@ pub fn build_scope_divider_lines(
             let trimmed = outcome.trim();
             let mut lines = Vec::new();
             if !trimmed.is_empty() || stats_line.is_some() {
-                lines.push(horizontal_box_border(SCOPE_BOX_ML, SCOPE_BOX_MR, total_w));
+                if steps != ScopeSteps::Collapsed {
+                    lines.push(horizontal_box_border(
+                        SCOPE_BOX_ML,
+                        SCOPE_BOX_MR,
+                        total_w,
+                        scope_toggle(total_w, steps),
+                    ));
+                }
                 lines.push(boxed_span_line(Span::raw(""), total_w));
             }
             if !trimmed.is_empty() {
@@ -148,23 +211,33 @@ pub fn build_scope_divider_lines(
                 let shown = truncate_to_width(stats, inner_w);
                 lines.push(boxed_span_line(Span::styled(shown, t.tool_dim), total_w));
             }
-            lines.push(horizontal_box_border(SCOPE_BOX_BL, SCOPE_BOX_BR, total_w));
+            lines.push(horizontal_box_border(
+                SCOPE_BOX_BL,
+                SCOPE_BOX_BR,
+                total_w,
+                Vec::new(),
+            ));
             lines
         }
     }
 }
 
-fn horizontal_box_border(left: &str, right: &str, total_w: usize) -> Line<'static> {
+fn horizontal_box_border(
+    left: &'static str,
+    right: &'static str,
+    total_w: usize,
+    toggle: Vec<Span<'static>>,
+) -> Line<'static> {
     let t = theme::current();
-    let edges = left.width() + right.width();
+    let edges = left.width() + right.width() + toggle.iter().map(Span::width).sum::<usize>();
     if total_w < edges {
         return Line::from(Span::styled("─".repeat(total_w), t.horizontal_rule));
     }
     let fill = "─".repeat(total_w - edges);
-    Line::from(Span::styled(
-        format!("{left}{fill}{right}"),
-        t.horizontal_rule,
-    ))
+    let mut spans = vec![Span::styled(format!("{left}{fill}"), t.horizontal_rule)];
+    spans.extend(toggle);
+    spans.push(Span::styled(right, t.horizontal_rule));
+    Line::from(spans)
 }
 
 fn boxed_span_line(content: Span<'static>, total_w: usize) -> Line<'static> {
@@ -192,10 +265,7 @@ fn build_scope_top_border(
     let t = theme::current();
     let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
     let tail_w = tail.width();
-    let fixed_left_w = SCOPE_BOX_TL.width() + SCOPE_LABEL.width() + ANNOTATION_SEP.width();
-    let avail_for_title = total_w
-        .saturating_sub(fixed_left_w + right_w + tail_w + 1)
-        .max(MIN_SCOPE_TITLE_WIDTH);
+    let avail_for_title = scope_title_space(total_w, right_w + tail_w);
     let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let shown_title = truncate_to_width(&clean_title, avail_for_title);
 
@@ -203,7 +273,7 @@ fn build_scope_top_border(
         Span::styled(SCOPE_BOX_TL, t.horizontal_rule),
         Span::styled(SCOPE_LABEL, t.panel_title),
         Span::styled(ANNOTATION_SEP, t.tool_dim),
-        Span::styled(format!("{shown_title} "), t.assistant),
+        Span::styled(format!("{shown_title}{SCOPE_GAP}"), t.assistant),
     ];
 
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();

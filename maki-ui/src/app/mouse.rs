@@ -80,27 +80,20 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                self.chats[self.active_chat].set_hovered_compact(None);
+                self.chats[self.active_chat].clear_hover();
                 self.handle_drag(event.row, event.column);
             }
             MouseEventKind::Moved => {
-                if self.compact_detail.is_open() || self.has_modal_overlay() {
-                    self.chats[self.active_chat].set_hovered_compact(None);
-                    return;
-                }
-                if let Some(zone) = self.zone_at(event.row, event.column)
-                    && zone.zone == SelectionZone::Messages
-                {
-                    let area = self.msg_area();
-                    let target = self.chats[self.active_chat].compact_hover_at(
-                        event.row,
-                        event.column,
-                        area,
-                    );
-                    self.chats[self.active_chat].set_hovered_compact(target);
-                } else {
-                    self.chats[self.active_chat].set_hovered_compact(None);
-                }
+                let over_messages = !self.compact_detail.is_open()
+                    && !self.has_modal_overlay()
+                    && self
+                        .zone_at(event.row, event.column)
+                        .is_some_and(|zone| zone.zone == SelectionZone::Messages);
+                let area = self.msg_area();
+                self.chats[self.active_chat].hover_messages(
+                    over_messages.then_some(Position::new(event.column, event.row)),
+                    area,
+                );
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(SelectionState::Dragging { sel, .. }) = self.selection_state {

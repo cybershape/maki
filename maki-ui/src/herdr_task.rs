@@ -404,11 +404,9 @@ impl Pane {
                 self.input.handle_click(bottom, event.row, event.column)
             }
             MouseEventKind::Moved => {
-                let target =
-                    (log.contains(pos) && !self.detail.is_open() && !self.permission.is_open())
-                        .then(|| self.chat.compact_hover_at(event.row, event.column, log))
-                        .flatten();
-                self.chat.set_hovered_compact(target);
+                let over_log =
+                    log.contains(pos) && !self.detail.is_open() && !self.permission.is_open();
+                self.chat.hover_messages(over_log.then_some(pos), log);
             }
             _ => {}
         }
