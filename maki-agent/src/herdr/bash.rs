@@ -202,10 +202,7 @@ pub async fn worker<F: FnOnce(TaskEnd)>(
     Ok(code)
 }
 
-async fn write_command_header(
-    out: &mut (impl AsyncWrite + Unpin),
-    script: &str,
-) -> io::Result<()> {
+async fn write_command_header(out: &mut (impl AsyncWrite + Unpin), script: &str) -> io::Result<()> {
     let body = script.trim_end_matches(['\r', '\n']);
     if body.is_empty() {
         return Ok(());

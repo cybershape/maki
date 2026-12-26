@@ -2728,8 +2728,7 @@ const GATHER_BRACKET_HINT_SUBSTR: &str =
     "`gather(...)` takes comma-separated arguments closed with `)`, not `])`";
 const GATHER_UNCLOSED_HINT_SUBSTR: &str =
     "`gather(...)` is missing a closing `)` before the end of the script.";
-const REGEX_FLAGS_HINT_SUBSTR: &str =
-    "Invalid regex flags or an unexpected token after `/regex/` usually mean an unescaped `/` inside a `/regex/` literal terminated it early.";
+const REGEX_FLAGS_HINT_SUBSTR: &str = "Invalid regex flags or an unexpected token after `/regex/` usually mean an unescaped `/` inside a `/regex/` literal terminated it early.";
 const REGEX_UNCLOSED_HINT_SUBSTR: &str =
     "A `/regex/` literal was not closed with `/` before the end of the line";
 const OBJECT_KEY_HINT_SUBSTR: &str = "Never pass bare positional values inside `{ ... }`.";
