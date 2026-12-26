@@ -114,7 +114,7 @@ fn scope_title_space(width: usize, tail_width: usize) -> usize {
     width.saturating_sub(fixed + tail_width)
 }
 
-fn scope_toggle(width: usize, steps: ScopeSteps) -> Vec<Span<'static>> {
+fn scope_toggle(width: usize, steps: &ScopeSteps) -> Vec<Span<'static>> {
     let (label, arrow) = match steps {
         ScopeSteps::Unavailable => return Vec::new(),
         ScopeSteps::Expanded => (HIDE_STEPS, HIDE_ARROW),
@@ -165,7 +165,7 @@ pub(super) fn build_scope_divider_lines(
             closed,
         } => {
             let (right_spans, tail) = if steps == ScopeSteps::Collapsed {
-                (scope_toggle(total_w, steps), SCOPE_BOX_TR_CLOSED)
+                (scope_toggle(total_w, &steps), SCOPE_BOX_TR_CLOSED)
             } else if *closed {
                 (Vec::new(), SCOPE_BOX_TR_CLOSED)
             } else {
@@ -184,27 +184,29 @@ pub(super) fn build_scope_divider_lines(
         ScopeDividerKind::End {
             outcome,
             stats_line,
+            replayed,
         } => {
             let trimmed = outcome.trim();
             let mut lines = Vec::new();
-            if !trimmed.is_empty() || stats_line.is_some() {
+            let has_result = !trimmed.is_empty() || stats_line.is_some();
+            if has_result {
                 if steps != ScopeSteps::Collapsed {
                     lines.push(horizontal_box_border(
                         SCOPE_BOX_ML,
                         SCOPE_BOX_MR,
                         total_w,
-                        scope_toggle(total_w, steps),
+                        scope_toggle(total_w, &steps),
                     ));
                 }
                 lines.push(boxed_span_line(Span::raw(""), total_w));
             }
             if !trimmed.is_empty() {
                 push_scope_outcome_lines(&mut lines, trimmed, total_w);
-            }
-            if let Some(stats) = stats_line {
-                if !trimmed.is_empty() {
+                if *replayed || stats_line.is_some() {
                     lines.push(boxed_span_line(Span::raw(""), total_w));
                 }
+            }
+            if let Some(stats) = stats_line {
                 let inner_w = total_w
                     .saturating_sub(SCOPE_BOX_VL.width() + SCOPE_BOX_VR.width())
                     .max(1);
@@ -215,7 +217,11 @@ pub(super) fn build_scope_divider_lines(
                 SCOPE_BOX_BL,
                 SCOPE_BOX_BR,
                 total_w,
-                Vec::new(),
+                if !has_result && steps == ScopeSteps::Expanded {
+                    scope_toggle(total_w, &steps)
+                } else {
+                    Vec::new()
+                },
             ));
             lines
         }

@@ -946,7 +946,7 @@ pub fn history_to_display(
             ..
         }) = display.last_mut()
         {
-            g.sealed = true;
+            g.seal();
         }
     };
     for item in display_order(messages) {
@@ -1066,6 +1066,7 @@ pub fn history_to_display(
                                         kind: ScopeDividerKind::End {
                                             outcome: closed.outcome.clone(),
                                             stats_line: None,
+                                            replayed: true,
                                         },
                                     })),
                                     String::new(),
@@ -1651,6 +1652,7 @@ mod tests {
                     ScopeDividerKind::End {
                         outcome,
                         stats_line,
+                        ..
                     } => Some((outcome.clone(), stats_line.clone())),
                     _ => None,
                 },
@@ -1697,6 +1699,7 @@ mod tests {
                     ScopeDividerKind::End {
                         outcome,
                         stats_line,
+                        ..
                     } => Some((outcome.clone(), stats_line.clone())),
                     _ => None,
                 },

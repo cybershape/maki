@@ -3917,7 +3917,7 @@ fn panel_with_sealed_groups(tools: usize, thinking: usize, groups: usize) -> Mes
                 started_at: None,
                 duration: None,
                 waiting_since: None,
-                expanded: false,
+                expanded: true,
             })),
             String::new(),
         ));
@@ -4379,7 +4379,7 @@ fn compact_batch_children_follow_snapshots(restored: bool, cancelled: bool) {
     );
     assert!(!panel.live_bufs.contains_key(TOOL_ID));
 
-    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    toggle_first_compact_group(&mut panel, view_area());
     let target = panel.compact_target_at(2, view_area()).expect("child row");
     let seg_idx = panel.cache.find_by_tool_id(&target.group_id).unwrap();
     let shows_duration = |panel: &MessagesPanel| {
@@ -4599,14 +4599,14 @@ fn compact_tools_state_text_transitions() {
         .collect();
     assert!(h2.contains("Running… · 1 tool"));
 
-    // 3. Done: single completed tool renders header and row in group
     panel.tool_done(done("call-1"));
     panel.seal_open_group();
     let DisplayRole::ToolGroup(g) = &panel.messages[0].role else {
         panic!()
     };
     let tl3 = tool_group::build_tool_group_lines(g, 80, 0, tool_group::DEFAULT_COMPACT_LINES, None);
-    assert_eq!(tl3.lines.len(), 2);
+    assert_eq!(tl3.lines.len(), 1);
+    assert!(tl3.lines[0].to_string().ends_with("1 hidden"));
     let h3: String = tl3.lines[0]
         .spans
         .iter()
@@ -4863,7 +4863,7 @@ fn compact_tools_header_snapshot_updates_group_entry_summary(
     });
     panel.tool_done(done(TOOL_ID));
     panel.seal_open_group();
-    panel.rebuild_line_cache(&mut Vec::new());
+    toggle_first_compact_group(&mut panel, view_area());
 
     panel.tool_header_snapshot(TOOL_ID, BufferSnapshot::plain_text(header.into()), Some(1));
 
@@ -5422,13 +5422,31 @@ fn hovering_compact_row_switches_icon_to_open_symbol_and_reverts() {
     );
 }
 
+fn panel_with_active_group(tools: usize, thinking: usize, limit: usize) -> MessagesPanel {
+    let mut panel = panel_with_sealed_groups(tools, thinking, 1);
+    panel.compact_lines = limit;
+    let DisplayRole::ToolGroup(group) = &mut panel.messages[0].role else {
+        panic!()
+    };
+    group.sealed = false;
+    group.expanded = false;
+    panel
+}
+
+fn toggle_first_compact_group(panel: &mut MessagesPanel, area: Rect) {
+    render(panel, area.width, area.height);
+    let seg = &panel.cache.segments()[0];
+    let col =
+        seg.left_cols(area.width) + tool_group::toggle_columns(&seg.lines()[0]).unwrap().start;
+    assert_eq!(panel.handle_click(0, col, area), ClickOutcome::Handled);
+}
+
 #[test_case(0; "header_only")]
 #[test_case(3; "custom_window")]
 #[test_case(10; "default_window")]
-fn compact_header_expands_hidden_rows(limit: usize) {
+fn compact_header_toggles_rows_and_sealing_resets_expansion(limit: usize) {
     const TOTAL: usize = 15;
-    let mut panel = panel_with_sealed_groups(TOTAL, 0, 1);
-    panel.compact_lines = limit;
+    let mut panel = panel_with_active_group(TOTAL, 0, limit);
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let area = view_area();
     let seg = &panel.cache.segments()[0];
@@ -5439,7 +5457,7 @@ fn compact_header_expands_hidden_rows(limit: usize) {
             .to_string()
             .ends_with(&format!(" · {} hidden", TOTAL - limit))
     );
-    let col = seg.left_cols(area.width) + tool_group::hidden_columns(header).unwrap().start;
+    let col = seg.left_cols(area.width) + tool_group::toggle_columns(header).unwrap().start;
     if limit > 0 {
         assert_eq!(
             panel.compact_target_at(1, area).unwrap().entry,
@@ -5452,7 +5470,7 @@ fn compact_header_expands_hidden_rows(limit: usize) {
     }
     assert_eq!(panel.handle_click(0, col - 1, area), ClickOutcome::None);
     let hover = panel.compact_hover_at(0, col, area);
-    assert!(matches!(hover, Some(CompactHover::Hidden(_))));
+    assert!(matches!(hover, Some(CompactHover::Toggle(_))));
     panel.set_hovered_compact(hover);
     let label = panel.cache.segments()[0].lines()[0].spans.last().unwrap();
     assert!(label.style.add_modifier.contains(Modifier::UNDERLINED));
@@ -5463,7 +5481,20 @@ fn compact_header_expands_hidden_rows(limit: usize) {
         TOTAL - 1
     );
     assert!(panel.hovered_compact().is_none());
-    assert!(tool_group::hidden_columns(&panel.cache.segments()[0].lines()[0]).is_none());
+    panel.seal_open_group();
+    let area = Rect::new(0, 0, VIEW_WIDTH, TOTAL as u16 / 2);
+    let folded = buffer_text(&render(&mut panel, area.width, area.height));
+    assert!(folded.contains(&format!("{TOTAL} hidden")));
+    assert_eq!(panel.cache.segments()[0].lines().len(), 1);
+    toggle_first_compact_group(&mut panel, area);
+    let expanded = buffer_text(&render(&mut panel, area.width, area.height));
+    assert!(expanded.contains(&format!("{TOTAL} shown")));
+    assert_eq!(panel.cache.segments()[0].lines().len(), TOTAL + 1);
+    toggle_first_compact_group(&mut panel, area);
+    assert_eq!(
+        buffer_text(&render(&mut panel, area.width, area.height)),
+        folded
+    );
 }
 
 #[test_case(VIEW_WIDTH; "normal")]
@@ -5494,7 +5525,7 @@ fn compact_window_keeps_scroll_stable_on_batch_completion(width: u16) {
         assert_eq!(panel.scroll_pos(), scroll);
         let seg = panel.cache.segments().last().unwrap();
         assert_eq!(seg.text_height(width), LIMIT as u16 + 1);
-        assert!(tool_group::hidden_columns(&seg.lines()[0]).is_some());
+        assert!(tool_group::toggle_columns(&seg.lines()[0]).is_some());
         for y in 0..HEIGHT - LIMIT as u16 - 1 {
             for x in 0..width {
                 assert_eq!(
@@ -5536,7 +5567,10 @@ fn compact_window_keeps_scroll_stable_on_batch_completion(width: u16) {
     panel.set_hovered_compact(hover);
     check(&mut panel);
     panel.seal_open_group();
-    check(&mut panel);
+    render(&mut panel, width, HEIGHT);
+    let lines = panel.cache.segments().last().unwrap().lines();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].to_string().ends_with("7 hidden"));
 }
 
 #[test_case(1, 0; "keeps_parent_only")]
@@ -5544,8 +5578,7 @@ fn compact_window_keeps_scroll_stable_on_batch_completion(width: u16) {
 #[test_case(3, 2; "keeps_two_children")]
 fn compact_window_preserves_batch_child_targets(limit: usize, visible_children: usize) {
     const CHILDREN: usize = 4;
-    let mut panel = panel_with_sealed_groups(1, 1, 1);
-    panel.compact_lines = limit;
+    let mut panel = panel_with_active_group(1, 1, limit);
     let DisplayRole::ToolGroup(group) = &mut panel.messages[0].role else {
         panic!()
     };
@@ -6265,6 +6298,13 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
 
     assert_eq!(panel.active_scope_goal(), None);
 
+    let folded = render(&mut panel, width, height);
+    let show = scope_control(&folded, "▾");
+    assert!(!buffer_text(&folded).contains("running test suite"));
+    assert_eq!(
+        panel.handle_click(show.y, show.x, area),
+        ClickOutcome::Handled
+    );
     let closed_rows = rows_at(&mut panel);
     let closed_top = closed_rows
         .iter()
@@ -6385,6 +6425,7 @@ fn replayed_scope(id: &str, steps: &str, outcome: &str) -> [DisplayMessage; 3] {
         divider(ScopeDividerKind::End {
             outcome: outcome.into(),
             stats_line: None,
+            replayed: true,
         }),
     ]
 }
@@ -6422,7 +6463,7 @@ fn hidden_tool_is_deferred_until_search_reveals_it() {
     panel.tool_done(done_with_instructions(CALL));
     let tool = panel.messages.pop().unwrap();
     panel.load_messages(vec![open, tool, close]);
-    panel.collapsed_scopes.insert(SCOPE.into());
+
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     assert!(seg_text(&panel, CALL).is_empty());
     let idx = panel.cache.find_by_tool_id(CALL).unwrap();
@@ -6434,6 +6475,66 @@ fn hidden_tool_is_deferred_until_search_reveals_it() {
 }
 
 #[test]
+fn scope_next_folds_the_previous_scope_and_its_compact_group_independently() {
+    let mut panel = compact_panel();
+    for (id, tool, goal) in [
+        ("s1", "scope_open", "first"),
+        ("s2", "scope_next", "second"),
+    ] {
+        panel.tool_start(ToolStartEvent {
+            raw_input: Some(serde_json::json!({"goal": goal, "outcome": "done"})),
+            ..start(id, tool)
+        });
+        panel.tool_done(ToolDoneEvent {
+            tool: tool.into(),
+            ..done(id)
+        });
+        panel.thinking_delta(goal);
+    }
+    let area = view_area();
+    let folded = render(&mut panel, area.width, area.height);
+    assert_eq!(panel.active_scope_goal(), Some("second"));
+    assert!(!buffer_text(&folded).contains("1 hidden"));
+    let show = scope_control(&folded, "▾");
+    panel.handle_click(show.y, show.x, area);
+    let text = buffer_text(&render(&mut panel, area.width, area.height));
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("1 hidden"))
+        .unwrap();
+    let col = line.split_once("1 hidden").unwrap().0.chars().count();
+    assert_eq!(
+        panel.handle_click(row as u16, col as u16, area),
+        ClickOutcome::Handled
+    );
+    let text = buffer_text(&render(&mut panel, area.width, area.height));
+    assert!(text.contains("1 shown"));
+    assert!(text.contains("Hide steps"));
+}
+
+#[test_case(false; "collapsed")]
+#[test_case(true; "expanded")]
+fn replayed_scope_pads_both_sides_of_the_outcome(expanded: bool) {
+    let mut panel = panel_with_msgs(&[], VIEW_WIDTH, VIEW_HEIGHT);
+    panel.load_messages(replayed_scope("one", "step", "first line\nlast line").into());
+    if expanded {
+        panel.expanded_scopes.insert("one".into());
+    }
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let rows: Vec<_> = text.lines().collect();
+    let first = rows
+        .iter()
+        .position(|row| row.contains("first line"))
+        .unwrap();
+    let blank = format!("│{}│", " ".repeat(usize::from(VIEW_WIDTH) - 2));
+    assert_eq!(rows[first - 1], blank);
+    assert!(rows[first + 1].contains("last line"));
+    assert_eq!(rows[first + 2], blank);
+    assert!(rows[first + 3].starts_with('╰'));
+}
+
+#[test]
 fn scope_without_steps_has_no_toggle() {
     let [start, _, end] = replayed_scope("empty", "", "result only");
     let mut panel = panel_with_msgs(&[], VIEW_WIDTH, VIEW_HEIGHT);
@@ -6441,6 +6542,7 @@ fn scope_without_steps_has_no_toggle() {
     let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
     assert!(text.contains("result only"));
     assert!(!text.contains("Hide steps"));
+    assert!(!text.contains("Show steps"));
 }
 
 #[test_case(26; "arrow_only")]
@@ -6454,15 +6556,18 @@ fn scope_toggle_survives_reflow_and_search_reveals_only_the_match(width: u16) {
     );
     panel.load_messages(history.clone());
     let area = Rect::new(0, 0, width, VIEW_HEIGHT);
-    for _ in 0..2 {
-        let hide = scope_control(&render(&mut panel, width, VIEW_HEIGHT), "▴");
-        assert_eq!(
-            panel.handle_click(hide.y, hide.x, area),
-            ClickOutcome::Handled
-        );
-        let folded = render(&mut panel, width, VIEW_HEIGHT);
-        assert_eq!(scope_control(&folded, "▾").x, hide.x);
-    }
+    let show = scope_control(&render(&mut panel, width, VIEW_HEIGHT), "▾");
+    assert_eq!(
+        panel.handle_click(show.y, show.x, area),
+        ClickOutcome::Handled
+    );
+    panel.cache.clear();
+    let hide = scope_control(&render(&mut panel, width, VIEW_HEIGHT), "▴");
+    assert_eq!(hide.x, show.x);
+    assert_eq!(
+        panel.handle_click(hide.y, hide.x, area),
+        ClickOutcome::Handled
+    );
     panel.cache.clear();
     let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
     assert_eq!(text.matches("Show steps").count(), 2);
@@ -6480,7 +6585,7 @@ fn scope_toggle_survives_reflow_and_search_reveals_only_the_match(width: u16) {
     assert!(text.contains("second step"));
     panel.load_messages(history);
     let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
-    assert_eq!(text.matches("Hide steps").count(), 2);
+    assert_eq!(text.matches("Show steps").count(), 2);
 }
 
 #[test_case(true; "pinned")]
@@ -6492,6 +6597,7 @@ fn scope_toggle_anchors_the_result_after_long_steps(pinned: bool) {
     for msg in replayed_scope("long", &long, "first result line\nlast result line") {
         panel.push(msg);
     }
+    panel.expanded_scopes.insert("long".into());
     if !pinned {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, long));
         rebuild(&mut panel);
@@ -6529,6 +6635,7 @@ fn scope_hides_inline_svg_and_preview_target() {
     let mut panel = svg_panel(ProtocolType::Kitty);
     let svg = format!("```svg\n{SVG_CODE}\n```");
     panel.load_messages(replayed_scope("svg", &svg, "diagram ready").into());
+    panel.expanded_scopes.insert("svg".into());
     rebuild(&mut panel);
     finish_images(&mut panel);
     let hide = scope_control(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT), "▴");
@@ -6585,7 +6692,8 @@ fn close_open_scope_on_compaction_completes_box_border_without_divider() {
         .iter()
         .find(|r| r.starts_with("╭─ Scope · debug server"))
         .expect("closed top border");
-    assert!(top.ends_with("─╮"), "{top:?}");
+    assert!(top.ends_with("▾ Show steps ╮"), "{top:?}");
+    assert!(!rows.iter().any(|row| row.contains("checking logs")));
     assert!(
         !top.contains("00:"),
         "closed top must drop live timer: {top:?}"
@@ -6602,6 +6710,14 @@ fn close_open_scope_on_compaction_completes_box_border_without_divider() {
         rows.iter().any(|r| r.starts_with(" ❯ continue")),
         "post-compaction messages must render outside scope box: {rows:?}"
     );
+    let area = Rect::new(0, 0, width, height);
+    let show = scope_control(&render(&mut panel, width, height), "▾");
+    panel.handle_click(show.y, show.x, area);
+    let expanded = render(&mut panel, width, height);
+    assert!(buffer_text(&expanded).contains("checking logs"));
+    let hide = scope_control(&expanded, "▴");
+    panel.handle_click(hide.y, hide.x, area);
+    assert_eq!(rows_at(&mut panel), rows);
 }
 
 #[test]
@@ -6664,6 +6780,8 @@ fn open_scope_floats_on_blank_frame_row_and_closed_box_pads_outcome() {
         ..done("s2")
     });
 
+    let show = scope_control(&render(&mut panel, width, height), "▾");
+    panel.handle_click(show.y, show.x, Rect::new(0, 0, width, height));
     let closed_rows = rows_at(&mut panel);
     let split = closed_rows
         .iter()

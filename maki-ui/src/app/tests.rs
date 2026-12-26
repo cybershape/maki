@@ -14711,6 +14711,7 @@ fn scope_app() -> App {
         divider(ScopeDividerKind::End {
             outcome: "tests pass".into(),
             stats_line: Some("◷ 2s".into()),
+            replayed: true,
         }),
     ]);
     app
@@ -14723,7 +14724,7 @@ fn scope_step_link_hover_click_and_drag() {
     let pos = screen
         .area
         .positions()
-        .find(|&p| screen[p].symbol() == "▴")
+        .find(|&p| screen[p].symbol() == "▾")
         .unwrap();
     let col = pos.x + 2;
     let underlined = |app: &mut App| {
@@ -14744,12 +14745,12 @@ fn scope_step_link_hover_click_and_drag() {
         app.selection_state.take(),
         Some(SelectionState::PendingCopy { .. })
     ));
-    assert!(rendered(&mut app).contains("parser input"));
+    assert!(!rendered(&mut app).contains("parser input"));
     app.update(mouse_event(MouseEventKind::Down(left), col, pos.y));
     app.update(mouse_event(MouseEventKind::Up(left), col, pos.y));
     let text = rendered(&mut app);
-    assert!(!text.contains("parser input"));
-    assert!(text.contains("Show steps"));
+    assert!(text.contains("parser input"));
+    assert!(text.contains("Hide steps"));
     assert!(text.contains("tests pass"));
     assert!(text.contains("◷ 2s"));
 }

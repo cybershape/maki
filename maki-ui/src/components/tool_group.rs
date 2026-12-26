@@ -31,6 +31,7 @@ const RAIL_LAST: &str = "└─ ";
 const PARENT_RAIL: &str = "│  ";
 const CHILD_LINK: &str = "─ ";
 const HIDDEN_SUFFIX: &str = " hidden";
+const SHOWN_SUFFIX: &str = " shown";
 const MAX_CHILD_LABEL_WIDTH: usize = 16;
 const CHILD_INDENT: &str = "   ";
 pub(super) const BATCH_TOOL: &str = "batch";
@@ -855,21 +856,24 @@ pub fn compact_interactive_columns(line: &Line<'_>) -> Option<Range<u16>> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CompactHover {
     Row(CompactTarget),
-    Hidden(String),
+    Toggle(String),
 }
 
 impl CompactHover {
     pub fn group_id(&self) -> &str {
         match self {
             Self::Row(target) => &target.group_id,
-            Self::Hidden(id) => id,
+            Self::Toggle(id) => id,
         }
     }
 }
 
-pub(super) fn hidden_columns(header: &Line<'_>) -> Option<Range<u16>> {
+pub(super) fn toggle_columns(header: &Line<'_>) -> Option<Range<u16>> {
     let label = header.spans.last()?;
-    if !label.content.ends_with(HIDDEN_SUFFIX) && !label.content.starts_with('+') {
+    if !label.content.ends_with(HIDDEN_SUFFIX)
+        && !label.content.ends_with(SHOWN_SUFFIX)
+        && !label.content.starts_with(['+', '-'])
+    {
         return None;
     }
     let end = header.width() as u16;
@@ -885,22 +889,25 @@ fn child_count(entry: &GroupEntry) -> usize {
 
 pub(super) struct CompactWindow<'a> {
     group: &'a ToolGroupRole,
-    hidden: usize,
+    folded_rows: usize,
 }
 
 impl<'a> CompactWindow<'a> {
     pub fn new(group: &'a ToolGroupRole, limit: usize) -> Self {
-        let hidden = if group.expanded {
-            0
-        } else {
-            let rows = group.entries.len() + group.entries.iter().map(child_count).sum::<usize>();
-            rows.saturating_sub(limit)
-        };
-        Self { group, hidden }
+        let rows = group.entries.len() + group.entries.iter().map(child_count).sum::<usize>();
+        let limit = if group.sealed { 0 } else { limit };
+        Self {
+            group,
+            folded_rows: rows.saturating_sub(limit),
+        }
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (usize, &'a GroupEntry, Range<usize>)> {
-        let mut skip = self.hidden;
+        let mut skip = if self.group.expanded {
+            0
+        } else {
+            self.folded_rows
+        };
         self.group
             .entries
             .iter()
@@ -1222,10 +1229,15 @@ pub fn build_tool_group_lines(
     }
     let header_width = usize::from(width);
     let mut title_width = header_width;
-    let hidden_label = if window.hidden > 0 {
-        let mut label = format!("{}{HIDDEN_SUFFIX}", window.hidden);
+    let toggle_label = if window.folded_rows > 0 {
+        let (suffix, sign) = if group.expanded {
+            (SHOWN_SUFFIX, '-')
+        } else {
+            (HIDDEN_SUFFIX, '+')
+        };
+        let mut label = format!("{}{suffix}", window.folded_rows);
         if label.width() > header_width {
-            label = format!("+{}", window.hidden);
+            label = format!("{sign}{}", window.folded_rows);
         }
         title_width = header_width.saturating_sub(label.width() + REASON_SEP.width());
         Some(label)
@@ -1243,11 +1255,11 @@ pub fn build_tool_group_lines(
         }
         fit_spans(&mut header_spans, title_width);
     }
-    if let Some(label) = hidden_label {
+    if let Some(label) = toggle_label {
         if !header_spans.is_empty() {
             header_spans.push(Span::styled(REASON_SEP, theme.tool_dim));
         }
-        let style = if matches!(hovered, Some(CompactHover::Hidden(_))) {
+        let style = if matches!(hovered, Some(CompactHover::Toggle(_))) {
             theme.accent.add_modifier(Modifier::UNDERLINED)
         } else {
             theme.status_dim
@@ -1382,7 +1394,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
 
         let hover_target = CompactTarget {
@@ -1465,7 +1477,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
         if followed_by_tool {
             group
@@ -1562,7 +1574,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
@@ -1797,7 +1809,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
@@ -1849,7 +1861,7 @@ mod tests {
 
         let group = ToolGroupRole {
             id: "group-1".into(),
-            sealed: true,
+            sealed: false,
             entries,
             started_at: None,
             duration: None,
@@ -2121,7 +2133,7 @@ mod tests {
             started_at: None,
             duration: Some(Duration::from_secs(10)),
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
@@ -2163,14 +2175,14 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        assert_eq!(tl.lines.len(), 11);
+        assert_eq!(tl.lines.len(), 1);
         let header: String = tl.lines[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(header.contains("Worked for 1m35s · 22 tools"));
-        assert!(tl.lines[0].to_string().ends_with(" · 12 hidden"));
+        assert!(tl.lines[0].to_string().ends_with(" · 22 hidden"));
     }
 
     #[test]
@@ -2212,14 +2224,14 @@ mod tests {
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
-        assert_eq!(tl.lines.len(), 11);
+        assert_eq!(tl.lines.len(), 1);
         let header: String = tl.lines[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(header.contains("· 10 tools · 2 thinking blocks"));
-        assert!(tl.lines[0].to_string().ends_with(" · 2 hidden"));
+        assert!(tl.lines[0].to_string().ends_with(" · 12 hidden"));
     }
 
     #[test_case(true; "active")]
@@ -2240,7 +2252,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: !active,
         };
 
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
@@ -2576,7 +2588,7 @@ mod tests {
             started_at: None,
             duration: None,
             waiting_since: None,
-            expanded: false,
+            expanded: true,
         };
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
         assert_eq!(
@@ -2713,7 +2725,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_group_renders_all_entries_without_hidden_notice() {
+    fn expanded_group_renders_all_entries_with_shown_count() {
         let child = GroupToolEntry {
             id: String::new(),
             name: Arc::from("read"),
@@ -2747,7 +2759,7 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed_text.contains("· 5 hidden"));
+        assert!(collapsed_text.contains("· 15 hidden"));
 
         let group_expanded = ToolGroupRole {
             id: "group".into(),
@@ -2766,7 +2778,7 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!expanded_text.contains("hidden"));
+        assert!(expanded_text.contains("· 15 shown"));
         // 1 header line + 15 entry lines = 16 lines
         assert_eq!(tl_expanded.lines.len(), 16);
     }
@@ -2793,7 +2805,7 @@ mod tests {
 
         let group = ToolGroupRole {
             id: "group-1".into(),
-            sealed: true,
+            sealed: false,
             entries,
             started_at: None,
             duration: None,
@@ -2828,7 +2840,7 @@ mod tests {
 
         let group = ToolGroupRole {
             id: "group-1".into(),
-            sealed: true,
+            sealed: false,
             entries,
             started_at: None,
             duration: None,

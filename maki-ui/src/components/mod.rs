@@ -719,6 +719,11 @@ pub struct ToolGroupRole {
 }
 
 impl ToolGroupRole {
+    pub(crate) fn seal(&mut self) {
+        self.sealed = true;
+        self.expanded = false;
+    }
+
     pub fn total_duration(&self) -> Duration {
         if let Some(dur) = self.duration {
             return dur;
@@ -770,6 +775,7 @@ pub enum ScopeDividerKind {
     End {
         outcome: String,
         stats_line: Option<String>,
+        replayed: bool,
     },
 }
 

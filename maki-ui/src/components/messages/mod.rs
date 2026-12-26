@@ -125,7 +125,7 @@ pub struct MessagesPanel {
     idle_splash: Splash,
     accent: ColorTransition,
     expanded_tools: HashMap<String, SectionFlags>,
-    collapsed_scopes: HashSet<String>,
+    expanded_scopes: HashSet<String>,
     pointer: Option<Position>,
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
@@ -204,7 +204,7 @@ impl MessagesPanel {
             idle_splash: Splash::new(ui_config.splash_animation),
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
-            collapsed_scopes: HashSet::new(),
+            expanded_scopes: HashSet::new(),
             pointer: None,
             lua_clicks: HashMap::new(),
             live_bufs: HashMap::new(),
@@ -333,7 +333,7 @@ impl MessagesPanel {
         self.cache.discard_svgs();
         self.visible_images.clear();
         self.expanded_tools.clear();
-        self.collapsed_scopes.clear();
+        self.expanded_scopes.clear();
         self.pointer = None;
         self.lua_clicks.clear();
         self.live_bufs.clear();
@@ -366,7 +366,7 @@ impl MessagesPanel {
             && !g.sealed
         {
             self.in_progress.take();
-            g.sealed = true;
+            g.seal();
             g.waiting_since = None;
             if g.duration.is_none() {
                 g.duration = g.started_at.map(|st| st.elapsed());
@@ -674,7 +674,7 @@ impl MessagesPanel {
                             th.duration = th.started_at.map(|st| st.elapsed());
                         }
                     }
-                    g.sealed = true;
+                    g.seal();
                     let gid = g.id.clone();
                     self.rebuild_tool_segment(&gid);
                 } else if let Some(gid) = removed_from_group {
@@ -943,7 +943,7 @@ impl MessagesPanel {
                         if g.entries.is_empty() {
                             removed = true;
                         } else {
-                            g.sealed = true;
+                            g.seal();
                             self.rebuild_tool_segment(&gid);
                         }
                         break;
@@ -1469,7 +1469,7 @@ impl MessagesPanel {
                         }
                     }
                     if !g.sealed {
-                        g.sealed = true;
+                        g.seal();
                         g.waiting_since = None;
                         if g.duration.is_none() {
                             g.duration = g.started_at.map(|st| st.elapsed());
@@ -1762,11 +1762,14 @@ impl MessagesPanel {
             return ClickOutcome::Handled;
         }
         match self.compact_hit_at(row, col, area, true) {
-            Some((index, CompactHover::Hidden(id))) => {
+            Some((index, CompactHover::Toggle(id))) => {
                 let DisplayRole::ToolGroup(group) = &mut self.messages[index].role else {
                     return ClickOutcome::None;
                 };
-                group.expanded = true;
+                group.expanded = !group.expanded;
+                if group.sealed && group.expanded && self.auto_scroll {
+                    self.scroll_to(self.layout().advance(self.scroll, u32::from(row - area.y)));
+                }
                 self.hovered_compact = None;
                 self.rebuild_tool_segment(&id);
                 ClickOutcome::Handled
@@ -1793,7 +1796,7 @@ impl MessagesPanel {
     fn compact_target_at(&self, row: u16, area: Rect) -> Option<CompactTarget> {
         match self.compact_hover_at(row, area.x, area)? {
             CompactHover::Row(target) => Some(target),
-            CompactHover::Hidden(_) => None,
+            CompactHover::Toggle(_) => None,
         }
     }
 
@@ -1820,9 +1823,9 @@ impl MessagesPanel {
         let line = seg.lines().get(line_idx)?;
         let column = col.checked_sub(area.x + seg.left_cols(area.width));
         if line_idx == 0 {
-            return tool_group::hidden_columns(line)?
+            return tool_group::toggle_columns(line)?
                 .contains(&column?)
-                .then(|| (index, CompactHover::Hidden(group.id.clone())));
+                .then(|| (index, CompactHover::Toggle(group.id.clone())));
         }
         let target = CompactWindow::new(group, self.compact_lines).target(line_idx - 1)?;
         if click {
@@ -2896,6 +2899,7 @@ impl MessagesPanel {
                 kind: ScopeDividerKind::End {
                     outcome: String::new(),
                     stats_line: None,
+                    replayed: false,
                 },
             })),
             String::new(),
@@ -2956,6 +2960,7 @@ impl MessagesPanel {
                     kind: ScopeDividerKind::End {
                         outcome,
                         stats_line: scope_stats,
+                        replayed: false,
                     },
                 })),
                 String::new(),
@@ -3021,9 +3026,9 @@ impl MessagesPanel {
             })
         })?;
         let id = id.clone();
-        let collapse = !self.collapsed_scopes.remove(&id);
-        if collapse {
-            self.collapsed_scopes.insert(id);
+        let collapse = self.expanded_scopes.remove(&id);
+        if !collapse {
+            self.expanded_scopes.insert(id);
         }
         self.cache.set_scope_hidden(end, collapse);
         self.visible_images.clear();
@@ -3033,15 +3038,17 @@ impl MessagesPanel {
     }
 
     fn scope_lines(&self, div: &ScopeDividerRole, index: usize) -> Vec<Line<'static>> {
-        let steps = if self.collapsed_scopes.contains(&div.scope_id) {
-            ScopeSteps::Collapsed
-        } else if matches!(&div.kind, ScopeDividerKind::End { outcome, .. } if !outcome.trim().is_empty())
-            && index > 0
-            && self.cache.segments()[index - 1].frame == SegmentFrame::ScopeBox
-        {
+        let adjacent = match div.kind {
+            ScopeDividerKind::Start { closed: false, .. } => None,
+            ScopeDividerKind::Start { closed: true, .. } => self.messages.get(index + 1),
+            ScopeDividerKind::End { .. } => self.messages[..index].last(),
+        };
+        let steps = if adjacent.is_none_or(|msg| matches!(msg.role, DisplayRole::ScopeDivider(_))) {
+            ScopeSteps::Unavailable
+        } else if self.expanded_scopes.contains(&div.scope_id) {
             ScopeSteps::Expanded
         } else {
-            ScopeSteps::Unavailable
+            ScopeSteps::Collapsed
         };
         build_scope_divider_lines(
             div,
@@ -3061,7 +3068,7 @@ impl MessagesPanel {
         let Some(seg_idx) = self.cache.find_by_msg_index(msg_idx) else {
             return;
         };
-        let lines = self.scope_lines(div, seg_idx);
+        let lines = self.scope_lines(div, msg_idx);
         if let Some(seg) = self.cache.get_mut(seg_idx) {
             seg.set_lines(lines);
         }
@@ -3161,12 +3168,12 @@ impl MessagesPanel {
                             self.cache.push_spacer_if_needed(SegmentFrame::ScopeBox);
                         }
                         in_scope = false;
-                        if self.collapsed_scopes.contains(&div.scope_id) {
+                        if !self.expanded_scopes.contains(&div.scope_id) {
                             self.cache.set_scope_hidden(self.cache.len(), true);
                         }
                     }
                 }
-                let lines = self.scope_lines(div, self.cache.len());
+                let lines = self.scope_lines(div, i);
                 self.cache.push(Segment::with_lines(lines, Some(i)));
                 continue;
             }
@@ -3349,8 +3356,14 @@ impl MessagesPanel {
     }
 
     fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {
-        if let Some(div) = self.scope_divider(seg_idx) {
-            let lines = self.scope_lines(div, seg_idx);
+        let Some(msg_idx) = self.cache.get(seg_idx).and_then(|seg| seg.msg_index) else {
+            return;
+        };
+        let Some(msg) = self.messages.get(msg_idx) else {
+            return;
+        };
+        if let DisplayRole::ScopeDivider(div) = &msg.role {
+            let lines = self.scope_lines(div, msg_idx);
             if let Some(seg) = self.cache.get_mut(seg_idx) {
                 seg.set_lines(lines);
             }
@@ -3359,13 +3372,7 @@ impl MessagesPanel {
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
-        let Some(msg_idx) = seg.msg_index else {
-            return;
-        };
         let inner_width = seg.inner_width(width);
-        let Some(msg) = self.messages.get(msg_idx) else {
-            return;
-        };
         let view = message_view(
             msg,
             self.image_picker.as_ref().map(|_| &mut seg.svgs),
@@ -3465,6 +3472,7 @@ fn message_search_text(msg: &DisplayMessage) -> String {
             ScopeDividerKind::End {
                 outcome,
                 stats_line,
+                ..
             } => match stats_line {
                 Some(stats) => format!("{outcome} {stats}"),
                 None => outcome.clone(),
