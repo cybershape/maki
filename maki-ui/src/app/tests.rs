@@ -11439,8 +11439,9 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
     assert!(state.is_pending_copy());
     let sel = state.sel();
     assert_eq!(sel.zone, SelectionZone::Messages);
+    let area = app.msg_area();
     assert_eq!(
-        app.chats[0].extract_selection_text(sel, app.msg_area()),
+        app.chats[0].extract_selection_text(sel, area),
         PREVIOUS_ANSWER
     );
 

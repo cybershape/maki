@@ -21,6 +21,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use serde_json::Value;
 
 const TITLE_PAD: &str = " ";
 const SECTION_GAP: &str = "";
@@ -329,6 +330,14 @@ fn tool_lines_with_output(
     let theme = theme::current();
     let mut lines = Vec::new();
     let detail = entry.detail.as_ref();
+    let raw_input = detail
+        .and_then(|d| d.raw_input.as_ref())
+        .or(entry.raw_input.as_ref());
+    let code = detail
+        .and_then(|d| d.input.as_ref())
+        .map(|input| match input {
+            ToolInput::Code { code, .. } | ToolInput::Script { code, .. } => code.as_str(),
+        });
 
     if let Some(note) = detail.and_then(|d| d.annotation.as_deref()) {
         lines.push(Line::from(Span::styled(note.to_owned(), theme.tool_dim)));
@@ -345,23 +354,15 @@ fn tool_lines_with_output(
             lines.push(Line::from(Span::styled(RECEIVING, theme.tool_dim)));
         }
     } else if entry.name.as_ref() == "code_execution" {
-        if let Some(code) = extract_code_execution_code(entry, detail) {
+        if let Some(code) = code.or_else(|| raw_input.and_then(extract_code_execution_code)) {
             push_highlighted_code(&mut lines, code_execution_syntax(code), code);
         } else {
             lines.push(Line::from(Span::styled(EMPTY, theme.tool_dim)));
         }
+    } else if let Some(code) = code {
+        push_text(&mut lines, code);
     } else {
-        match detail.and_then(|d| d.input.as_ref()) {
-            Some(ToolInput::Code { code, .. } | ToolInput::Script { code, .. }) => {
-                push_text(&mut lines, code)
-            }
-            None => push_json(
-                &mut lines,
-                detail
-                    .and_then(|d| d.raw_input.as_ref())
-                    .or(entry.raw_input.as_ref()),
-            ),
-        }
+        push_json(&mut lines, raw_input);
     }
 
     lines.push(divider_line(width));
@@ -429,7 +430,7 @@ fn push_output(
     }
 }
 
-fn push_json(lines: &mut Vec<Line<'static>>, value: Option<&serde_json::Value>) {
+fn push_json(lines: &mut Vec<Line<'static>>, value: Option<&Value>) {
     match value {
         Some(value) => match serde_json::to_string_pretty(value) {
             Ok(text) => push_text(lines, &text),
@@ -480,28 +481,10 @@ fn code_execution_syntax(code: &str) -> &'static str {
     if looks_js { "javascript" } else { "python" }
 }
 
-fn extract_code_execution_code<'a>(
-    entry: &'a GroupToolEntry,
-    detail: Option<&'a CompactDetail>,
-) -> Option<&'a str> {
-    if entry.name.as_ref() != "code_execution" {
-        return None;
-    }
-    if let Some(ToolInput::Code { code, .. } | ToolInput::Script { code, .. }) =
-        detail.and_then(|d| d.input.as_ref())
-    {
-        return Some(code);
-    }
-    let raw = detail
-        .and_then(|d| d.raw_input.as_ref())
-        .or(entry.raw_input.as_ref())?;
+fn extract_code_execution_code(raw: &Value) -> Option<&str> {
     raw.get("code")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            raw.get("parameters")
-                .and_then(|p| p.get("code"))
-                .and_then(serde_json::Value::as_str)
-        })
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("parameters")?.get("code")?.as_str())
 }
 
 fn push_highlighted_code(lines: &mut Vec<Line<'static>>, lang: &str, code: &str) {
@@ -634,6 +617,30 @@ mod tests {
         assert!(text.contains(OUTPUT_TEXT), "{text}");
         assert!(text.contains("close"), "{text}");
         assert!(text.lines().any(|line| line.trim().is_empty()));
+    }
+
+    #[test_case("bash", serde_json::json!({"command": "echo hello"}), "echo hello" ; "history_json")]
+    #[test_case("code_execution", serde_json::json!({"code": "print(42)"}), "print(42)" ; "history_code")]
+    #[test_case("code_execution", serde_json::json!({"parameters": {"code": "print(42)"}}), "print(42)" ; "nested_code")]
+    fn popup_uses_entry_input_and_falls_back_for_empty_output(
+        name: &str,
+        input: Value,
+        expected: &str,
+    ) {
+        let mut entry = tool(CompactDetail {
+            output: Some(Arc::new(ToolOutput::Plain("".into()))),
+            live_output: Some(OUTPUT_TEXT.into()),
+            ..CompactDetail::default()
+        });
+        entry.name = Arc::from(name);
+        entry.raw_input = Some(input);
+        let (mut modal, messages) = single_tool(entry);
+        let text = draw(&mut modal, &messages, 30);
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains(OUTPUT_TEXT), "{text}");
+        if name == "code_execution" {
+            assert!(!text.contains("\"code\""), "{text}");
+        }
     }
 
     #[test]

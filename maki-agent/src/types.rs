@@ -320,9 +320,7 @@ impl ToolOutput {
                 ))
             }
             Self::ReadDir(t) => Some(counted(t.text.lines().count(), "entry", "entries")),
-            Self::Plain(text) | Self::Markdown(text) if !text.text.is_empty() => {
-                Some(counted(text.text.lines().count(), "line", "lines"))
-            }
+            Self::Plain(text) | Self::Markdown(text) => Self::plain_annotation(&text.text),
             Self::Image { text, .. } | Self::Audio { text, .. } => Some(
                 text.strip_prefix("[image: ")
                     .or_else(|| text.strip_prefix("[audio: "))
@@ -332,6 +330,10 @@ impl ToolOutput {
             ),
             _ => None,
         }
+    }
+
+    pub fn plain_annotation(text: &str) -> Option<String> {
+        (!text.is_empty()).then(|| counted(text.lines().count(), "line", "lines"))
     }
 
     /// Only here for old persisted sessions that still have `WriteCode`/`Diff` variants.
@@ -390,15 +392,42 @@ impl ToolOutput {
         }
     }
 
-    pub fn structured_display_text(&self) -> Option<String> {
-        match self {
+    pub fn has_structured_display(&self) -> bool {
+        matches!(
+            self,
             Self::Diff { .. }
-            | Self::ReadCode { .. }
-            | Self::ReadDir(_)
-            | Self::WriteCode { .. }
-            | Self::GrepResult { .. }
-            | Self::TodoList(_) => Some(self.as_display_text()),
-            _ => None,
+                | Self::ReadCode { .. }
+                | Self::ReadDir(_)
+                | Self::WriteCode { .. }
+                | Self::GrepResult { .. }
+                | Self::TodoList(_)
+        )
+    }
+
+    pub fn structured_display_text(&self) -> Option<String> {
+        self.has_structured_display()
+            .then(|| self.as_display_text())
+    }
+
+    /// Whether `as_display_text` would be nonempty, without rendering the output.
+    pub fn has_display_text(&self) -> bool {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => !t.text.is_empty(),
+            Self::Batch { text } | Self::Image { text, .. } | Self::Audio { text, .. } => {
+                !text.is_empty()
+            }
+            Self::ReadCode {
+                start_line,
+                lines,
+                total_lines,
+                ..
+            } => {
+                !lines.is_empty()
+                    || lines_remaining_after(*total_lines, *start_line, lines.len()) > 0
+            }
+            Self::GrepResult { entries } => !entries.is_empty(),
+            Self::Instructions { blocks } => !blocks.is_empty(),
+            Self::Diff { .. } | Self::WriteCode { .. } | Self::TodoList(_) => true,
         }
     }
 
@@ -1602,6 +1631,23 @@ mod tests {
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: "ok".into() }, None ; "diff_no_annotation")]
     fn annotation_cases(output: ToolOutput, expected: Option<&str>) {
         assert_eq!(output.annotation().as_deref(), expected);
+    }
+
+    #[test_case(ToolOutput::Plain("".into()), false ; "empty_plain")]
+    #[test_case(ToolOutput::Markdown("body".into()), false ; "markdown")]
+    #[test_case(ToolOutput::ReadDir("".into()), true ; "empty_directory")]
+    #[test_case(ToolOutput::GrepResult { entries: vec![] }, true ; "empty_grep")]
+    #[test_case(ToolOutput::Instructions { blocks: vec![] }, false ; "empty_instructions")]
+    #[test_case(ToolOutput::TodoList(vec![]), true ; "empty_todos_have_a_placeholder")]
+    #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: String::new() }, true ; "empty_diff_has_headers")]
+    #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 2, lines: vec![], total_lines: 1, instructions: None }, true ; "past_eof")]
+    #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 1, lines: vec![], total_lines: 1, instructions: None }, true ; "truncation_notice_only")]
+    fn display_predicates_match_rendering(output: ToolOutput, structured: bool) {
+        assert_eq!(output.has_structured_display(), structured);
+        assert_eq!(
+            output.has_display_text(),
+            !output.as_display_text().is_empty()
+        );
     }
 
     const FILTERABLE_TEXT: &str = "body";

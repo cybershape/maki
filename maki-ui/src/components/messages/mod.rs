@@ -55,8 +55,8 @@ use super::thinking;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
 use maki_agent::tools::{BASH_TOOL_NAME, TASK_TOOL_NAME};
 use maki_agent::{
-    BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    BufWatch, BufferSnapshot, EventSender, ImageSource, NO_FILES_FOUND, SharedBuf, ToolDoneEvent,
+    ToolOutput, ToolStartEvent,
 };
 use maki_lua::{ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView};
 use maki_storage::id::{MakiId, SessionRef};
@@ -359,7 +359,7 @@ impl MessagesPanel {
                 }
             }
             let group_id = g.id.clone();
-            self.rebuild_tool_group_segment(&group_id);
+            self.rebuild_tool_segment(&group_id);
         }
     }
 
@@ -434,7 +434,7 @@ impl MessagesPanel {
             }
 
             if let Some(gid) = group_id {
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
             } else {
                 let gid = format!("compact-group-{}", self.messages.len());
                 let group = ToolGroupRole {
@@ -533,7 +533,7 @@ impl MessagesPanel {
                     })));
                 }
                 let gid = g.id.clone();
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
                 return;
             }
 
@@ -651,9 +651,9 @@ impl MessagesPanel {
                     }
                     g.sealed = true;
                     let gid = g.id.clone();
-                    self.rebuild_tool_group_segment(&gid);
+                    self.rebuild_tool_segment(&gid);
                 } else if let Some(gid) = removed_from_group {
-                    self.rebuild_tool_group_segment(&gid);
+                    self.rebuild_tool_segment(&gid);
                 }
 
                 if let Some(msg) = self.find_tool_msg_mut(&event.id) {
@@ -740,7 +740,7 @@ impl MessagesPanel {
                 }
             }
             if let Some(gid) = found_group {
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
                 return;
             }
 
@@ -776,7 +776,7 @@ impl MessagesPanel {
                     detail: Some(CompactDetail::from_start(&event)),
                 })));
                 let gid = g.id.clone();
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
                 return;
             }
 
@@ -918,7 +918,7 @@ impl MessagesPanel {
                             removed = true;
                         } else {
                             g.sealed = true;
-                            self.rebuild_tool_group_segment(&gid);
+                            self.rebuild_tool_segment(&gid);
                         }
                         break;
                     }
@@ -1018,7 +1018,7 @@ impl MessagesPanel {
                 }
                 if let Some(gid) = found_group {
                     self.sync_buf(&event.id);
-                    self.rebuild_tool_group_segment(&gid);
+                    self.rebuild_tool_segment(&gid);
                     return;
                 }
             }
@@ -1084,9 +1084,21 @@ impl MessagesPanel {
             }
             _ => {}
         }
+        let has_instructions = event
+            .output
+            .instructions()
+            .is_some_and(|blocks| !blocks.is_empty());
         msg.tool_output = Some(event.output);
         msg.live_output = None;
         self.rebuild_tool_segment(&event.id);
+        if has_instructions
+            && let Some(idx) = self
+                .cache
+                .find_by_tool_id(&segment::instruction_id(&event.id))
+            && let Some(msg_idx) = self.cache.instruction_owner(idx)
+        {
+            self.rebuild_instructions(idx, msg_idx);
+        }
     }
 
     /// Ends a row that no `ToolDone` will reach.
@@ -1275,38 +1287,32 @@ impl MessagesPanel {
         self.update_tool(tool_id, |msg| msg.turn_usage = Some(usage));
     }
 
-    fn upsert_instruction_segment(&mut self, parent_id: &str, blocks: &[InstructionBlock]) {
-        if blocks.is_empty() {
-            return;
-        }
-        let inst_id = segment::instruction_id(parent_id);
-        let Some(seg_idx) = self.cache.find_by_tool_id(&inst_id) else {
+    fn rebuild_instructions(&mut self, seg_idx: usize, msg_idx: usize) {
+        let Some(blocks) = self.messages[msg_idx]
+            .tool_output
+            .as_deref()
+            .and_then(ToolOutput::instructions)
+            .filter(|b| !b.is_empty())
+        else {
             return;
         };
-        let frame = self
-            .cache
-            .get(seg_idx)
-            .map_or(SegmentFrame::Inset, |seg| seg.frame);
-        let exp = self
-            .expanded_tools
-            .get(&inst_id)
-            .copied()
-            .unwrap_or_default();
+        let seg = &mut self.cache.segments_mut()[seg_idx];
+        let expanded = seg
+            .tool_id
+            .as_ref()
+            .and_then(|id| self.expanded_tools.get(id))
+            .is_some_and(|exp| exp.output);
         let tl = build_instructions_lines(
             blocks,
-            body_width(frame.inner_width(self.viewport_width)),
-            exp.output,
+            body_width(seg.inner_width(self.viewport_width)),
+            expanded,
         );
-
-        // The spacer gets its line only now. Empty means no rows, so a tool
-        // that never sends instructions leaves no gap behind.
-        if let Some(spacer) = self.cache.get_mut(seg_idx - 1)
-            && spacer.lines().is_empty()
-        {
+        seg.msg_index = Some(msg_idx);
+        seg.update_with_reuse(tl, &self.hl_worker, seg_idx);
+        let spacer = &mut self.cache.segments_mut()[seg_idx - 1];
+        if spacer.lines().is_empty() {
             spacer.set_lines(vec![Line::default()]);
         }
-        let seg = self.cache.get_mut(seg_idx).unwrap();
-        seg.update_with_reuse(tl, &self.hl_worker);
     }
 
     fn update_tool(&mut self, tool_id: &str, update_msg: impl FnOnce(&mut DisplayMessage)) {
@@ -1448,7 +1454,7 @@ impl MessagesPanel {
                 self.sync_buf(&id);
             }
             for gid in affected_groups {
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
             }
         }
     }
@@ -1525,7 +1531,7 @@ impl MessagesPanel {
         let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
         entry.script = !entry.script;
         entry.output = !entry.output;
-        self.rebuild_expanded_tool(&tool_id);
+        self.rebuild_tool_segment(&tool_id);
         true
     }
 
@@ -1729,7 +1735,7 @@ impl MessagesPanel {
                 };
                 group.expanded = true;
                 self.hovered_compact = None;
-                self.rebuild_tool_group_segment(&id);
+                self.rebuild_tool_segment(&id);
                 ClickOutcome::Handled
             }
             Some((_, CompactHover::Row(target))) => ClickOutcome::OpenCompact(target),
@@ -1820,12 +1826,12 @@ impl MessagesPanel {
         let new_group = target.as_ref().map(|t| t.group_id().to_owned());
         self.hovered_compact = target;
         if let Some(ref gid) = old_group {
-            self.rebuild_tool_group_segment(gid);
+            self.rebuild_tool_segment(gid);
         }
         if let Some(ref gid) = new_group
             && old_group.as_ref() != Some(gid)
         {
-            self.rebuild_tool_group_segment(gid);
+            self.rebuild_tool_segment(gid);
         }
         true
     }
@@ -1952,28 +1958,8 @@ impl MessagesPanel {
         } else if truncation.script || entry.script {
             entry.script = !entry.script;
         }
-        self.rebuild_expanded_tool(&tool_id);
+        self.rebuild_tool_segment(&tool_id);
         true
-    }
-
-    fn rebuild_expanded_tool(&mut self, tool_id: &str) {
-        if segment::is_instruction_segment(tool_id) {
-            if let Some(parent_id) = segment::instruction_parent(tool_id)
-                && let Some(blocks) = self.get_instructions_for_tool(parent_id)
-            {
-                self.upsert_instruction_segment(parent_id, &blocks);
-            }
-        } else {
-            self.rebuild_tool_segment(tool_id);
-        }
-    }
-
-    fn get_instructions_for_tool(&self, tool_id: &str) -> Option<Vec<InstructionBlock>> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
-        msg.tool_output.as_deref()?.owned_instructions()
     }
 
     /// Drains the highlight worker, every live tool buffer and the finished
@@ -2136,7 +2122,7 @@ impl MessagesPanel {
                     _ => None,
                 })
             {
-                self.rebuild_tool_group_segment(&gid);
+                self.rebuild_tool_segment(&gid);
             }
             self.update_spinners();
         }
@@ -2146,11 +2132,12 @@ impl MessagesPanel {
 
         self.rebuild_live_segments(width, live_svgs);
 
-        // The reflow window is picked from `scroll` and the bottom pin, and
-        // the reflow changes the heights both are derived from: resolve
-        // before to aim the window, and after to place the result.
-        self.resolve_scroll(has_selection);
-        self.reflow_viewport(width);
+        if self.auto_scroll && !has_selection {
+            let rows = u32::from(self.viewport_height) * (1 + REFLOW_MARGIN_VIEWPORTS);
+            self.reflow_run((0..self.cache.len()).rev(), rows, width);
+        } else {
+            self.reflow_viewport(width);
+        }
         self.resolve_scroll(has_selection);
 
         let viewport = self.message_viewport(area);
@@ -2428,39 +2415,36 @@ impl MessagesPanel {
     /// `SearchAction::Select` feeds the index straight back to
     /// [`Self::scroll_to_segment`].
     pub fn segment_search_texts(&self) -> Vec<String> {
-        let by_tool: HashMap<&str, &DisplayMessage> = self
-            .messages
-            .iter()
-            .filter_map(|m| match &m.role {
-                DisplayRole::Tool(t) => Some((t.id.as_str(), m)),
-                _ => None,
-            })
-            .collect();
-        let tool_text = |id: &str| match segment::instruction_parent(id) {
-            Some(parent) => by_tool
-                .get(parent)
-                .and_then(|m| m.tool_output.as_deref())
-                .and_then(ToolOutput::instructions)
-                .map(instructions_search_text),
-            None => by_tool.get(id).map(|m| search_text_for(m)),
-        };
         self.cache
             .segments()
             .iter()
             .map(|seg| {
-                match seg.tool_id.as_deref() {
-                    Some(id) => tool_text(id),
-                    None => seg
-                        .msg_index
-                        .and_then(|i| self.messages.get(i))
-                        .map(message_search_text),
+                let Some(msg) = seg.msg_index.and_then(|i| self.messages.get(i)) else {
+                    return String::new();
+                };
+                match (&msg.role, seg.tool_id.as_deref()) {
+                    (DisplayRole::Tool(tool), Some(id)) if tool.id == id => search_text_for(msg),
+                    (DisplayRole::Tool(_), Some(_)) => msg
+                        .tool_output
+                        .as_deref()
+                        .and_then(ToolOutput::instructions)
+                        .map(instructions_search_text)
+                        .unwrap_or_default(),
+                    (_, None) => message_search_text(msg),
+                    _ => String::new(),
                 }
-                .unwrap_or_default()
             })
             .collect()
     }
 
-    pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
+    pub fn extract_selection_text(&mut self, sel: &Selection, msg_area: Rect) -> String {
+        let (start, end) = sel.normalized();
+        for idx in start.seg..end.seg.saturating_add(1).min(self.cache.len()) {
+            let seg = &self.cache.segments()[idx];
+            if !seg.hidden_by_scope && seg.deferred_tool() {
+                self.reflow_segment(idx, self.viewport_width);
+            }
+        }
         selection::extract_selection_text(&self.cache, self.viewport_width, sel, msg_area)
     }
 
@@ -2709,7 +2693,7 @@ impl MessagesPanel {
                 Some(group.id.clone())
             });
             if let Some(group_id) = group_id {
-                self.rebuild_tool_group_segment(&group_id);
+                self.rebuild_tool_segment(&group_id);
                 return;
             }
         }
@@ -3114,11 +3098,8 @@ impl MessagesPanel {
     fn drain_highlights(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         while let Some(result) = self.hl_worker.try_recv() {
-            if let Some(seg) = self
-                .cache
-                .segments_mut()
-                .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
+            if let Some(seg) = self.cache.get_mut(result.seg_idx)
+                && seg.matches_pending_highlight(result.id)
             {
                 seg.apply_highlight_result(result.lines);
                 dirty = Dirty::YES;
@@ -3127,79 +3108,12 @@ impl MessagesPanel {
         dirty
     }
 
-    fn rebuild_tool_segment(&mut self, tool_id: &str) {
-        let Some(msg) = self.messages.iter().rfind(|m| match &m.role {
-            DisplayRole::Tool(t) => t.id == tool_id,
-            DisplayRole::ToolGroup(g) => g.id == tool_id,
-            _ => false,
-        }) else {
-            return;
-        };
-        let status = match &msg.role {
-            DisplayRole::Tool(t) => t.status,
-            DisplayRole::ToolGroup(_) => {
-                self.rebuild_tool_group_segment(tool_id);
-                return;
-            }
-            _ => unreachable!(),
-        };
-        let Some(seg_idx) = self.cache.find_by_tool_id(tool_id) else {
-            return;
-        };
-        let seg_frame = self
-            .cache
-            .get(seg_idx)
-            .map_or(SegmentFrame::Inset, |seg| seg.frame);
-
-        let exp = self
-            .expanded_tools
-            .get(tool_id)
-            .copied()
-            .unwrap_or_default();
-        let rctx = self.rctx_for(seg_frame);
-        let tl = Self::build_tool_segment_lines(msg, status, &rctx, exp);
-
-        let instructions = msg
-            .tool_output
-            .as_deref()
-            .and_then(|o| o.owned_instructions());
-
-        let seg = self.cache.get_mut(seg_idx).unwrap();
-        seg.update_with_reuse(tl, &self.hl_worker);
-        seg.set_images(message_images(msg));
-
-        if let Some(blocks) = instructions {
-            self.upsert_instruction_segment(tool_id, &blocks);
+    fn rebuild_tool_segment(&mut self, id: &str) {
+        if let Some(idx) = self.cache.find_by_tool_id(id)
+            && !self.cache.segments()[idx].deferred_tool()
+        {
+            self.reflow_segment(idx, self.viewport_width);
         }
-    }
-
-    fn rebuild_tool_group_segment(&mut self, group_id: &str) {
-        let Some(msg) = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::ToolGroup(g) if g.id == group_id))
-        else {
-            return;
-        };
-        let DisplayRole::ToolGroup(g) = &msg.role else {
-            return;
-        };
-        let Some(seg_idx) = self.cache.find_by_tool_id(group_id) else {
-            return;
-        };
-        let seg_frame = self
-            .cache
-            .get(seg_idx)
-            .map_or(SegmentFrame::Inset, |seg| seg.frame);
-        let tl = tool_group::build_tool_group_lines(
-            g,
-            seg_frame.inner_width(self.viewport_width),
-            self.started_at.elapsed().as_millis(),
-            self.compact_lines,
-            self.hovered_compact.as_ref(),
-        );
-        let seg = self.cache.get_mut(seg_idx).unwrap();
-        seg.update_with_reuse(tl, &self.hl_worker);
     }
 
     fn rebuild_line_cache(&mut self, live_svgs: &mut Vec<SvgPreview>) {
@@ -3252,25 +3166,22 @@ impl MessagesPanel {
             let seg_frame = SegmentFrame::for_scope(in_scope);
             let msg_width = seg_frame.inner_width(self.viewport_width);
             if let DisplayRole::Tool(t) = &msg.role {
-                let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
-                let status = t.status;
-                let tl =
-                    Self::build_tool_segment_lines(msg, status, &self.rctx_for(seg_frame), exp);
-                let id = t.id.clone();
                 self.cache.push_spacer_if_needed(seg_frame);
-                let mut seg = Segment::with_tool(id.clone());
+                let mut seg = Segment::with_tool(t.id.clone());
                 seg.frame = seg_frame;
-                seg.apply_highlight(tl, &self.hl_worker);
-                seg.set_images(message_images(msg));
+                seg.msg_index = Some(i);
+                seg.stale = true;
+                let seg_idx = self.cache.len();
                 self.cache.push(seg);
-                self.cache.reserve_instructions(&id, seg_frame);
-
-                let blocks = msg
+                let instructions = msg
                     .tool_output
                     .as_deref()
-                    .and_then(|o| o.owned_instructions());
-                if let Some(blocks) = blocks {
-                    self.upsert_instruction_segment(&id, &blocks);
+                    .and_then(ToolOutput::instructions)
+                    .is_some_and(|blocks| !blocks.is_empty());
+                self.cache
+                    .reserve_instructions(&t.id, seg_frame, instructions.then_some(i));
+                if t.status == ToolStatus::InProgress {
+                    self.reflow_segment(seg_idx, self.viewport_width);
                 }
             } else if let DisplayRole::ToolGroup(g) = &msg.role {
                 let tl = tool_group::build_tool_group_lines(
@@ -3285,7 +3196,7 @@ impl MessagesPanel {
                 let mut seg = Segment::with_tool(id);
                 seg.msg_index = Some(i);
                 seg.frame = seg_frame;
-                seg.apply_highlight(tl, &self.hl_worker);
+                seg.apply_highlight(tl, &self.hl_worker, self.cache.len());
                 self.cache.push(seg);
             } else {
                 let mut seg = Segment::with_lines(Vec::new(), Some(i));
@@ -3370,9 +3281,6 @@ impl MessagesPanel {
 
     /// Reflows `seg_idx` if it is stale, then reports the height it draws at.
     fn reflowed_height(&mut self, seg_idx: usize, width: u16) -> u32 {
-        // A tool segment and its instruction segment both map back to the
-        // same parent, and one `rebuild_tool_segment` clears both flags.
-        // Re-check so the parent is not rebuilt twice.
         if self.cache.get(seg_idx).is_some_and(|s| s.stale) {
             self.reflow_segment(seg_idx, width);
         }
@@ -3402,14 +3310,34 @@ impl MessagesPanel {
             return;
         };
         seg.stale = false;
-        let Some(tid) = seg.tool_id.clone() else {
+        let Some(id) = seg.tool_id.as_deref() else {
             self.reflow_text_segment(seg_idx, width);
             return;
         };
-        let parent = segment::instruction_parent(&tid)
-            .map(str::to_string)
-            .unwrap_or(tid);
-        self.rebuild_tool_segment(&parent);
+        let Some(msg_idx) = seg.msg_index else { return };
+        let msg = &self.messages[msg_idx];
+        let frame = seg.frame;
+        let tl = match &msg.role {
+            DisplayRole::Tool(t) if t.id != id => {
+                self.rebuild_instructions(seg_idx, msg_idx);
+                return;
+            }
+            DisplayRole::Tool(t) => {
+                let exp = self.expanded_tools.get(id).copied().unwrap_or_default();
+                Self::build_tool_segment_lines(msg, t.status, &self.rctx_for(frame), exp)
+            }
+            DisplayRole::ToolGroup(group) => tool_group::build_tool_group_lines(
+                group,
+                frame.inner_width(width),
+                self.started_at.elapsed().as_millis(),
+                self.compact_lines,
+                self.hovered_compact.as_ref(),
+            ),
+            _ => return,
+        };
+        let seg = &mut self.cache.segments_mut()[seg_idx];
+        seg.update_with_reuse(tl, &self.hl_worker, seg_idx);
+        seg.set_images(message_images(msg));
     }
 
     fn reflow_text_segment(&mut self, seg_idx: usize, width: u16) {

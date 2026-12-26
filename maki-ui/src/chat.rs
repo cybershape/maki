@@ -19,7 +19,7 @@ use crate::components::{
     GroupThinkingEntry, GroupToolEntry, NoticeDetail, ScopeDividerKind, ScopeDividerRole,
     ToolGroupRole, ToolRole, ToolStatus,
 };
-use crate::markdown::truncate_output;
+use crate::markdown::{truncate_lines, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL};
@@ -519,7 +519,7 @@ impl Chat {
         self.messages_panel.segment_search_texts()
     }
 
-    pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
+    pub fn extract_selection_text(&mut self, sel: &Selection, msg_area: Rect) -> String {
         self.messages_panel.extract_selection_text(sel, msg_area)
     }
 
@@ -1139,17 +1139,14 @@ pub fn history_to_display(
                                     } else {
                                         ToolStatus::Success
                                     };
-                                    (s, Some(&**text))
+                                    (s, (!text.is_empty()).then_some(*text))
                                 })
                                 .unwrap_or((ToolStatus::Success, None));
-                            let (text, truncated_lines, tool_output, mut annotation) =
-                                build_loaded_tool(
-                                    static_name,
-                                    &summary,
-                                    stored.cloned(),
-                                    result_text,
-                                    tool_output_lines,
-                                );
+                            let plain_result = result_text.filter(|_| stored.is_none());
+                            let mut annotation = match stored {
+                                Some(output) => output.annotation(),
+                                None => plain_result.and_then(ToolOutput::plain_annotation),
+                            };
                             if let Some(ta) =
                                 tool_call.as_deref().and_then(|tc| tc.start_annotation())
                             {
@@ -1162,6 +1159,11 @@ pub fn history_to_display(
                                 } else {
                                     Vec::new()
                                 };
+                                let live_output = result_text
+                                    .filter(|_| {
+                                        stored.is_none_or(|output| !output.has_display_text())
+                                    })
+                                    .map(str::to_owned);
                                 let entry = GroupToolEntry {
                                     id: id.clone(),
                                     name: Arc::from(static_name),
@@ -1174,11 +1176,13 @@ pub fn history_to_display(
                                     started_at: None,
                                     duration: stored.and_then(|o| o.duration()),
                                     detail: Some(CompactDetail {
-                                        raw_input: Some(input.clone()),
                                         output: stored.cloned(),
                                         annotation,
-                                        live_output: result_text.map(str::to_owned),
-                                        truncated_lines,
+                                        live_output,
+                                        truncated_lines: plain_result.map_or(0, |text| {
+                                            truncate_lines(text, tool_output_lines.get(static_name))
+                                                .skipped
+                                        }),
                                         ..CompactDetail::default()
                                     }),
                                 };
@@ -1209,6 +1213,18 @@ pub fn history_to_display(
                             if is_bg_bash {
                                 seal_last_group(&mut display);
                             }
+                            let (text, truncated_lines, tool_output) =
+                                if let Some(result) = plain_result {
+                                    let tr =
+                                        truncate_output(result, tool_output_lines.get(static_name));
+                                    (
+                                        format!("{summary}\n{}", tr.kept),
+                                        tr.skipped,
+                                        Some(Arc::new(ToolOutput::Plain(result.into()))),
+                                    )
+                                } else {
+                                    (summary, 0, stored.cloned())
+                                };
                             display.push(DisplayMessage {
                                 role: DisplayRole::Tool(Box::new(ToolRole {
                                     id: id.clone(),
@@ -1286,7 +1302,7 @@ pub(crate) fn restore_item_for(
     // Rust draws structured outputs like a diff in full, and a Lua snapshot
     // would swap that for a poorer text view.
     if matches!(stored, ToolOutput::Audio { .. } | ToolOutput::Image { .. })
-        || stored.structured_display_text().is_some()
+        || stored.has_structured_display()
     {
         return None;
     }
@@ -1306,40 +1322,6 @@ pub(crate) fn restore_item_for(
         task_id: None,
         reason: maki_lua::RestoreReason::Rerender,
     })
-}
-
-/// Mirrors the live `tool_done` path so restored sessions
-/// look the same as streamed ones.
-fn build_loaded_tool(
-    tool: &str,
-    summary: &str,
-    reconstructed: Option<Arc<ToolOutput>>,
-    result_text: Option<&str>,
-    tool_output_lines: &ToolOutputLines,
-) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
-    match reconstructed {
-        Some(output) => {
-            let annotation = output.annotation();
-            (summary.to_owned(), 0, Some(output), annotation)
-        }
-        None => {
-            let result = result_text.unwrap_or("");
-            if result.is_empty() {
-                return (summary.to_owned(), 0, None, None);
-            }
-            // Kept like `tool_done` keeps it, so a restore can be built from
-            // this message when it scrolls into view.
-            let output = Arc::new(ToolOutput::Plain(result.into()));
-            let annotation = output.annotation();
-            let tr = truncate_output(result, tool_output_lines.get(tool));
-            (
-                format!("{summary}\n{}", tr.kept),
-                tr.skipped,
-                Some(output),
-                annotation,
-            )
-        }
-    }
 }
 
 /// Tool media travels in a user message but already renders under its tool.
@@ -2850,6 +2832,7 @@ mod tests {
 
     #[test]
     fn history_compact_tools_stores_batch_raw_input() {
+        const BATCH_OUTPUT: &str = "## read\nfn main() {\n    run();\n}\n\nAll tools succeeded.";
         let batch_input = serde_json::json!({
             "tool_calls": [
                 {
@@ -2873,7 +2856,7 @@ mod tests {
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "done", false)].into(),
+                content: vec![ContentBlock::tool_result("t1", BATCH_OUTPUT, false)].into(),
                 ..Default::default()
             },
         ];
@@ -2881,7 +2864,10 @@ mod tests {
         let display = history_to_display(
             &msgs,
             &outputs,
-            &ToolOutputLines::default(),
+            &ToolOutputLines {
+                other: 2,
+                ..ToolOutputLines::default()
+            },
             true,
             ClockFormat::Hour24,
         );
@@ -2893,6 +2879,45 @@ mod tests {
         };
         assert_eq!(t.summary, "batching tools · 1 tool");
         assert_eq!(t.raw_input.as_ref(), Some(&batch_input));
+        let detail = t.detail.as_ref().unwrap();
+        assert!(detail.raw_input.is_none());
+        assert_eq!(detail.live_output.as_deref(), Some(BATCH_OUTPUT));
+        assert_eq!(detail.annotation.as_deref(), Some("6 lines"));
+        assert_eq!(detail.truncated_lines, 4);
+    }
+
+    #[test_case(ToolOutput::Plain("saved".into()), None ; "saved_plain")]
+    #[test_case(edit_output("a.rs"), None ; "saved_diff")]
+    #[test_case(ToolOutput::Plain("".into()), Some(RESTORE_OUTPUT) ; "empty_plain")]
+    #[test_case(ToolOutput::GrepResult { entries: vec![] }, Some(RESTORE_OUTPUT) ; "empty_grep")]
+    fn history_compact_keeps_result_only_for_empty_output(
+        output: ToolOutput,
+        fallback: Option<&str>,
+    ) {
+        let messages = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "ls"}),
+            RESTORE_OUTPUT,
+            true,
+        );
+        let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
+        let display = history_to_display(
+            &messages,
+            &outputs,
+            &ToolOutputLines::default(),
+            true,
+            ClockFormat::Hour24,
+        );
+        let DisplayRole::ToolGroup(group) = &display[0].role else {
+            panic!("expected group")
+        };
+        let GroupEntry::Tool(entry) = &group.entries[0] else {
+            panic!("expected tool")
+        };
+        let detail = entry.detail.as_ref().unwrap();
+        assert_eq!(entry.status, ToolStatus::Error);
+        assert!(Arc::ptr_eq(detail.output.as_ref().unwrap(), &outputs["t1"]));
+        assert_eq!(detail.live_output.as_deref(), fallback);
     }
 
     #[test]

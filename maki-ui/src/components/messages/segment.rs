@@ -77,16 +77,8 @@ pub(crate) fn body_width(width: u16) -> u16 {
     width - gutter_cols(width)
 }
 
-pub fn is_instruction_segment(id: &str) -> bool {
-    id.ends_with(INST_SUFFIX)
-}
-
 pub fn instruction_id(parent_id: &str) -> String {
     format!("{parent_id}{INST_SUFFIX}")
-}
-
-pub fn instruction_parent(id: &str) -> Option<&str> {
-    id.strip_suffix(INST_SUFFIX)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -130,7 +122,7 @@ pub(super) struct Segment {
     gutter_spins: bool,
     pub frame: SegmentFrame,
     pub hidden_by_scope: bool,
-    /// Backlink to `self.messages`, set only by `with_lines`. A click on a
+    /// Backlink to `self.messages`. A click on a
     /// collapsed thinking view has no tool_id to route by, so this is how
     /// the click finds its message. Rendering also reads it to give user
     /// messages the `user_bg` base style.
@@ -146,11 +138,9 @@ pub(super) struct Segment {
     pub spinner_lines: Vec<(usize, usize)>,
     elapsed: Option<ElapsedSpan>,
     snapshot_base: Option<usize>,
-    /// The lines were built for another width or theme, so code blocks and
-    /// tables are still wrapped to the old width and spans carry the old
-    /// palette. Only the content ages, never the height, so a segment the
-    /// reflow window never reaches merely looks dated; it cannot desync the
-    /// layout from what is painted.
+    /// A deferred tool occupies one row until its first render. Previously
+    /// drawn lines keep their content and wrap at the current width until
+    /// the viewport reaches them after a resize or theme change.
     ///
     /// Cleared by `set_lines` (whole vector replaced) and up front by
     /// `reflow_segment`; partial splices (`apply_highlight_result`) leave it
@@ -205,11 +195,18 @@ impl Segment {
         if self.hidden_by_scope {
             return 0;
         }
+        if self.deferred_tool() {
+            return 1;
+        }
         self.images
             .iter()
             .fold(self.text_height(width), |height, image| {
                 height.saturating_add(image.height())
             })
+    }
+
+    pub fn deferred_tool(&self) -> bool {
+        self.stale && self.lines.is_empty() && self.tool_id.is_some() && self.msg_index.is_some()
     }
 
     pub fn set_images(
@@ -382,10 +379,10 @@ impl Segment {
         Some(self.lines[s..e].to_vec())
     }
 
-    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &RenderWorker) {
-        self.pending_highlight = tl.send_highlight(worker);
+    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &RenderWorker, seg_idx: usize) {
         self.highlight_range = tl.highlight.as_ref().map(|h| h.range);
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref());
+        self.pending_highlight = tl.highlight.map(|request| worker.send(request, seg_idx));
         self.spinner_lines = tl.spinner_lines;
         self.gutter = (!tl.gutter.content.is_empty()).then_some(tl.gutter);
         self.gutter_spins = tl.gutter_spins;
@@ -395,7 +392,7 @@ impl Segment {
         self.set_lines(tl.lines);
     }
 
-    pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &RenderWorker) {
+    pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &RenderWorker, seg_idx: usize) {
         let key = HighlightKey::from_request(tl.highlight.as_ref());
         let reused = tl.highlight.as_ref().and_then(|req| {
             let hl_lines = self.reuse_highlight(&key, req.range)?;
@@ -415,7 +412,7 @@ impl Segment {
             self.elapsed = tl.elapsed;
             self.snapshot_base = tl.snapshot_base;
         } else {
-            self.apply_highlight(tl, worker);
+            self.apply_highlight(tl, worker, seg_idx);
         }
     }
 
@@ -551,14 +548,28 @@ impl SegmentCache {
     /// then: the scroll position, the search highlight, the scroll a search
     /// restores, the anchors of a live selection. Empty segments take no rows,
     /// so a pair nobody fills stays invisible.
-    pub fn reserve_instructions(&mut self, tool_id: &str, frame: SegmentFrame) {
+    pub fn reserve_instructions(
+        &mut self,
+        tool_id: &str,
+        frame: SegmentFrame,
+        msg_index: Option<usize>,
+    ) {
         self.segments.push(Segment {
             frame,
             ..Segment::default()
         });
         let mut seg = Segment::with_tool(instruction_id(tool_id));
         seg.frame = frame;
+        seg.msg_index = msg_index;
+        seg.stale = msg_index.is_some();
         self.segments.push(seg);
+    }
+
+    pub fn instruction_owner(&self, instruction_index: usize) -> Option<usize> {
+        let [.., tool, _spacer] = self.segments.get(..instruction_index)? else {
+            return None;
+        };
+        tool.msg_index
     }
 
     pub fn needs_rebuild(&self, msg_len: usize) -> bool {
@@ -695,6 +706,7 @@ mod tests {
                 range: (1, 3),
                 input: None,
                 output: Some(Arc::clone(&output)),
+                diff_hunks: Default::default(),
                 limits: RenderLimits {
                     script: 0,
                     output: 0,
@@ -835,12 +847,12 @@ mod tests {
         let worker = RenderWorker::new();
         let frame = Span::styled("*", theme::current().spinner);
         let mut seg = Segment::with_tool("t".into());
-        seg.apply_highlight(tool_lines(Span::raw("-"), true), &worker);
+        seg.apply_highlight(tool_lines(Span::raw("-"), true), &worker, 0);
         seg.update_spinners(&frame);
         assert_eq!(seg.gutter.as_ref(), Some(&frame));
 
         let dot = Span::styled("●", theme::current().tool_success);
-        seg.update_with_reuse(tool_lines(dot.clone(), false), &worker);
+        seg.update_with_reuse(tool_lines(dot.clone(), false), &worker, 0);
         seg.update_spinners(&frame);
         assert_eq!(seg.gutter, Some(dot), "finished dot must not animate");
     }

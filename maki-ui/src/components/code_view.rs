@@ -2,10 +2,11 @@ use crate::highlight::{fallback_span, highlight_line};
 use crate::markdown::{should_truncate, truncation_notice};
 use crate::theme;
 
-use maki_agent::diff::{DiffLine, DiffSpan, compute_hunks};
+use maki_agent::diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
 use maki_agent::{GrepFileEntry, InstructionBlock, ToolInput, ToolOutput};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::cell::OnceCell;
 use syntect::parsing::SyntaxReference;
 use syntect::util::LinesWithEndings;
 
@@ -149,8 +150,8 @@ fn render_diff(
     syntax: Option<&'static SyntaxReference>,
     before: &str,
     after: &str,
+    hunks: &[DiffHunk],
 ) -> Vec<Line<'static>> {
-    let hunks = compute_hunks(before, after);
     let Some(last) = hunks.last() else {
         return Vec::new();
     };
@@ -443,6 +444,7 @@ pub fn render_tool_content(
     output: Option<&ToolOutput>,
     highlight: bool,
     limits: RenderLimits,
+    diff_hunks: &OnceCell<Vec<DiffHunk>>,
 ) -> ToolContent {
     let mut lines = Vec::new();
     let mut truncation = SectionFlags::default();
@@ -496,6 +498,7 @@ pub fn render_tool_content(
                 highlight.then(|| maki_highlight::syntax_for_path(path)),
                 before,
                 after,
+                diff_hunks.get_or_init(|| compute_hunks(before, after)),
             ),
             false,
         ),
@@ -641,6 +644,7 @@ mod tests {
             Some(maki_highlight::syntax_for_path("test.rs")),
             before,
             after,
+            &compute_hunks(before, after),
         );
 
         let expected = fg_in_context("test.rs", "/*\nalpha\nbravo\ncharlie\n", "delta", "delta");
@@ -658,6 +662,7 @@ mod tests {
             Some(maki_highlight::syntax_for_path("test.rs")),
             before,
             after,
+            &compute_hunks(before, after),
         );
 
         let expected = fg_in_context("test.rs", "/*\ndoc\n", "fn x() {}", "fn");
@@ -755,7 +760,7 @@ diff_new_line_nr = { fg = "new_nr" }
 
         let before = "keep\nold\n";
         let after = "keep\nnew\n";
-        let lines = render_diff(None, before, after);
+        let lines = render_diff(None, before, after, &compute_hunks(before, after));
 
         let old_sign_fg = Some(Color::Rgb(0x11, 0x11, 0x11));
         let old_nr_fg = Some(Color::Rgb(0x33, 0x33, 0x33));

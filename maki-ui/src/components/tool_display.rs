@@ -13,6 +13,7 @@ use code_view::SectionFlags;
 use maki_config::{ClockFormat, ToolOutputLines};
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
@@ -24,14 +25,13 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncation_notice};
+use maki_agent::diff::DiffHunk;
 use maki_agent::tools::is_timeout_annotation;
 use maki_agent::{
     BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-
-use crate::render_worker::RenderWorker;
 
 pub struct RenderCtx<'a> {
     pub started_at: Instant,
@@ -427,6 +427,8 @@ pub struct HighlightRequest {
     pub input: Option<Arc<ToolInput>>,
     pub output: Option<Arc<ToolOutput>>,
     pub limits: RenderLimits,
+    /// Moves from the initial render to the worker, including an empty diff.
+    pub diff_hunks: OnceCell<Vec<DiffHunk>>,
 }
 
 impl HighlightRequest {
@@ -435,6 +437,7 @@ impl HighlightRequest {
         input: Option<Arc<ToolInput>>,
         output: Option<Arc<ToolOutput>>,
         limits: RenderLimits,
+        diff_hunks: OnceCell<Vec<DiffHunk>>,
     ) -> Option<Self> {
         if range.0 == range.1 {
             return None;
@@ -461,14 +464,8 @@ impl HighlightRequest {
             input,
             output,
             limits,
+            diff_hunks,
         })
-    }
-}
-
-impl ToolLines {
-    pub fn send_highlight(&self, worker: &RenderWorker) -> Option<u64> {
-        let hl = self.highlight.as_ref()?;
-        Some(worker.send(hl.input.clone(), hl.output.clone(), hl.limits))
     }
 }
 
@@ -742,6 +739,7 @@ struct ToolLineBuilder {
     spinner_lines: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
     content_range: (usize, usize),
+    diff_hunks: OnceCell<Vec<DiffHunk>>,
     width: u16,
     truncation: SectionFlags,
     limits: RenderLimits,
@@ -762,6 +760,7 @@ impl ToolLineBuilder {
             spinner_lines: Vec::new(),
             snapshot_base: None,
             content_range: (0, 0),
+            diff_hunks: OnceCell::new(),
             width,
             truncation: SectionFlags::default(),
             limits,
@@ -828,7 +827,8 @@ impl ToolLineBuilder {
     }
 
     fn push_code_content(&mut self, input: Option<&ToolInput>, output: Option<&ToolOutput>) {
-        let content = code_view::render_tool_content(input, output, false, self.limits);
+        let content =
+            code_view::render_tool_content(input, output, false, self.limits, &self.diff_hunks);
         self.truncation.script |= content.truncation.script;
         self.truncation.output |= content.truncation.output;
         let start = self.lines.len();
@@ -895,7 +895,13 @@ impl ToolLineBuilder {
         input: Option<Arc<ToolInput>>,
         output: Option<Arc<ToolOutput>>,
     ) -> ToolLines {
-        let highlight = HighlightRequest::new(self.content_range, input, output, self.limits);
+        let highlight = HighlightRequest::new(
+            self.content_range,
+            input,
+            output,
+            self.limits,
+            self.diff_hunks,
+        );
         let gutter = match self.indicator {
             Indicator::InProgress => Span::styled(
                 spinner_str(started_at.elapsed().as_millis()),
@@ -1410,7 +1416,23 @@ mod tests {
         assert_eq!(tl.highlight.is_some(), expect_highlight);
         if let Some(hl) = &tl.highlight {
             assert_eq!(hl.output.is_some(), expect_output);
+            assert!(hl.diff_hunks.get().is_none());
         }
+    }
+
+    #[test_case("new\n", 1 ; "changed_file")]
+    #[test_case("old\n", 0 ; "unchanged_file_with_code_input")]
+    fn highlight_request_keeps_rendered_diff_hunks(after: &str, expected: usize) {
+        let output = ToolOutput::Diff {
+            path: "test.rs".into(),
+            before: "old\n".into(),
+            after: after.into(),
+            summary: String::new(),
+        };
+        let msg = bash_msg("header", ToolStatus::Success, code_input(), Some(output));
+        let tl = build_tool_lines(&msg, ToolStatus::Success, &test_rctx(80), exp(false));
+        let request = tl.highlight.unwrap();
+        assert_eq!(request.diff_hunks.get().map(Vec::len), Some(expected));
     }
 
     fn has_styled_span(spans: &[Span<'_>], text: &str, style: Style) -> bool {

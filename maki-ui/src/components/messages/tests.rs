@@ -12,7 +12,8 @@ use crate::theme::Theme;
 use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
-    GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
+    GrepFileEntry, GrepMatchGroup, InstructionBlock, SnapshotLine, SnapshotSpan, SpanStyle,
+    ToolInput, ToolOutput,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -1153,10 +1154,6 @@ fn search_text_bash_with_code_input() {
     assert!(text.contains("echo hello") && text.contains("hello"));
 }
 
-/// The instruction segment is a corpus row no message owns: it is reached only
-/// by stripping the `__inst` suffix back to a parent and re-reading that
-/// parent's blocks. A wrong lookup misaligns the index `SearchAction::Select`
-/// hands to `scroll_to_segment`, which scrolls somewhere else instead of failing.
 #[test]
 fn search_text_instruction_segment_indexes_its_own_blocks() {
     const PATH: &str = "agents.md";
@@ -1709,7 +1706,7 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
 
 #[test]
 fn extract_partial_column_selection() {
-    let panel = panel_with_msgs(&["Hello world"], 80, 24);
+    let mut panel = panel_with_msgs(&["Hello world"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     let world_start = 1 + GUTTER_COLS + "Hello ".len() as u16;
     let sel = make_sel(&panel, area, (0, world_start), (0, world_start + 4));
@@ -1719,7 +1716,7 @@ fn extract_partial_column_selection() {
 
 #[test]
 fn extract_skips_out_of_range_segments() {
-    let panel = panel_with_msgs(&["seg0", "seg1", "seg2"], 80, 24);
+    let mut panel = panel_with_msgs(&["seg0", "seg1", "seg2"], 80, 24);
     let mid = panel.layout().total_rows() / 2;
     let area = Rect::new(0, 0, 80, 24);
     let sel = make_sel(&panel, area, (mid, 0), (mid, 79));
@@ -1751,7 +1748,7 @@ fn extract_off_screen_rows_via_temp_buffer() {
 
 #[test]
 fn extract_mixed_fully_enclosed_and_partial() {
-    let panel = panel_with_msgs(&["full segment", "partial here"], 80, 24);
+    let mut panel = panel_with_msgs(&["full segment", "partial here"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = seg_start_row(&panel, 2);
     let partial_end = 1 + GUTTER_COLS + "partial".len() as u16 - 1;
@@ -1860,7 +1857,7 @@ fn toggle_expand_collapse_truncated_tool() {
 
 #[test]
 fn extract_selection_copies_visible_content_only() {
-    let panel = panel_with_long_tool(200);
+    let mut panel = panel_with_long_tool(200);
     let area = Rect::new(0, 0, 80, 24);
     let total = panel.layout().total_rows();
     let sel = make_sel(&panel, area, (0, 0), (total - 1, 79));
@@ -2751,6 +2748,67 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
         sent.len(),
         "a call is restored once"
     );
+}
+
+fn restored_tools(calls: usize) -> MessagesPanel {
+    let mut panel = panel_with_tools(&[]);
+    for i in 0..calls {
+        let id = format!("read-{i}");
+        panel.tool_start(start(&id, "read"));
+        panel.tool_done(done_with_instructions(&id));
+    }
+    let messages = mem::take(&mut panel.messages);
+    panel.load_messages(messages);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    panel
+}
+
+#[test_case(100)]
+#[test_case(1000)]
+fn restored_tools_render_only_near_the_viewport(calls: usize) {
+    let mut panel = restored_tools(calls);
+    let rendered = panel
+        .cache
+        .segments()
+        .iter()
+        .filter(|seg| seg.tool_id.is_some() && !seg.lines().is_empty())
+        .count();
+    assert!(rendered > 0 && rendered <= usize::from(VIEW_HEIGHT) * 2);
+    assert_eq!(panel.scroll, panel.layout().bottom(VIEW_HEIGHT));
+    assert_no_stale_segment_in_the_viewport(&panel);
+    let target = format!("read-{}", calls / 2);
+    let inst = segment::instruction_id(&target);
+    assert!(seg_text(&panel, &target).is_empty());
+    assert!(seg_text(&panel, &inst).is_empty());
+    let idx = panel.cache.find_by_tool_id(&inst).unwrap();
+    assert!(panel.segment_search_texts()[idx].contains("follow style guide"));
+    panel.scroll_to_segment(idx);
+    render(&mut panel, GROUP_RESIZE_NARROW, VIEW_HEIGHT);
+    assert_eq!(scrolled_tool(&panel), Some(inst.as_str()));
+    assert!(seg_text(&panel, &inst).contains("agents.md"));
+    assert!(seg_text(&panel, &target).contains("fn main()"));
+    assert!(seg_text(&panel, "read-0").is_empty());
+    assert_no_stale_segment_in_the_viewport(&panel);
+    panel.scroll_to_top();
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(seg_text(&panel, "read-0").contains("fn main()"));
+    assert_no_stale_segment_in_the_viewport(&panel);
+}
+
+#[test]
+fn copy_across_deferred_tools_includes_their_output_and_instructions() {
+    const CALLS: usize = 40;
+    let mut panel = restored_tools(CALLS);
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let sel = make_sel(
+        &panel,
+        area,
+        (0, 0),
+        (panel.layout().total_rows() - 1, VIEW_WIDTH - 1),
+    );
+    let text = panel.extract_selection_text(&sel, area);
+    assert_eq!(text.matches("fn main()").count(), CALLS);
+    assert_eq!(text.matches("agents.md").count(), CALLS);
 }
 
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";
@@ -6263,6 +6321,26 @@ fn replayed_scope(id: &str, steps: &str, outcome: &str) -> [DisplayMessage; 3] {
             stats_line: None,
         }),
     ]
+}
+
+#[test]
+fn hidden_tool_is_deferred_until_search_reveals_it() {
+    const SCOPE: &str = "hidden";
+    const CALL: &str = "read__inst";
+    let [open, _, close] = replayed_scope(SCOPE, "", "read complete");
+    let mut panel = panel_with_tools(&[(CALL, "read")]);
+    panel.tool_done(done_with_instructions(CALL));
+    let tool = panel.messages.pop().unwrap();
+    panel.load_messages(vec![open, tool, close]);
+    panel.collapsed_scopes.insert(SCOPE.into());
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(seg_text(&panel, CALL).is_empty());
+    let idx = panel.cache.find_by_tool_id(CALL).unwrap();
+    assert!(panel.segment_search_texts()[idx].contains("fn main()"));
+    panel.scroll_to_segment(idx);
+    let visible = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(visible.contains("fn main()"));
+    assert!(visible.contains("agents.md"));
 }
 
 #[test]
