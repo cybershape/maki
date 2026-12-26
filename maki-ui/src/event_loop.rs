@@ -3370,7 +3370,7 @@ mod tests {
     fn assistant_msg(text: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.into() }].into(),
             ..Default::default()
         }
     }
@@ -3434,7 +3434,8 @@ mod tests {
                     text: "running tool".into(),
                 },
                 ContentBlock::tool_use(TOOL_CALL_ID, TOOL_NAME, json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let final_turn = assistant_msg(&format!("**{FINAL_OUTPUT}**"));

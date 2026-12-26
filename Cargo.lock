@@ -3210,6 +3210,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bitflags 2.13.2",
+ "criterion",
  "futures",
  "getrandom 0.4.3",
  "grep-regex",

@@ -899,7 +899,8 @@ impl<'h> Agent<'h> {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: format!("{streamed}\n\n{note}"),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     });
                 }
@@ -1703,7 +1704,8 @@ pub(crate) mod testing {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: RESPONSE_TEXT.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -2233,7 +2235,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content,
+                content: content.into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -3138,7 +3140,8 @@ mod tests {
                     tool_id,
                     tool_name,
                     serde_json::json!({"pattern": "*.nonexistent_test_xyz", "path": "/tmp"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -5241,7 +5244,8 @@ mod tests {
                 ContentBlock::Text {
                     text: "done".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         });
         let (mut agent, mut event_rx) =
@@ -7312,7 +7316,7 @@ mod tests {
         let tool_call = |id: &str, name: &str, input: Value| StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(id, name, input)],
+                content: vec![ContentBlock::tool_use(id, name, input)].into(),
                 ..Default::default()
             },
             stop_reason: Some(StopReason::ToolUse),
@@ -7419,7 +7423,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(id, name, input)],
+                content: vec![ContentBlock::tool_use(id, name, input)].into(),
                 ..Default::default()
             },
             stop_reason: Some(StopReason::ToolUse),
@@ -7452,7 +7456,7 @@ mod tests {
         };
         let result = |id: &str, text: &str| Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(id, text, false)],
+            content: vec![ContentBlock::tool_result(id, text, false)].into(),
             ..Default::default()
         };
         let mut inner = result(INNER, HIDDEN);
@@ -7580,7 +7584,7 @@ mod tests {
             .message,
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("open", "ok", false)],
+                content: vec![ContentBlock::tool_result("open", "ok", false)].into(),
                 ..Default::default()
             },
         ]);
@@ -7743,12 +7747,13 @@ mod tests {
                     "s_open",
                     crate::SCOPE_OPEN_TOOL,
                     json!({ "goal": "step 1" }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("s_open", "opened", false)],
+                content: vec![ContentBlock::tool_result("s_open", "opened", false)].into(),
                 ..Default::default()
             },
         ]);

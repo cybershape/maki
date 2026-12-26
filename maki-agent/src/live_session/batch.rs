@@ -229,12 +229,12 @@ mod tests {
         );
         vec![
             Message {
-                content: vec![ContentBlock::tool_use(ID, BATCH, calls)],
+                content: vec![ContentBlock::tool_use(ID, BATCH, calls)].into(),
                 ..Message::default()
             },
             Message {
                 receipts: vec![ID.into()],
-                content: vec![ContentBlock::tool_result(ID, receipt, false)],
+                content: vec![ContentBlock::tool_result(ID, receipt, false)].into(),
                 ..Message::default()
             },
         ]

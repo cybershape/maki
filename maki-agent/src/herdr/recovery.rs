@@ -280,7 +280,7 @@ mod tests {
         mailbox.retain_worker_receipt(receipt);
         assert!(mailbox.checkpoint_receipts().is_empty());
         stored.push_message(Message {
-            content: vec![ContentBlock::tool_result(receipt, ANSWER, false)],
+            content: vec![ContentBlock::tool_result(receipt, ANSWER, false)].into(),
             ..Default::default()
         });
         persist_session(&claim, &stored).unwrap();

@@ -368,7 +368,7 @@ mod tests {
     fn share_history(app: &mut App, frame: StoredFrame, fitted_for: Option<String>) {
         let mut snapshot = HistorySnapshot::new(vec![Message {
             role: Role::Assistant,
-            content: vec![thought(Some(SIGNATURE))],
+            content: vec![thought(Some(SIGNATURE))].into(),
             ..Default::default()
         }]);
         snapshot.frame = Some(Arc::new(frame));
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(sent.tools, tools);
         assert_eq!(sent.opts.thinking, thinking);
         assert!(sent.reasoning_frame.is_none());
-        assert_eq!(sent.messages[0].content, [thought(signature)]);
+        assert_eq!(sent.messages[0].content.as_slice(), [thought(signature)]);
     }
 
     #[tokio::test]
@@ -521,7 +521,7 @@ mod tests {
     async fn side_question_closes_a_dangling_tool_call() {
         let calling = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(CALL_ID, TOOL, Value::Null)],
+            content: vec![ContentBlock::tool_use(CALL_ID, TOOL, Value::Null)].into(),
             ..Default::default()
         };
         let mut app = test_app();
@@ -530,7 +530,7 @@ mod tests {
         ]))));
         let sent = ask(&mut app).await;
         let closed = ContentBlock::tool_result(CALL_ID, maki_agent::UNAVAILABLE_RESULT, true);
-        assert_eq!(sent.messages[1].content, [closed]);
+        assert_eq!(sent.messages[1].content.as_slice(), [closed]);
         assert_eq!(sent.messages[2], btw_question(Q));
     }
 

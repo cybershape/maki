@@ -202,7 +202,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: "x".repeat(len),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -331,7 +332,7 @@ mod tests {
         let estimate = |duration, size| {
             let source = AudioSource::new(AudioMediaType::Wav, "a".repeat(size).into(), duration);
             estimate_message_tokens(&[Message {
-                content: vec![ContentBlock::Audio { source }],
+                content: vec![ContentBlock::Audio { source }].into(),
                 ..Default::default()
             }])
         };
@@ -345,7 +346,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Image {
                 source: ImageSource::new(ImageMediaType::Png, "".into()),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         let empty_text = [text_message(0)];

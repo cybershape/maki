@@ -245,7 +245,8 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "response".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -380,7 +381,8 @@ mod tests {
                 RECEIPT_ID,
                 "bash",
                 serde_json::json!({}),
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         let running = [(Arc::from(RECEIPT_ID), TASK_NAME.to_owned())];
@@ -426,7 +428,8 @@ mod tests {
             content: vec![
                 ContentBlock::tool_use(RECEIPT_ID, "bash", serde_json::json!({})),
                 ContentBlock::tool_use(OTHER_RECEIPT_ID, "bash", serde_json::json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let long_name = "x".repeat(usize::from(NARROW));

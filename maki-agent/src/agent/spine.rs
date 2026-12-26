@@ -408,13 +408,14 @@ fn collapsed_pair(call_id: &str, goal: &str, outcome: &str) -> (Message, Message
             call_id,
             SCOPE_OPEN_TOOL,
             json!({ GOAL_KEY: goal }),
-        )],
+        )]
+        .into(),
         ..Default::default()
     };
     let body = format!("{SCOPE_CLOSED_HEADER}\nGoal: {goal}\nOutcome: {outcome}");
     let result_msg = Message {
         role: Role::User,
-        content: vec![ContentBlock::tool_result(call_id, body, false)],
+        content: vec![ContentBlock::tool_result(call_id, body, false)].into(),
         ..Default::default()
     };
     (call_msg, result_msg)
@@ -439,7 +440,7 @@ mod tests {
     fn tool_call_msg(id: &str, name: &str, input: Value, ts: u64) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, name, input)],
+            content: vec![ContentBlock::tool_use(id, name, input)].into(),
             created_at: Some(ts),
             ..Default::default()
         }
@@ -448,7 +449,7 @@ mod tests {
     fn tool_result_msg(id: &str, content: &str, is_error: bool, ts: u64) -> Message {
         Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(id, content, is_error)],
+            content: vec![ContentBlock::tool_result(id, content, is_error)].into(),
             created_at: Some(ts),
             ..Default::default()
         }
@@ -479,7 +480,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: "<context-update>Plan ended</context-update>".into(),
-            }],
+            }]
+            .into(),
             kind: MessageKind::ContextUpdate(Arc::new(FactsUpdate::default())),
             ..Default::default()
         };
@@ -487,7 +489,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: "Outer task Atlas finished".into(),
-            }],
+            }]
+            .into(),
             kind: MessageKind::Observation,
             answers: Some(TaskAnswer::Settles(TaskSettled {
                 task: "t_outer".into(),
@@ -501,7 +504,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: "Inner bg finished".into(),
-            }],
+            }]
+            .into(),
             kind: MessageKind::Observation,
             answers: Some(TaskAnswer::Settles(TaskSettled {
                 task: "c_bg".into(),

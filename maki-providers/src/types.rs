@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::{slice, vec};
 
 use jiff::Timestamp;
 use maki_storage::frame::FactsUpdate;
@@ -784,6 +786,75 @@ pub enum TaskAnswer {
     Part(TaskSettled),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MessageContent(Arc<Vec<ContentBlock>>);
+
+impl MessageContent {
+    pub fn retain(&mut self, mut keep: impl FnMut(&ContentBlock) -> bool) {
+        if let Some(blocks) = Arc::get_mut(&mut self.0) {
+            blocks.retain(keep);
+        } else if let Some(first) = self.iter().position(|block| !keep(block)) {
+            let prefix = self[..first].iter();
+            let rest = self[first + 1..].iter().filter(|block| keep(block));
+            *self = prefix.chain(rest).cloned().collect();
+        }
+    }
+}
+
+impl From<Vec<ContentBlock>> for MessageContent {
+    fn from(blocks: Vec<ContentBlock>) -> Self {
+        Self(Arc::new(blocks))
+    }
+}
+
+impl FromIterator<ContentBlock> for MessageContent {
+    fn from_iter<I: IntoIterator<Item = ContentBlock>>(iter: I) -> Self {
+        Self::from(Vec::from_iter(iter))
+    }
+}
+
+impl Deref for MessageContent {
+    type Target = Vec<ContentBlock>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for MessageContent {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a MessageContent {
+    type Item = &'a ContentBlock;
+    type IntoIter = slice::Iter<'a, ContentBlock>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut MessageContent {
+    type Item = &'a mut ContentBlock;
+    type IntoIter = slice::IterMut<'a, ContentBlock>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for MessageContent {
+    type Item = ContentBlock;
+    type IntoIter = vec::IntoIter<ContentBlock>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
 /// Part of the frozen session surface (disk, exports, Lua), written flat:
 /// `{"role", "content", "display_text"?, "kind"?, "facts"?, "receipts"?,
 /// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?}`, with
@@ -801,7 +872,7 @@ pub enum TaskAnswer {
 #[serde(try_from = "RawMessage")]
 pub struct Message {
     pub role: Role,
-    pub content: Vec<ContentBlock>,
+    pub content: MessageContent,
     pub display_text: Option<String>,
     pub kind: MessageKind,
     pub instruction_path: Option<String>,
@@ -840,7 +911,7 @@ pub struct CompactionMark {
 #[derive(Deserialize)]
 struct RawMessage {
     role: Role,
-    content: Vec<ContentBlock>,
+    content: MessageContent,
     #[serde(default)]
     display_text: Option<String>,
     #[serde(default)]
@@ -983,7 +1054,8 @@ impl Message {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: EMPTY_RESPONSE_MARKER.into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -993,38 +1065,16 @@ impl Message {
     pub fn observation(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             kind: MessageKind::Observation,
             ..Default::default()
         }
     }
 
-    /// This message with {content} in place of its own, which is never
-    /// cloned. Takes every field apart, so a new one cannot be left behind.
     pub fn with_content(&self, content: Vec<ContentBlock>) -> Self {
-        let Self {
-            role,
-            content: _,
-            display_text,
-            kind,
-            instruction_path,
-            receipts,
-            answers,
-            markdown,
-            created_at,
-            compaction,
-        } = self;
         Self {
-            role: role.clone(),
-            content,
-            display_text: display_text.clone(),
-            kind: kind.clone(),
-            instruction_path: instruction_path.clone(),
-            receipts: receipts.clone(),
-            answers: answers.clone(),
-            markdown: *markdown,
-            created_at: *created_at,
-            compaction: compaction.clone(),
+            content: content.into(),
+            ..self.clone()
         }
     }
 
@@ -1050,7 +1100,7 @@ impl Message {
     pub fn context_update(text: String, update: FactsUpdate) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             kind: MessageKind::ContextUpdate(Arc::new(update)),
             ..Default::default()
         }
@@ -1083,7 +1133,7 @@ impl Message {
     pub fn user(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             ..Default::default()
         }
     }
@@ -1091,7 +1141,7 @@ impl Message {
     pub fn user_display(ai_text: String, display: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text: ai_text }],
+            content: vec![ContentBlock::Text { text: ai_text }].into(),
             display_text: Some(display),
             ..Default::default()
         }
@@ -1107,7 +1157,7 @@ impl Message {
         }
         Self {
             role: Role::User,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -1115,7 +1165,7 @@ impl Message {
     pub fn synthetic(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             display_text: Some(String::new()),
             ..Default::default()
         }
@@ -2335,7 +2385,8 @@ mod tests {
                     ContentBlock::Image {
                         source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2365,7 +2416,8 @@ mod tests {
                         input_error: Some(STORED_INPUT_ERROR.into()),
                     },
                     ContentBlock::Unknown(json!({"type": STORED_NEWER_BLOCK, "payload": [1, 2]})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2378,7 +2430,8 @@ mod tests {
                         is_error: true,
                         loaded_tools: vec![STORED_LOADED_TOOL.into()],
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2418,6 +2471,36 @@ mod tests {
         ]
     }
 
+    #[test_case(&[true, true, true] ; "keep_shared")]
+    #[test_case(&[true, false, true] ; "drop_middle")]
+    #[test_case(&[false, true, false] ; "keep_middle")]
+    #[test_case(&[false, false, false] ; "drop_all")]
+    fn filtering_shared_blocks_visits_each_once(keep: &[bool]) {
+        let original = user_with(vec![
+            ContentBlock::Text {
+                text: PROMPT.into(),
+            },
+            ContentBlock::tool_use(TASK_ID, STORED_TOOL, json!({})),
+            ContentBlock::tool_result(TASK_ID, STORED_RECEIPT, false),
+        ]);
+        let mut filtered = original.clone();
+        let mut decisions = keep.iter();
+        filtered.content.retain(|_| *decisions.next().unwrap());
+        assert!(decisions.next().is_none());
+        let expected: Vec<_> = original
+            .content
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(block, _)| block.clone())
+            .collect();
+        assert_eq!(filtered.content.as_slice(), expected);
+        assert_eq!(
+            original.content.as_ptr() == filtered.content.as_ptr(),
+            keep.iter().all(|&keep| keep)
+        );
+    }
+
     #[test]
     fn stored_messages_wire_format() {
         let transcript = stored_transcript();
@@ -2452,7 +2535,7 @@ mod tests {
     #[test_case(|_: &mut Message| {}, true ; "as_built")]
     #[test_case(|m: &mut Message| m.role = Role::Assistant, false ; "from_assistant")]
     #[test_case(|m: &mut Message| m.display_text = Some(PROMPT.into()), false ; "visible")]
-    #[test_case(|m: &mut Message| m.content = vec![ContentBlock::tool_result("t1", PROMPT, false)], false ; "tool_result")]
+    #[test_case(|m: &mut Message| m.content = vec![ContentBlock::tool_result("t1", PROMPT, false)].into(), false ; "tool_result")]
     #[test_case(|m: &mut Message| m.content.push(ContentBlock::Text { text: PROMPT.into() }), false ; "two_blocks")]
     #[test_case(|m: &mut Message| m.kind = MessageKind::Turn, false ; "not_an_update")]
     fn host_context_update_is_the_constructed_shape(change: fn(&mut Message), expected: bool) {
@@ -2558,7 +2641,7 @@ mod tests {
     fn user_with(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::User,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -2567,7 +2650,7 @@ mod tests {
         let messages = [user_with(content)];
         adapt_media_for_model(model, &messages).await[0]
             .content
-            .clone()
+            .to_vec()
     }
 
     fn image_count(blocks: &[ContentBlock]) -> usize {
@@ -2846,7 +2929,7 @@ mod tests {
             user_with(vec![png_block(32)]),
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: "ok".into() }],
+                content: vec![ContentBlock::Text { text: "ok".into() }].into(),
                 ..Default::default()
             },
             user_with(vec![png_block(32)]),

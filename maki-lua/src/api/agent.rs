@@ -2577,7 +2577,7 @@ async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) 
     {
         s.history.push(Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             ..Default::default()
         });
     }
@@ -3038,7 +3038,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: CHILD_RESPONSE.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -3333,7 +3334,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: CHILD_RESPONSE.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -3455,7 +3457,7 @@ mod tests {
                 Ok(StreamResponse {
                     message: Message {
                         role: Role::Assistant,
-                        content,
+                        content: content.into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -4380,7 +4382,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: self.replies.lock().await.recv().await.unwrap().into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),

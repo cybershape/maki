@@ -582,7 +582,8 @@ mod tests {
                     duration_ms: None,
                 },
                 ContentBlock::Text { text: REPLY.into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }

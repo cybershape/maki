@@ -45,9 +45,12 @@ url = { workspace = true }
 getrandom = { workspace = true }
 tempfile = { workspace = true }
 
+[[bench]]
+name = "history"
+harness = false
 
 [dev-dependencies]
-
+criterion = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -507,7 +507,8 @@ mod tests {
                 ORPHAN_TOOL_ID,
                 ORPHAN_RESULT,
                 false,
-            )],
+            )]
+            .into(),
             ..Default::default()
         };
         push_turn(&mut track_on(tmp), MODEL_SPEC, |params| {
@@ -699,7 +700,7 @@ mod tests {
         fn call(id: &str) -> Message {
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             }
         }

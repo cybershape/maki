@@ -1568,7 +1568,7 @@ async fn parse_response(
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: content_blocks,
+                content: content_blocks.into(),
                 ..Default::default()
             },
             usage,
@@ -2305,12 +2305,13 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                         text: "thinking...".to_string(),
                     },
                     ContentBlock::tool_use("tc_1", "bash", json!({"command": "ls"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)],
+                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)].into(),
                 ..Default::default()
             },
         ];
@@ -2615,7 +2616,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             content: vec![
                 ContentBlock::tool_result("a", "one", false),
                 ContentBlock::tool_result("b", "two", false),
-            ],
+            ]
+            .into(),
             ..Default::default()
         });
         chain_turn(&provider, Some(&mut chain), &mut messages)
@@ -2838,12 +2840,12 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         }
         messages.push(Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use("call", TOOL_NAME, json!({}))],
+            content: vec![ContentBlock::tool_use("call", TOOL_NAME, json!({}))].into(),
             ..Default::default()
         });
         messages.push(Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result("call", "42", false)],
+            content: vec![ContentBlock::tool_result("call", "42", false)].into(),
             ..Default::default()
         });
         provider
@@ -3139,7 +3141,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                 ContentBlock::Text {
                     text: "answer".to_string(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let messages = [Message::user("hello".to_string()), assistant(None)];
@@ -3171,7 +3174,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
     fn convert_input_blank_tool_result_gets_marker() {
         let messages = vec![Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result("tc_1", "", false)],
+            content: vec![ContentBlock::tool_result("tc_1", "", false)].into(),
             ..Default::default()
         }];
 
@@ -3742,7 +3745,8 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
                 ContentBlock::Audio {
                     source: AudioSource::new(media_type, PAYLOAD.into(), 1000),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let restored: Message =

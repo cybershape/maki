@@ -646,7 +646,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> impl Iterator<Item = Message
     content.extend(media);
     iter::once(Message {
         role: Role::User,
-        content,
+        content: content.into(),
         receipts,
         ..Default::default()
     })

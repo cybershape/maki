@@ -416,7 +416,7 @@ mod tests {
     fn assistant(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -451,7 +451,7 @@ mod tests {
     fn result(id: &str) -> Message {
         Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(id, ANSWER, false)],
+            content: vec![ContentBlock::tool_result(id, ANSWER, false)].into(),
             display_text: Some(String::new()),
             ..Default::default()
         }
@@ -497,7 +497,8 @@ mod tests {
                     ContentBlock::tool_result(TOOL_ID, ANSWER, false),
                     image(),
                     unknown_block(),
-                ],
+                ]
+                .into(),
                 ..result(TOOL_ID)
             },
             date_update(DATE),
@@ -677,7 +678,7 @@ mod tests {
     /// standing permissions hold. One that repairs to nothing is blank too.
     #[test_case(vec![user(PROMPT)], false ; "conversation_drops_them")]
     #[test_case(Vec::new(), true ; "blank_keeps_them")]
-    #[test_case(vec![Message { content: Vec::new(), ..user(PROMPT) }], true ; "emptied_by_repair_keeps_them")]
+    #[test_case(vec![Message { content: Default::default(), ..user(PROMPT) }], true ; "emptied_by_repair_keeps_them")]
     fn permissions_stay_only_with_a_blank_document(messages: Vec<Message>, kept: bool) {
         let session = messages_only(messages).into_session(host_base()).unwrap();
         assert_eq!(session.meta.yolo.is_some(), kept, "{PERMISSIONS_MSG}");
@@ -740,7 +741,7 @@ mod tests {
 
     #[test_case(vec![user(PROMPT), call(TOOL_ID)] ; "pending_tool_use")]
     #[test_case(vec![user(PROMPT), result(TOOL_ID), user(PROMPT)] ; "orphan_result")]
-    #[test_case(vec![user(PROMPT), call(TOOL_ID), Message { content: vec![ContentBlock::tool_result(TOOL_ID, ANSWER, false), ContentBlock::tool_result("orphan", ANSWER, false)], ..result(TOOL_ID) }] ; "partial_orphan")]
+    #[test_case(vec![user(PROMPT), call(TOOL_ID), Message { content: vec![ContentBlock::tool_result(TOOL_ID, ANSWER, false), ContentBlock::tool_result("orphan", ANSWER, false)].into(), ..result(TOOL_ID) }] ; "partial_orphan")]
     fn sanitized_like_resume(messages: Vec<Message>) {
         let resumed = History::restored(messages.clone());
         let imported = import(messages_only(messages));
@@ -749,8 +750,8 @@ mod tests {
 
     #[test_case(vec![user(PROMPT), call(TOOL_ID), user(PROMPT), assistant(vec![text(ANSWER)])], NO_TOOL_RESULT, "messages[1].content[0]" ; "tool_use_without_result")]
     #[test_case(vec![user(PROMPT), call(TOOL_ID), call("t2"), result(TOOL_ID)], NO_TOOL_RESULT, "messages[1].content[0]" ; "result_not_in_the_next_message")]
-    #[test_case(vec![Message { content: vec![ContentBlock::tool_use(TOOL_ID, TOOL_NAME, json!({}))], ..user(PROMPT) }], MISPLACED_BLOCK, "messages[0].content[0]" ; "tool_use_from_user")]
-    #[test_case(vec![Message { content: vec![text(PROMPT), thinking()], ..user(PROMPT) }], MISPLACED_BLOCK, "messages[0].content[1]" ; "thinking_from_user")]
+    #[test_case(vec![Message { content: vec![ContentBlock::tool_use(TOOL_ID, TOOL_NAME, json!({}))].into(), ..user(PROMPT) }], MISPLACED_BLOCK, "messages[0].content[0]" ; "tool_use_from_user")]
+    #[test_case(vec![Message { content: vec![text(PROMPT), thinking()].into(), ..user(PROMPT) }], MISPLACED_BLOCK, "messages[0].content[1]" ; "thinking_from_user")]
     #[test_case(vec![user(PROMPT), assistant(vec![ContentBlock::tool_result(TOOL_ID, ANSWER, false)])], MISPLACED_BLOCK, "messages[1].content[0]" ; "tool_result_from_assistant")]
     #[test_case(vec![user(PROMPT), call(TOOL_ID), result(TOOL_ID), call(TOOL_ID), result(TOOL_ID)], DUPLICATE_TOOL_ID, "messages[3].content[0]" ; "duplicate_tool_id")]
     #[test_case(vec![user(PROMPT), Message { role: Role::Assistant, ..date_update(DATE) }], MALFORMED_CONTEXT_UPDATE, "messages[1]" ; "context_update_from_assistant")]
@@ -770,8 +771,8 @@ mod tests {
         let session = import(serde_json::from_value(document).unwrap());
 
         let unknown = [ContentBlock::Unknown(block)];
-        assert_eq!(session.messages()[0].content, unknown);
-        assert_eq!(session.messages()[1].content, unknown);
+        assert_eq!(session.messages()[0].content.as_slice(), unknown);
+        assert_eq!(session.messages()[1].content.as_slice(), unknown);
     }
 
     #[test]

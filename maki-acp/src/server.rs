@@ -3995,7 +3995,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![MsgBlock::Text {
                     text: "done".into(),
-                }],
+                }]
+                .into(),
                 display_text: None,
                 ..Default::default()
             },

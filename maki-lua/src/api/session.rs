@@ -1772,7 +1772,8 @@ mod tests {
                     role: Role::Assistant,
                     content: vec![ContentBlock::Text {
                         text: ANSWER.into(),
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 },
             ],
@@ -1927,14 +1928,14 @@ mod tests {
     fn assistant(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
 
     fn user(content: Vec<ContentBlock>) -> Message {
         Message {
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -1979,7 +1980,7 @@ mod tests {
                     cwd: Some(FACTS_CWD.into()),
                     ..Default::default()
                 })),
-                content: vec![ContentBlock::Text { text: TEXT.into() }],
+                content: vec![ContentBlock::Text { text: TEXT.into() }].into(),
                 ..Default::default()
             },
             Message {
@@ -1991,7 +1992,8 @@ mod tests {
                         source: AudioSource::new(AudioMediaType::Ogg, "T2dnUw==".into(), 120),
                     },
                     ContentBlock::Unknown(json!({ "type": "future_block", "id": 1 })),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             assistant(vec![ContentBlock::Text { text: TEXT.into() }]),

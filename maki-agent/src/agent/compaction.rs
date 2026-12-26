@@ -1493,7 +1493,7 @@ impl Summarizer<'_> {
                         });
                         messages.push(Message {
                             role: Role::User,
-                            content,
+                            content: content.into(),
                             ..Default::default()
                         });
                     }
@@ -1907,13 +1907,13 @@ pub(super) fn is_overflow(context_tokens: u64, model: &Model, config: &AgentConf
 
 fn strip_media(messages: &mut [Message]) {
     for msg in messages {
-        for block in &mut msg.content {
-            let placeholder = match block {
+        for i in 0..msg.content.len() {
+            let placeholder = match msg.content[i] {
                 ContentBlock::Image { .. } => IMAGE_PLACEHOLDER,
                 ContentBlock::Audio { .. } => AUDIO_PLACEHOLDER,
                 _ => continue,
             };
-            *block = ContentBlock::Text {
+            msg.content[i] = ContentBlock::Text {
                 text: placeholder.into(),
             };
         }
@@ -2178,7 +2178,8 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "summarized".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(100),
                 ..Default::default()
             },
@@ -2186,7 +2187,8 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "first kept".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(1_000),
                 ..Default::default()
             },
@@ -2194,7 +2196,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "kept".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(2_000),
                 ..Default::default()
             },
@@ -2203,7 +2206,8 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "the summary".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
 
@@ -2238,7 +2242,7 @@ mod tests {
 
     /// The mark is set after pairing, so it counts the head that landed.
     #[test_case(vec![Message::user(KEPT_TEXT.into()), tool_use(CUT_ID)] ; "trailing_call_is_closed")]
-    #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)], ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
+    #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)].into(), ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
     fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
         let carried = [Message::user(CARRIED.into())];
         let (rebuilt, lead, _carry_from) =
@@ -2267,7 +2271,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "the summary".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2312,7 +2317,8 @@ mod tests {
                     role: Role::Assistant,
                     content: vec![ContentBlock::Text {
                         text: SAVE_TURN_TEXT.into(),
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 },
             ]
@@ -2323,7 +2329,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "the summary".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2611,7 +2618,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ]);
@@ -2681,7 +2689,7 @@ mod tests {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: content.clone(),
+                    content: content.clone().into(),
                     ..Default::default()
                 },
                 usage: TokenUsage {
@@ -2784,7 +2792,8 @@ mod tests {
                             "compact",
                             serde_json::json!({"instructions": "summarize"}),
                         ),
-                    ],
+                    ]
+                    .into(),
                     ..Default::default()
                 },
                 usage,
@@ -3285,7 +3294,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: SUMMARY.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             usage,
@@ -4020,7 +4030,8 @@ mod tests {
                     duration_ms: None,
                 },
                 ContentBlock::Text { text: text.into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }
@@ -4143,7 +4154,7 @@ mod tests {
         let prompt = sent.last().unwrap().first_text_content().unwrap();
         assert!(prompt.starts_with(FORK_TEXT_ONLY));
         assert_eq!(
-            history.as_slice()[1].content,
+            history.as_slice()[1].content.as_slice(),
             [ContentBlock::Text {
                 text: SUMMARY.into()
             }]
@@ -4460,7 +4471,7 @@ mod tests {
         };
         let mut orphan = Message {
             role: Role::User,
-            content: vec![tool_result("orphan"), image.clone()],
+            content: vec![tool_result("orphan"), image.clone()].into(),
             ..Default::default()
         };
         orphan.content.push(ContentBlock::Text {
@@ -4468,7 +4479,7 @@ mod tests {
         });
         let chat_image = Message {
             role: Role::User,
-            content: vec![image],
+            content: vec![image].into(),
             ..Default::default()
         };
         let mut history = History::new(vec![orphan, chat_image]);
@@ -4582,7 +4593,8 @@ mod tests {
                 ContentBlock::RedactedThinking {
                     data: "opaque".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         strip_thinking(&mut messages);
@@ -4602,7 +4614,8 @@ mod tests {
                 ContentBlock::Text {
                     text: KEPT_TEXT.into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         collapse_tool_results(&mut messages, budget);
@@ -4629,7 +4642,8 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_use("t1", TOOL, json!({})),
                     ContentBlock::tool_use("t2", TOOL, json!({})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -4637,7 +4651,8 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_result("t1", OLD_RESULT, false),
                     ContentBlock::tool_result("t2", NEW_RESULT, true),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -4675,7 +4690,7 @@ mod tests {
     fn tool_use(id: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))],
+            content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))].into(),
             ..Default::default()
         }
     }
@@ -4716,7 +4731,7 @@ mod tests {
             tool_use(TOOL_USE_ID),
             Message {
                 role: Role::User,
-                content: vec![tool_result(TOOL_USE_ID)],
+                content: vec![tool_result(TOOL_USE_ID)].into(),
                 ..Default::default()
             },
             Message::user("prompt".into()),
@@ -4865,7 +4880,7 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message::user(TAIL_TEXT.into()),
@@ -4906,13 +4921,13 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             tool_use("y"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ];
@@ -4928,12 +4943,12 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ];
@@ -4949,7 +4964,7 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message::synthetic("save your notes first".into()),
@@ -5031,13 +5046,13 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             tool_use("y"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ]);
@@ -5129,7 +5144,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "I will fix it".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ]);
@@ -5152,7 +5168,8 @@ mod tests {
                     ContentBlock::Text {
                         text: "keep me".into(),
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message::user("prompt".into()),
@@ -5185,12 +5202,12 @@ mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "output", false)],
+                content: vec![ContentBlock::tool_result("t1", "output", false)].into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),
@@ -5208,7 +5225,7 @@ mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message::user("no tool result".into()),
@@ -5236,7 +5253,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),
@@ -5258,17 +5276,18 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "plain reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "output", false)],
+                content: vec![ContentBlock::tool_result("t1", "output", false)].into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),
@@ -5289,7 +5308,7 @@ mod tests {
         Message {
             role: Role::User,
             receipts: vec![id.to_owned()],
-            content: vec![ContentBlock::tool_result(id, content, false)],
+            content: vec![ContentBlock::tool_result(id, content, false)].into(),
             ..Default::default()
         }
     }
@@ -5305,7 +5324,8 @@ mod tests {
                     "call-1",
                     "bash",
                     json!({ "command": ACTIVE_BASH_CMD, "background": true }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             receipt_message("call-1", "Running in the background."),
@@ -5369,7 +5389,7 @@ mod tests {
                         "task",
                         json!({ "name": "DoneTask", "description": "Already done", "prompt": "noop" }),
                     ),
-                ],
+                ].into(),
                 ..Default::default()
             },
             receipt_message("call-task", "Subagent Hawk"),
@@ -5435,7 +5455,8 @@ mod tests {
         mailbox.settle("call-bg", None);
         mailbox.settle("call-named", None);
 
-        let history = vec![
+        let history =
+            vec![
             Message {
                 role: Role::Assistant,
                 content: vec![
@@ -5449,7 +5470,7 @@ mod tests {
                         "task",
                         json!({ "name": "Preview", "description": "Dev server", "prompt": "run" }),
                     ),
-                ],
+                ].into(),
                 ..Default::default()
             },
             receipt_message("call-bg", "Running in the background."),
@@ -5459,7 +5480,7 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_use("stop-1", "task_stop", json!({ "id": "call-bg" })),
                     ContentBlock::tool_use("stop-2", "task_stop", json!({ "id": "Preview" })),
-                ],
+                ].into(),
                 ..Default::default()
             },
             Message {
@@ -5471,7 +5492,7 @@ mod tests {
                         false,
                     ),
                     ContentBlock::tool_result("stop-2", "Stopped Preview.", false),
-                ],
+                ].into(),
                 ..Default::default()
             },
         ];
@@ -5493,7 +5514,8 @@ mod tests {
                     "bg-bash",
                     "bash",
                     json!({ "command": ACTIVE_BASH_CMD }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             receipt_message(
@@ -5502,12 +5524,12 @@ mod tests {
             ),
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("big-read", "read", json!({}))],
+                content: vec![ContentBlock::tool_use("big-read", "read", json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("big-read", tail_filler, false)],
+                content: vec![ContentBlock::tool_result("big-read", tail_filler, false)].into(),
                 ..Default::default()
             },
         ]);
@@ -5543,7 +5565,8 @@ mod tests {
                     "s_open",
                     crate::SCOPE_OPEN_TOOL,
                     json!({ "goal": "debug dev server" }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             receipt_message("s_open", "Opened work scope: debug dev server."),
@@ -5553,7 +5576,8 @@ mod tests {
                     "bg-bash",
                     "bash",
                     json!({ "command": ACTIVE_BASH_CMD }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             receipt_message("bg-bash", "Running in background (task bg-bash)."),

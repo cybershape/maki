@@ -313,7 +313,7 @@ mod tests {
         AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: Message {
                 role: Role::Assistant,
-                content,
+                content: content.into(),
                 ..Default::default()
             },
             usage: TokenUsage {

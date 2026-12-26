@@ -578,7 +578,7 @@ mod tests {
     fn assistant(content: Vec<MsgBlock>) -> Message {
         Message {
             role: MsgRole::Assistant,
-            content,
+            content: content.into(),
             display_text: None,
             ..Default::default()
         }
@@ -609,7 +609,7 @@ mod tests {
             ]),
             Message {
                 role: MsgRole::User,
-                content: vec![MsgBlock::tool_result("tu-1", "file.rs", false)],
+                content: vec![MsgBlock::tool_result("tu-1", "file.rs", false)].into(),
                 display_text: None,
                 ..Default::default()
             },
@@ -700,7 +700,7 @@ mod tests {
     fn replay_failed_tool_result_maps_to_failed_status() {
         let msg = Message {
             role: MsgRole::User,
-            content: vec![MsgBlock::tool_result("tu-err", "boom", true)],
+            content: vec![MsgBlock::tool_result("tu-err", "boom", true)].into(),
             display_text: None,
             ..Default::default()
         };
@@ -761,7 +761,8 @@ mod tests {
             role: MsgRole::User,
             content: vec![MsgBlock::Audio {
                 source: AudioSource::new(AudioMediaType::Mp3, Arc::from("Y2xpcA=="), 120),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let replay = updates_json(&[msg]);

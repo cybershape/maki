@@ -664,7 +664,8 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: NOTICE_REPLY.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         })
@@ -1360,7 +1361,7 @@ fn a_plugin_made_session_is_stored_only_when_valid(thinking: Option<&str>) {
 fn a_plugin_made_session_without_messages_is_not_stored() {
     let (_tmp, dir, _writer, app) = tempdir_app();
     let emptied = Message {
-        content: Vec::new(),
+        content: Default::default(),
         ..Message::user(DOCUMENT_TEXT.into())
     };
     let transcript = Transcript {
@@ -2884,7 +2885,8 @@ fn worker_subagent_history_populates_output_above_done(close_first: bool) {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: WORKER_OUTPUT.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                 ],
@@ -2951,7 +2953,8 @@ fn streamed_subagent_does_not_duplicate_assistant_on_subagent_history() {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: STREAMED.into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }],
     }));
@@ -5228,7 +5231,8 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "I will fix it".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ],
@@ -5995,7 +5999,8 @@ fn seed_rewind_session(session: &mut AppSession) {
                     text: "response 1".into(),
                 },
                 ContentBlock::tool_use("tool-1", "bash", serde_json::json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         Message::user("second prompt".into()),
@@ -6003,7 +6008,8 @@ fn seed_rewind_session(session: &mut AppSession) {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "response 2".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
         Message::user("third prompt".into()),
@@ -6599,7 +6605,8 @@ fn streaming_app_with_history() -> App {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "world".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
     ];
@@ -11903,7 +11910,8 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 reasoning_id: None,
             },
             ContentBlock::Text { text: long },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let response = turn_response(&message).unwrap();
@@ -11924,7 +11932,8 @@ fn turn_response_stops_after_bounded_large_input() {
             ContentBlock::Text {
                 text: "not reached".into(),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
 
@@ -11941,7 +11950,7 @@ fn turn_response_strips_markdown_formatting() {
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
             text: "### **明确结论: 不需要改代码，维持现状**\n\n- 查看 [文档](https://example.com) 并运行 `cargo check`\n> 说明: snake_case_var 保持不变".into(),
-        }],
+        }].into(),
         ..Default::default()
     };
 
@@ -12045,7 +12054,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
 fn tool_use_msg(id: &str) -> Message {
     Message {
         role: Role::Assistant,
-        content: vec![ContentBlock::tool_use(id, "read", serde_json::json!({}))],
+        content: vec![ContentBlock::tool_use(id, "read", serde_json::json!({}))].into(),
         ..Default::default()
     }
 }
@@ -12053,7 +12062,7 @@ fn tool_use_msg(id: &str) -> Message {
 fn tool_result_msg(id: &str, text: &str) -> Message {
     Message {
         role: Role::User,
-        content: vec![ContentBlock::tool_result(id, text, false)],
+        content: vec![ContentBlock::tool_result(id, text, false)].into(),
         display_text: Some(String::new()),
         ..Default::default()
     }
@@ -13393,12 +13402,13 @@ fn moved_call_history(receipt: bool, notice: Option<(bool, bool)>) -> Vec<Messag
                 MOVED_ID,
                 "bash",
                 serde_json::json!({}),
-            )],
+            )]
+            .into(),
             ..Default::default()
         },
         Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(MOVED_ID, MOVE_RECEIPT, false)],
+            content: vec![ContentBlock::tool_result(MOVED_ID, MOVE_RECEIPT, false)].into(),
             receipts: receipt.then(|| MOVED_ID.into()).into_iter().collect(),
             ..Default::default()
         },

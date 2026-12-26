@@ -613,7 +613,8 @@ mod tests {
                 thinking("first"),
                 ContentBlock::Text { text: "mid".into() },
                 thinking("second"),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         stamp_thinking(
@@ -638,7 +639,7 @@ mod tests {
     fn stamp_thinking_leaves_a_block_without_a_measured_span() {
         let mut message = Message {
             role: Role::Assistant,
-            content: vec![thinking("only")],
+            content: vec![thinking("only")].into(),
             ..Default::default()
         };
         stamp_thinking(&mut message, &[]);
@@ -821,7 +822,8 @@ mod tests {
                 ContentBlock::tool_use("t1", "functions.bash", json!({})),
                 ContentBlock::tool_use("t2", "read", json!({})),
                 ContentBlock::tool_use("t3", "my_functions.x", json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         canonicalize_tool_names(&mut message);

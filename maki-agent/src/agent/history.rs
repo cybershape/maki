@@ -444,7 +444,7 @@ impl History {
     }
 
     pub fn push(&mut self, msg: Message) {
-        self.edit(|msgs| msgs.push(stamp_new(msg)));
+        self.append([msg]);
     }
 
     /// A run future that gets dropped never reaches its cancel path, so the tool
@@ -491,13 +491,15 @@ impl History {
     }
 
     pub fn replace(&mut self, messages: Vec<Message>) {
-        self.rewrite(|msgs| *msgs = messages);
+        self.snapshot.messages = Arc::new(messages);
         self.message_timestamps.clear();
+        self.rewritten();
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.rewrite(|msgs| msgs.truncate(len));
+        Arc::make_mut(&mut self.snapshot.messages).truncate(len);
         self.message_timestamps.truncate(len);
+        self.rewritten();
     }
 
     /// Drops every thinking block and thought signature, the one edit that
@@ -513,7 +515,8 @@ impl History {
             .filter(|b| b.is_thinking())
             .count();
         if thinking > 0 {
-            self.rewrite(|msgs| strip_thinking(msgs));
+            strip_thinking(Arc::make_mut(&mut self.snapshot.messages).as_mut_slice());
+            self.rewritten();
         }
         thinking
     }
@@ -528,7 +531,8 @@ impl History {
             .flat_map(|m| &m.content)
             .any(is_bound)
         {
-            self.rewrite(|msgs| unbind_thinking(msgs));
+            unbind_thinking(Arc::make_mut(&mut self.snapshot.messages).as_mut_slice());
+            self.rewritten();
         }
     }
 
@@ -536,19 +540,25 @@ impl History {
         Arc::unwrap_or_clone(self.snapshot.messages)
     }
 
-    /// An append: whatever a consumer already holds of the list stays good.
-    /// Every change goes through here, [`Self::rewrite`] too, so this is the
-    /// one place that has to mark the list unsaved.
-    fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
-        f(Arc::make_mut(&mut self.snapshot.messages));
-        self.unsaved = true;
-        self.publish();
+    fn append(&mut self, messages: impl IntoIterator<Item = Message>) {
+        let new = messages.into_iter().map(stamp_new);
+        let current = &mut self.snapshot.messages;
+        if let Some(unique) = Arc::get_mut(current) {
+            unique.extend(new);
+        } else {
+            *current = Arc::new(current.iter().cloned().chain(new).collect());
+        }
+        self.changed();
     }
 
-    /// Any other change, so a consumer has to start the list over.
-    fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
+    fn rewritten(&mut self) {
         self.snapshot.epoch = next_epoch();
-        self.edit(f);
+        self.changed();
+    }
+
+    fn changed(&mut self) {
+        self.unsaved = true;
+        self.publish();
     }
 
     /// The mirror gets the messages as they are. Closing dangling tool calls
@@ -647,6 +657,13 @@ pub(super) fn strip_reasoning_effort(messages: &mut [Message]) {
 /// prefix, so whatever voids one voids the other.
 pub(super) fn strip_thinking(messages: &mut [Message]) {
     for msg in messages {
+        if !msg
+            .content
+            .iter()
+            .any(|block| block.is_thinking() || is_bound(block))
+        {
+            continue;
+        }
         msg.content.retain(|block| !block.is_thinking());
         for block in &mut msg.content {
             if let ContentBlock::ToolUse {
@@ -676,6 +693,9 @@ fn is_bound(block: &ContentBlock) -> bool {
 /// A redacted block is nothing but its binding, so it goes whole.
 pub fn unbind_thinking(messages: &mut [Message]) {
     for msg in messages {
+        if !msg.content.iter().any(is_bound) {
+            continue;
+        }
         msg.content
             .retain(|block| !matches!(block, ContentBlock::RedactedThinking { .. }));
         for block in &mut msg.content {
@@ -755,7 +775,7 @@ fn dangling_results(messages: &[Message], note: &str) -> Option<Message> {
     if !matches!(last.role, Role::Assistant) || !last.has_tool_calls() {
         return None;
     }
-    let error_results: Vec<ContentBlock> = last
+    let error_results = last
         .tool_uses()
         .map(|(id, _, _)| ContentBlock::tool_result(id.to_owned(), note.to_owned(), true))
         .collect();
@@ -779,13 +799,12 @@ pub(crate) fn sanitize_cancelled_history(
     // Close dangling tool calls and add the cancel marker, stamping both. The
     // free `close_dangling_tool_calls` is left for the restore path, which must
     // not re-time messages it is only repairing.
-    let closing = dangling_results(history.as_slice(), marker).map(stamp_new);
-    history.edit(|msgs| {
-        if let Some(closing) = closing {
-            msgs.push(closing);
-        }
-        msgs.push(stamp_new(Message::synthetic(marker.into())));
-    });
+    let closing = dangling_results(history.as_slice(), marker);
+    history.append(
+        closing
+            .into_iter()
+            .chain([Message::synthetic(marker.into())]),
+    );
 }
 
 #[cfg(test)]
@@ -864,7 +883,7 @@ mod tests {
     #[test_case(
         vec![
             Message::user("hello".into()),
-            Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "hi".into() }], ..Default::default() },
+            Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "hi".into() }].into(), ..Default::default() },
         ],
         0,
         3,
@@ -975,7 +994,7 @@ mod tests {
 
         history.push(Message {
             role: Role::Assistant,
-            content: vec![],
+            content: vec![].into(),
             created_at: Some(7),
             ..Default::default()
         });
@@ -1002,7 +1021,7 @@ mod tests {
     fn text_msg(role: Role, text: &str) -> Message {
         Message {
             role,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.into() }].into(),
             ..Default::default()
         }
     }
@@ -1060,7 +1079,7 @@ mod tests {
         // Chat-pasted image (no tool results) is untouched.
         let history = History::restored(vec![Message {
             role: Role::User,
-            content: vec![image_block],
+            content: vec![image_block].into(),
             ..Default::default()
         }]);
         assert_eq!(history.len(), 1);
@@ -1167,15 +1186,27 @@ mod tests {
                     data: SIGNATURE.into(),
                 },
                 tool_use(Some(SIGNATURE)),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
-        let mut history = History::new(vec![Message::user(GO.into()), call]);
+        let mirror = make_mirror();
+        let mut history =
+            History::new(vec![Message::user(GO.into()), call]).with_mirror(Arc::clone(&mirror));
+        let before = mirror.load_full();
 
         history.unbind_thinking();
 
         assert_eq!(
-            history.as_slice()[1].content,
+            before.messages[0].content.as_ptr(),
+            history.as_slice()[0].content.as_ptr()
+        );
+        assert_eq!(before.messages[1].content.len(), 3);
+        assert_eq!(before.messages[1].content[0], thinking(Some(SIGNATURE)));
+        assert_eq!(before.messages[1].content[2], tool_use(Some(SIGNATURE)));
+
+        assert_eq!(
+            history.as_slice()[1].content.as_slice(),
             [thinking(None), tool_use(None)]
         );
     }
@@ -1188,7 +1219,7 @@ mod tests {
         orphaned.content.push(unknown.clone());
         let history = History::restored(vec![Message::user(GO.into()), orphaned]);
 
-        assert_eq!(history.as_slice()[1].content, [unknown]);
+        assert_eq!(history.as_slice()[1].content.as_slice(), [unknown]);
     }
 
     #[test]
@@ -1302,6 +1333,10 @@ mod tests {
         assert!(!Arc::ptr_eq(&after_new.messages, &mirror.load().messages));
 
         let after_push = mirror.load_full();
+        assert_eq!(
+            after_new.messages[0].content.as_ptr(),
+            after_push.messages[0].content.as_ptr()
+        );
         history.truncate(1);
         assert_eq!(after_push.messages.len(), 2);
         assert_eq!(after_push.messages[1].user_text(), Some(SECOND));
@@ -1374,6 +1409,7 @@ mod tests {
 
         history.replace(vec![Message::user(SECOND.into())]);
 
+        assert!(history.has_unsaved());
         let snap = mirror.load();
         assert_ne!(snap.epoch, epoch);
         assert_eq!(snap.messages.len(), 1);

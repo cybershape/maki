@@ -8706,7 +8706,8 @@ impl Provider for TurnThenPark {
                         FIRST_TOOL_USE_ID,
                         FIRST_TOOL_NAME,
                         json!({}),
-                    )],
+                    )]
+                    .into(),
                     ..Default::default()
                 },
                 usage: TokenUsage {
@@ -9230,7 +9231,7 @@ impl Provider for CallOnce {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: vec![block],
+                    content: vec![block].into(),
                     ..Default::default()
                 },
                 usage: TokenUsage::default(),

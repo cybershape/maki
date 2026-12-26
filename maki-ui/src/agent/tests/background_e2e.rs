@@ -219,7 +219,7 @@ fn response(content: Vec<ContentBlock>, stop_reason: StopReason) -> StreamRespon
     StreamResponse {
         message: Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         },
         usage: TokenUsage::default(),

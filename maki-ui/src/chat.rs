@@ -1593,7 +1593,8 @@ mod tests {
                         input: serde_json::json!({}),
                         input_error: None,
                         thought_signature: None,
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 },
                 usage: TokenUsage {
@@ -1840,12 +1841,13 @@ mod tests {
             content: vec![
                 ContentBlock::tool_result(TASK_ID, USER_TEXT, false),
                 ContentBlock::Image { source: image() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let assistant = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Image { source: image() }],
+            content: vec![ContentBlock::Image { source: image() }].into(),
             ..Default::default()
         };
         let display = history_to_display(
@@ -1894,7 +1896,8 @@ mod tests {
                 content: vec![
                     ContentBlock::Text { text: text.into() },
                     ContentBlock::Image { source: image() },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             usage: Default::default(),
@@ -2062,7 +2065,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: String::new(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         assert!(
@@ -2172,12 +2176,12 @@ mod tests {
         vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", tool, input)],
+                content: vec![ContentBlock::tool_use("t1", tool, input)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", result, is_error)],
+                content: vec![ContentBlock::tool_result("t1", result, is_error)].into(),
                 ..Default::default()
             },
         ]
@@ -2354,19 +2358,21 @@ mod tests {
                         text: "Sure, let me help.".into(),
                     },
                     ContentBlock::tool_use("t1", "bash", serde_json::json!({"command": "echo hi"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "hi", false)],
+                content: vec![ContentBlock::tool_result("t1", "hi", false)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "Done!".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2524,7 +2530,8 @@ mod tests {
                     text: "answer".into(),
                 },
                 ContentBlock::RedactedThinking { data: "x".into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let display = history_to_display(
@@ -2622,12 +2629,13 @@ mod tests {
                         "bash",
                         serde_json::json!({"command": "cargo test"}),
                     ),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "ok", false)],
+                content: vec![ContentBlock::tool_result("t1", "ok", false)].into(),
                 ..Default::default()
             },
             Message {
@@ -2636,19 +2644,21 @@ mod tests {
                     "t2",
                     "read",
                     serde_json::json!({"path": "src/lib.rs"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t2", "code", false)],
+                content: vec![ContentBlock::tool_result("t2", "code", false)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "all passed".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2703,12 +2713,13 @@ mod tests {
                         reasoning_id: None,
                     },
                     ContentBlock::tool_use("t1", "read", serde_json::json!({"path": "src/lib.rs"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "code", false)],
+                content: vec![ContentBlock::tool_result("t1", "code", false)].into(),
                 ..Default::default()
             },
             Message {
@@ -2720,7 +2731,8 @@ mod tests {
                         "command": "cargo test",
                         "background": true
                     }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2729,7 +2741,8 @@ mod tests {
                     "t2",
                     "Running in the background.",
                     false,
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2738,19 +2751,21 @@ mod tests {
                     "t3",
                     "read",
                     serde_json::json!({"path": "Cargo.toml"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t3", "[package]", false)],
+                content: vec![ContentBlock::tool_result("t3", "[package]", false)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "all dispatched".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2805,12 +2820,13 @@ mod tests {
                         "limit": 50,
                         "toolcall_reason": "checking entry point"
                     }),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "fn main() {}", false)],
+                content: vec![ContentBlock::tool_result("t1", "fn main() {}", false)].into(),
                 ..Default::default()
             },
         ];
@@ -2852,12 +2868,12 @@ mod tests {
             Message::user("inspect code".into()),
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "batch", batch_input.clone())],
+                content: vec![ContentBlock::tool_use("t1", "batch", batch_input.clone())].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "done", false)],
+                content: vec![ContentBlock::tool_result("t1", "done", false)].into(),
                 ..Default::default()
             },
         ];
@@ -2900,12 +2916,12 @@ mod tests {
             Message::user("plan breakfast".into()),
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("q1", "question", q_input.clone())],
+                content: vec![ContentBlock::tool_use("q1", "question", q_input.clone())].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("q1", "done", false)],
+                content: vec![ContentBlock::tool_result("q1", "done", false)].into(),
                 ..Default::default()
             },
         ];

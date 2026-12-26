@@ -245,7 +245,7 @@ impl Provider for ParkedProvider {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: vec![block],
+                    content: vec![block].into(),
                     ..Default::default()
                 },
                 usage: TokenUsage::default(),

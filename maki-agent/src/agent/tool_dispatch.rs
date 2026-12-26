@@ -3150,12 +3150,12 @@ mod tests {
         [
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(name, name, json!({}))],
+                content: vec![ContentBlock::tool_use(name, name, json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result(name, "ok", false)],
+                content: vec![ContentBlock::tool_result(name, "ok", false)].into(),
                 ..Default::default()
             },
         ]
@@ -3932,7 +3932,8 @@ mod tests {
                     "bad",
                     PROBE_TOOL,
                     PARSE_ERROR.to_owned(),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             ..Default::default()
