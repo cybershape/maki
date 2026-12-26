@@ -8,7 +8,6 @@ local ListPicker = require("maki.list_picker")
 local RUNNING_SECTION = "Running"
 local JOBS_SECTION = "Jobs"
 local FINISHED_SECTION = "Finished"
-local COST_FMT = "$%.3f"
 local COL_GAP = "  "
 local DESC_SEP = ": "
 
@@ -193,8 +192,7 @@ function M.stopped_parent(task, tasks)
   return parent and alive(parent.status) and parent or nil
 end
 
--- How long the task has run (its total once finished), what it cost, and who
--- runs it: the tool behind its call, or else the plugin that opened it.
+-- Show elapsed time and the tool or plugin that opened the task.
 -- {humantime} formats seconds, passed in so this file stays free of host
 -- calls.
 local function cells(task, now, humantime)
@@ -202,7 +200,6 @@ local function cells(task, now, humantime)
   local time = task.started_at and until_at and humantime(math.max(until_at - task.started_at, 0)) or ""
   return {
     time = time,
-    cost = task.cost and COST_FMT:format(task.cost) or "",
     owner = task.tool or task.plugin or "",
   }
 end
@@ -211,7 +208,7 @@ end
 -- same columns and the eye can run down each. {dispw} measures terminal cells,
 -- passed in so this file stays free of host calls.
 function M.columns(tasks, now, humantime, dispw)
-  local widths = { time = 0, cost = 0, owner = 0 }
+  local widths = { time = 0, owner = 0 }
   for _, task in ipairs(tasks) do
     local cell = cells(task, now, humantime)
     for kind, width in pairs(widths) do
@@ -231,7 +228,7 @@ end
 
 -- Numbers right-aligned, the owner left-aligned, so a row missing a value
 -- leaves its column blank instead of shifting the rest.
-local COLUMNS = { { "time", pad_left }, { "cost", pad_left }, { "owner", pad_right } }
+local COLUMNS = { { "time", pad_left }, { "owner", pad_right } }
 
 -- The dim text at a row's right edge, in {columns} from M.columns(). A row
 -- with less than {room} columns to spare keeps only the owner.

@@ -67,7 +67,6 @@ expression: messages
     "result": "done",
     "session_id": "01965087-4c71-7f00-8000-000000000000",
     "subtype": "success",
-    "total_cost_usd": 0.01,
     "type": "result",
     "usage": {
       "input_tokens": 0,

@@ -706,11 +706,8 @@ pub fn interpreter_ctx(
     registry: Arc<ToolRegistry>,
 ) -> ToolContext {
     static PROVIDER: LazyLock<Arc<dyn Provider>> = LazyLock::new(|| Arc::new(NullProvider));
-    static MODEL: LazyLock<Arc<Model>> = LazyLock::new(|| {
-        let mut model = Model::from_spec("responses/default").unwrap();
-        model.pricing = maki_providers::ModelPricing::per_million(3.0, 15.0, 3.75, 0.30);
-        Arc::new(model)
-    });
+    static MODEL: LazyLock<Arc<Model>> =
+        LazyLock::new(|| Arc::new(Model::from_spec("responses/default").unwrap()));
     ToolContext {
         provider: Arc::clone(&PROVIDER),
         model: Arc::clone(&MODEL),

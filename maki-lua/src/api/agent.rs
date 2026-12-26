@@ -34,7 +34,6 @@ use maki_providers::model::ModelError;
 use maki_providers::provider;
 use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
-    add_cost,
 };
 use maki_storage::frame::PromptFacts;
 use maki_storage::id::MakiId;
@@ -65,8 +64,6 @@ use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, K
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
 
-const CORE_BUDGET_NOTICE: &str =
-    "--max-budget-usd uses the builtin task runner so all subagents share the session budget";
 const INTERRUPT_OPT: &str = "interrupt";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
 const SCOPE_STOP_GRACE: Duration = Duration::from_millis(300);
@@ -299,8 +296,7 @@ fn parse_scope(scope: Option<String>, task: u64) -> LuaResult<Option<u64>> {
 /// there is no tab, so `ui` is `None`. A moved ctx session then reports to
 /// `host`, the stream of the chat it moved to, as a foreground one does, so a
 /// headless driver (ACP, SDK, `-p`) sees and controls it. A plugin session
-/// has no such stream, and only the registry keeps its cost for
-/// `maki.agent.list()`.
+/// has no such stream.
 #[derive(Clone)]
 enum Upstream {
     TaskTerminal(EventSender),
@@ -313,8 +309,6 @@ enum Upstream {
         plugin: Arc<str>,
         ui: Option<UnboundedSender<UiAction>>,
         host: Option<EventSender>,
-        registry: BackgroundTasks,
-        id: String,
     },
 }
 
@@ -373,7 +367,6 @@ pub(crate) fn adopt_session(
                 parent: home.id.clone(),
             },
             started_at: now_epoch(),
-            cost: None,
         },
         session: home.chat,
         task: None,
@@ -470,8 +463,6 @@ impl Upstream {
             plugin: Arc::clone(&adoption.plugin),
             ui: adoption.ui.clone(),
             host: adoption.ui.is_none().then(|| tx.clone()),
-            registry: adoption.registry.clone(),
-            id: adoption.id.clone(),
         })
     }
 
@@ -527,15 +518,11 @@ impl Upstream {
 }
 
 /// Forwards subagent events upstream, stamped with the subagent identity.
-/// Usage goes live on the tool header while the run goes on (last turn's tokens
-/// plus the run's summed cost). `Done` pings `done_tx`, which tells `prompt`
-/// that every turn of the run has passed through. A parent agent hears neither
+/// The tool header shows the last turn's tokens. `Done` pings `done_tx` once
+/// every turn of the run has passed through. A parent agent hears neither
 /// `Done` nor `Error`: it learns both from the tool result. A chat tab hears
 /// both, since nothing else would tell its task the run ended, and hears
-/// `StreamClosed` once the session is gone. The registry adds up every turn
-/// it sees, compactions and nested subagents too, each under the model that
-/// ran it. Nested relays hand their turns up here instead of billing them, and
-/// `Done` only repeats the run's total, so no turn gets paid twice.
+/// `StreamClosed` once the session is gone.
 ///
 /// A ctx session switches to the chat between two events once its call moved,
 /// so none is reordered. The parent's run is still live at the switch, so the
@@ -549,7 +536,6 @@ async fn relay_session_events(
     done_tx: UnboundedSender<()>,
     live_sink: Option<UnboundedSender<ToolLive>>,
 ) {
-    let mut cost = None;
     while let Some(mut envelope) = sub_events.next().await {
         upstream.follow_move();
         if upstream.unattended(&envelope.event, subagent_info.get())
@@ -564,16 +550,8 @@ async fn relay_session_events(
         let to_chat = matches!(upstream, Upstream::Chat { .. }) || to_terminal;
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
-                add_cost(&mut cost, turn.cost);
                 if let Some(sink) = &live_sink {
-                    let _ = sink.send(ToolLive::Usage(turn.usage.format_sum_cost(cost)));
-                }
-                // Updated before the tab hears of the turn, so whoever sees
-                // the bill in the chat also sees it in `maki.agent.list()`.
-                // A moved top-level `task` shares its id with the call, so
-                // this bills the call's own entry.
-                if let Upstream::Chat { registry, id, .. } = &upstream {
-                    registry.update(id, |e| e.info.cost = cost);
+                    let _ = sink.send(ToolLive::Usage(turn.usage.format()));
                 }
             }
             AgentEvent::Done { .. } => {
@@ -929,12 +907,6 @@ async fn delegation(
 ) -> LuaResult<Pair<LuaValue>> {
     require(&lua, &perms, Permission::SessionSettings)?;
     let agent = try_pair!(dispatch_ctx(&ctx, "delegation")).clone();
-    if agent.config.max_budget_usd.is_some() {
-        eprintln!("{CORE_BUDGET_NOTICE}");
-        let settings = lua.create_table()?;
-        settings.set("shared_budget", true)?;
-        return Ok((Some(LuaValue::Table(settings)), None));
-    }
     let spec: String = opts.get("model_spec")?;
     let model = if agent.model.spec() == spec {
         Model::clone(&agent.model)
@@ -1082,7 +1054,7 @@ async fn mcp_libraries(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pa
 /// Run a tool by name and wait for the result. This is how you call built-in
 /// tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 ///
-/// Live events (streaming output, annotations, cumulative usage) are delivered
+/// Live events (streaming output, annotations, token usage) are delivered
 /// through optional callbacks while the tool runs.
 ///
 /// @param ctx LuaCtx Agent context.
@@ -1100,8 +1072,8 @@ async fn mcp_libraries(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pa
 ///     annotation event. Must not yield. A call a `permission.prompt` layer
 ///     allowed arrives as `"allowed by <plugin>"`. Without this callback that
 ///     mark goes on your own tool's row instead.
-///   `on_usage` (function?) - called with a formatted cumulative token usage
-///     string. Must not yield.
+///   `on_usage` (function?) - called with a formatted token count for the
+///     latest turn. Must not yield.
 ///   `on_movable` (function?) - called with `true` when the child registers
 ///     `ctx:on_background`, so the caller knows it may outlive the turn, and
 ///     `false` if it loses that. Must not yield.
@@ -1269,7 +1241,7 @@ async fn dispatch_child(
 /// Opened by chat session id, it shows up in that chat as a task owned by
 /// the plugin as soon as it opens: a transcript tab, a `plugin` field in
 /// `/tasks` and `maki.task.list()`, `"idle"` before and between prompts, and
-/// its spend in the chat's totals after each turn. Esc in its tab or Ctrl+S in
+/// its tokens in the chat's totals after each turn. Esc in its tab or Ctrl+S in
 /// `/tasks` closes it, and the pending `:prompt()` returns `"stopped by user"`
 /// rather than `"cancelled"`, so a loop can tell the user's stop from its own
 /// task ending and stop rather than reopen. Permission prompts stay denied even
@@ -1494,8 +1466,6 @@ async fn session(
             plugin: Arc::clone(&plugin),
             ui,
             host: None,
-            registry: registry.clone(),
-            id: ui_id.clone(),
         },
         None if plugin.as_ref() == HERDR_CHILD_PLUGIN => Upstream::TaskTerminal(parent_tx),
         None => Upstream::Parent {
@@ -1569,7 +1539,6 @@ async fn session(
                     description: description.clone(),
                     kind: Kind::Agent,
                     started_at: now_epoch(),
-                    cost: None,
                 },
                 session,
                 task,
@@ -1694,8 +1663,6 @@ async fn session(
 ///   `status` (string) `"working"` while a `:prompt()` runs a turn or waits
 ///     on calls moved to the background, otherwise `"idle"`.
 ///   `started_at` (integer) Unix seconds.
-///   `cost` (number?) Dollars billed so far, updated after each turn. nil until
-///     a priced turn ends.
 ///
 /// @param opts table Required fields:
 ///   `session` (string) - id of the chat session.
@@ -1721,7 +1688,6 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
         t.set("name", entry.name)?;
         t.set("description", entry.description)?;
         t.set("started_at", entry.started_at)?;
-        t.set("cost", entry.cost)?;
         out.push(t)?;
     }
     Ok((Some(out), None))
@@ -2003,9 +1969,8 @@ struct Background {
 /// dropped sends nothing, and its tab would keep its tools spinning until the
 /// session closes. So we tell the tab `outcome` ourselves. It goes through the
 /// relay, so it lands after the run's own events. It is never a `Done`, because
-/// the relay counts every `Done` against the ones `prompt` waits for. It bills
-/// what `ledger` holds when it drops, as a `Done` would, so a run cancelled
-/// mid-turn still reports its spend.
+/// the relay counts every `Done` against the ones `prompt` waits for. A run
+/// cancelled mid-turn still reports its token totals from `ledger`.
 struct PromptSettle {
     event_tx: EventSender,
     ledger: Arc<RunLedger>,
@@ -3649,17 +3614,14 @@ mod tests {
             output,
             cache_creation: 0,
             cache_read: 0,
-            cost: None,
         }
     }
 
-    fn turn(model: &str, usage: TokenUsage, cost: f64) -> AgentEvent {
+    fn turn(model: &str, usage: TokenUsage) -> AgentEvent {
         AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: Message::default(),
             usage,
             model: model.into(),
-            cost: Some(cost),
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: Default::default(),
@@ -3692,8 +3654,6 @@ mod tests {
             },
             AgentEvent::Done {
                 usage: DONE_USAGE,
-                cost: None,
-                list_cost: None,
                 context_size: 0,
                 context_window: 0,
                 num_turns: 2,
@@ -3710,8 +3670,8 @@ mod tests {
         let sub_tx = guard.sender(RUN_ID);
         let [error, done] = run_end();
         let events = [
-            turn(NESTED_MODEL, tokens(100, 20), 0.25),
-            turn(SESSION_MODEL, tokens(50, 10), 0.5),
+            turn(NESTED_MODEL, tokens(100, 20)),
+            turn(SESSION_MODEL, tokens(50, 10)),
             error,
             done,
         ];
@@ -3802,8 +3762,6 @@ mod tests {
             plugin: Arc::from(PLUGIN),
             ui: Some(ui_tx),
             host: None,
-            registry: BackgroundTasks::default(),
-            id: PARENT_ID.into(),
         }
     }
 
@@ -3848,8 +3806,6 @@ mod tests {
             plugin: Arc::from(PLUGIN),
             ui: watched.then_some(ui_tx),
             host: None,
-            registry: BackgroundTasks::default(),
-            id: PARENT_ID.into(),
         };
         let (guard, sub_events) = event_stream();
         guard.sender(RUN_ID).send(ask()).unwrap();
@@ -3890,10 +3846,7 @@ mod tests {
         )
         .await;
 
-        let expected_live = [
-            tokens(100, 20).format_sum_cost(Some(0.25)),
-            tokens(50, 10).format_sum_cost(Some(0.75)),
-        ];
+        let expected_live = [tokens(100, 20).format(), tokens(50, 10).format()];
         assert_eq!(live_usages(&mut live_rx), expected_live);
         assert_eq!(done_rx.try_recv(), Ok(()));
 
@@ -3979,16 +3932,12 @@ mod tests {
     }
 
     /// The first turn reaches the parent while the call is in the
-    /// foreground. Everything after the move goes to the chat, in order, and
-    /// the run's bill so far lands on the moved call's entry, whose id a
-    /// top-level `task` shares.
+    /// foreground. Everything after the move goes to the chat in order.
     #[tokio::test]
     async fn relay_follows_a_moved_call_to_its_chat_in_order() {
         let (chat, _mailbox, _seed) = live_chat();
         let (_run_trigger, run) = CancelToken::new();
         let call = Arc::new(CallScope::new(PARENT_ID.into(), &run));
-        let registry = BackgroundTasks::default();
-        registry.register(call_entry(chat, PARENT_ID)).unwrap();
         let (parent_tx, mut parent_rx) = unbounded_channel();
         let (ui_tx, mut ui_rx) = unbounded_channel();
         let upstream = Upstream::Parent {
@@ -3996,7 +3945,7 @@ mod tests {
             adoption: Some(Adoption {
                 call: Arc::clone(&call),
                 ui: Some(ui_tx),
-                registry: registry.clone(),
+                registry: BackgroundTasks::default(),
                 id: PARENT_ID.into(),
                 plugin: Arc::from(PLUGIN),
             }),
@@ -4005,13 +3954,11 @@ mod tests {
         let sub_tx = guard.sender(RUN_ID);
         let (done_tx, mut done_rx) = unbounded_channel();
         let moving = async {
-            sub_tx
-                .send(turn(SESSION_MODEL, tokens(100, 20), 0.25))
-                .unwrap();
+            sub_tx.send(turn(SESSION_MODEL, tokens(100, 20))).unwrap();
             let before = parent_rx.recv().await.unwrap();
             let trigger = call.move_to(home(chat, PARENT_ID)).unwrap();
             let [error, done] = run_end();
-            for event in [turn(SESSION_MODEL, tokens(50, 10), 0.5), error, done] {
+            for event in [turn(SESSION_MODEL, tokens(50, 10)), error, done] {
                 sub_tx.send(event).unwrap();
             }
             drop(guard);
@@ -4032,24 +3979,18 @@ mod tests {
             event_names(&chat_events(&mut ui_rx, chat)),
             ["turn_complete", "error", "done", "stream_closed"]
         );
-        let costs = registry
-            .list(chat)
-            .into_iter()
-            .map(|info| info.cost)
-            .collect::<Vec<_>>();
-        assert_eq!(costs, [Some(0.75)]);
     }
 
     /// A cancel that drops a background prompt mid-run drops the run too, so
     /// no `Done` comes. The tab must still hear the run ended, or its task
     /// stays working, and the relay must not count that as the run's `Done`.
-    /// The error bills what the run spent before the cancel.
+    /// The error reports the tokens consumed before cancellation.
     #[tokio::test]
     async fn dropped_background_prompt_still_ends_the_run_in_its_tab() {
         let (guard, sub_events) = event_stream();
         let ledger = Arc::new(RunLedger::default());
         let settle = PromptSettle::new(guard.sender(RUN_ID), Arc::clone(&ledger));
-        ledger.add(DONE_USAGE, None, None);
+        ledger.add(DONE_USAGE);
         drop(settle);
         drop(guard);
         let (done_tx, done_rx) = unbounded_channel();
@@ -4159,7 +4100,6 @@ mod tests {
                     tool: Arc::from(CALL_TOOL),
                 },
                 started_at: 0,
-                cost: None,
             },
             session: chat,
             task: None,

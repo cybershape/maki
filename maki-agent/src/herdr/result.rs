@@ -38,7 +38,7 @@ impl Document {
         }
         let totals = RunTotals::deserialize(&self.value["totals"])
             .map_err(|e| format!("missing or invalid worker usage: {e}"))?;
-        ledger.add(totals.usage, totals.cost, totals.list_cost);
+        ledger.add(totals.usage);
         Ok(())
     }
 }
@@ -178,6 +178,7 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use maki_providers::TokenUsage;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -186,7 +187,7 @@ mod tests {
 
     #[test_case("other", json!(RunTotals::default()); "different_call")]
     #[test_case("expected", Value::Null; "missing_totals")]
-    #[test_case("expected", json!({"cost": 12.0}); "missing_usage")]
+    #[test_case("expected", json!({}); "missing_usage")]
     fn invalid_worker_receipt_cannot_change_parent_spend(call_id: &str, totals: Value) {
         let ledger = RunLedger::default();
         let doc = Document {
@@ -194,7 +195,19 @@ mod tests {
             value: json!({"call_id": call_id, "totals": totals}),
         };
         assert!(doc.book_usage("expected", &ledger).is_err());
-        assert_eq!(ledger.totals().cost, None);
+        assert_eq!(ledger.totals().usage, TokenUsage::default());
+    }
+
+    #[test]
+    fn legacy_worker_totals_keep_only_token_usage() {
+        let usage = TokenUsage {
+            input: 31,
+            cache_read: 17,
+            ..Default::default()
+        };
+        let legacy = json!({"usage": usage, "cost": 0.5, "list_cost": 1.0});
+        let totals: RunTotals = serde_json::from_value(legacy).unwrap();
+        assert_eq!(json!(totals), json!({"usage": usage}));
     }
 
     #[test_case("\u{0}"; "json_escape_expansion")]

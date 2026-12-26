@@ -2342,7 +2342,6 @@ impl<'t> EventLoop<'t> {
             usage: app.state.token_usage,
             context_size: app.state.context_size,
             context_window: Some(app.state.model.context_window),
-            cost: app.state.cost,
         };
         json!(snapshot)
     }
@@ -3239,8 +3238,6 @@ mod tests {
     fn done_event() -> AgentEvent {
         AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 1,

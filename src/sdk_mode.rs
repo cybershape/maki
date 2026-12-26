@@ -53,7 +53,6 @@ pub(crate) const NOTICE_SUBTYPE: &str = "notice";
 const BACKGROUND_USAGE_SUBTYPE: &str = "background_usage";
 const RESULT_SUCCESS: &str = "success";
 const RESULT_ERROR_DURING_EXECUTION: &str = "error_during_execution";
-const RESULT_ERROR_MAX_BUDGET_USD: &str = "error_max_budget_usd";
 const TOOL_NAME_MAP: &[(&str, &str)] = &[
     ("bash", "Bash"),
     ("read", "Read"),
@@ -192,7 +191,6 @@ struct ResultPayload {
     duration_api_ms: u128,
     num_turns: u32,
     result: String,
-    total_cost_usd: f64,
     usage: TokenUsage,
 }
 
@@ -823,9 +821,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     lua_handle
         .end_sessions([session_id.id()], SessionEndReason::Completed)
         .await;
-    // Background work and plugin jobs are stopped by now, so nothing spends
-    // any more. Dropping the track saves the full bill, also what no result
-    // was left to report.
     drop(track);
     if let Err(e) = emit_unreported(&writer, spend.totals().since(&reported)) {
         warn!(error = %e, "failed to report background usage");
@@ -835,8 +830,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     Ok(interrupt)
 }
 
-/// What background work spent that no result carried, because it paid after
-/// the last one. Results keep their shape, so it gets a message of its own.
+/// Background token usage recorded after the final result.
 fn emit_unreported(writer: &SdkWriter, unreported: RunTotals) -> Result<()> {
     if unreported.usage == TokenUsage::default() {
         return Ok(());
@@ -844,7 +838,6 @@ fn emit_unreported(writer: &SdkWriter, unreported: RunTotals) -> Result<()> {
     writer.emit_system(
         BACKGROUND_USAGE_SUBTYPE,
         serde_json::json!({
-            "total_cost_usd": unreported.cost.unwrap_or_default(),
             "usage": unreported.usage,
         }),
     )
@@ -1012,8 +1005,8 @@ struct EventPump {
     result_text: String,
     /// What every result so far reported.
     reported: RunTotals,
-    /// What plugins' compactions spent since the last result. They answer no
-    /// prompt, so the next result carries their bill.
+    /// Tokens from plugin compactions since the last result.
+    /// The next result includes these because compactions answer no prompt.
     carried: RunTotals,
     runs: RunTracker,
     request_counter: u64,
@@ -1087,8 +1080,6 @@ impl EventPump {
             .map_or(0, |start| start.elapsed().as_millis());
         totals += mem::take(&mut self.carried);
         self.reported += totals;
-        // Zero on an unpriced model, which is what its turns reported too.
-        let total_cost_usd = totals.cost.unwrap_or_default();
         self.writer.emit(WireInner::Result(ResultPayload {
             subtype,
             is_error: subtype != RESULT_SUCCESS,
@@ -1096,7 +1087,6 @@ impl EventPump {
             duration_api_ms: duration_ms,
             num_turns,
             result,
-            total_cost_usd,
             usage: totals.usage,
         }))?;
         self.reset_turn();
@@ -1125,17 +1115,8 @@ impl EventPump {
     /// no reply or result. A failure is a notice.
     fn handle_requested(&mut self, event: &AgentEvent) -> Result<()> {
         match event {
-            AgentEvent::Done {
-                usage,
-                cost,
-                list_cost,
-                ..
-            } => {
-                self.carried += RunTotals {
-                    usage: *usage,
-                    cost: *cost,
-                    list_cost: *list_cost,
-                };
+            AgentEvent::Done { usage, .. } => {
+                self.carried += RunTotals { usage: *usage };
             }
             AgentEvent::Error {
                 message, totals, ..
@@ -1349,29 +1330,19 @@ impl EventPump {
             }
             AgentEvent::Done {
                 usage,
-                cost,
-                list_cost,
                 num_turns,
                 reason,
                 ..
             } => {
-                // An interrupted run leaves a partial answer, a dropped one
-                // never ran and a spent budget cut the answer off, so none is
-                // a success.
                 let subtype = match reason {
                     DoneReason::Cancelled | DoneReason::Dropped => RESULT_ERROR_DURING_EXECUTION,
-                    DoneReason::MaxBudget => RESULT_ERROR_MAX_BUDGET_USD,
                     DoneReason::EndTurn
                     | DoneReason::MaxTokens
                     | DoneReason::MaxTurns
                     | DoneReason::Compact => RESULT_SUCCESS,
                 };
                 let result = mem::take(&mut self.result_text);
-                let totals = RunTotals {
-                    usage: *usage,
-                    cost: *cost,
-                    list_cost: *list_cost,
-                };
+                let totals = RunTotals { usage: *usage };
                 self.emit_turn_result(subtype, result, *num_turns, totals)?;
             }
             AgentEvent::Error {
@@ -1676,7 +1647,6 @@ mod tests {
                 duration_api_ms: 1000,
                 num_turns: 1,
                 result: "done".into(),
-                total_cost_usd: 0.01,
                 usage: TokenUsage::default(),
             }),
             WireInner::StreamEvent(StreamEventPayload {
@@ -1825,18 +1795,16 @@ mod tests {
         "a call moved off its turn can still be parked on its ask after the turn result";
     const OUTSTANDING_REQ: &str = "req_1";
     const RESULT_INPUT_TOKENS: u64 = 1_000;
-    const RESULT_COST: f64 = 0.25;
     const LATE_INPUT_TOKENS: u64 = 300;
-    const LATE_COST: f64 = 0.5;
     const UNREPORTED_ONLY: &str =
-        "only spend that no result carried may be reported after the last one";
+        "only token usage that no result carried may be reported after the last one";
     const LATE_REQ: &str = "req_2";
-    const RESULT_BILLED: &str = "a result must carry its run's bill, also when the run failed";
+    const RESULT_COUNTED: &str =
+        "a result must carry its run's token usage, also when the run failed";
     const COMPACTION_INPUT_TOKENS: u64 = 700;
-    const COMPACTION_COST: f64 = 0.125;
     const COMPACTION_FAILED: &str = "the summary request failed";
-    const COMPACTION_BILLED: &str = "the next result must carry what a plugin's compaction spent";
-    const COMPACTION_BILLED_ONCE: &str =
+    const COMPACTION_COUNTED: &str = "the next result must carry what a plugin's compaction spent";
+    const COMPACTION_COUNTED_ONCE: &str =
         "a compaction a result carried must not be reported again at exit";
     const PROMPT_TEXT: &str = "fix the build";
     const ANSWERED_INPUT: InputId = 3;
@@ -1955,7 +1923,7 @@ mod tests {
 
     /// A plugin's compaction answers no prompt: its summary is no reply, its
     /// ending no result, and it times nothing. The next result carries its
-    /// bill, and a failure reaches the client as a notice.
+    /// token usage, and a failure reaches the client as a notice.
     #[test_case(false ; "landed")]
     #[test_case(true ; "failed")]
     fn a_requested_compaction_answers_no_prompt(failed: bool) {
@@ -1964,8 +1932,6 @@ mod tests {
         let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
         let spent = RunTotals {
             usage: input_tokens(COMPACTION_INPUT_TOKENS),
-            cost: Some(COMPACTION_COST),
-            list_cost: None,
         };
         let ending = if failed {
             AgentEvent::Error {
@@ -1985,8 +1951,6 @@ mod tests {
                 message: Message::user(COMPACTION_SUMMARY.into()),
                 usage: TokenUsage::default(),
                 model: TEST_MODEL_SPEC.into(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
                 timing: Default::default(),
@@ -2011,8 +1975,6 @@ mod tests {
 
         let answered = RunTotals {
             usage: input_tokens(RESULT_INPUT_TOKENS),
-            cost: Some(RESULT_COST),
-            list_cost: None,
         };
         for event in [
             AgentEvent::RunStarted {
@@ -2030,19 +1992,14 @@ mod tests {
         assert_eq!(
             result["usage"]["input_tokens"].as_u64(),
             Some(RESULT_INPUT_TOKENS + COMPACTION_INPUT_TOKENS),
-            "{COMPACTION_BILLED}"
-        );
-        assert_eq!(
-            result["total_cost_usd"].as_f64(),
-            Some(RESULT_COST + COMPACTION_COST),
-            "{COMPACTION_BILLED}"
+            "{COMPACTION_COUNTED}"
         );
         let mut session_spent = spent;
         session_spent += answered;
         assert_eq!(
             session_spent.since(&pump.reported).usage,
             TokenUsage::default(),
-            "{COMPACTION_BILLED_ONCE}"
+            "{COMPACTION_COUNTED_ONCE}"
         );
     }
 
@@ -2246,8 +2203,6 @@ mod tests {
         .unwrap();
         pump.handle(top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 0,
@@ -2260,7 +2215,6 @@ mod tests {
         assert_eq!(wire["result"], DROP_REASON);
     }
 
-    #[test_case(DoneReason::MaxBudget, RESULT_ERROR_MAX_BUDGET_USD, true ; "spent_budget")]
     #[test_case(DoneReason::Cancelled, RESULT_ERROR_DURING_EXECUTION, true ; "cancelled")]
     #[test_case(DoneReason::EndTurn, RESULT_SUCCESS, false ; "finished")]
     fn a_run_result_names_why_it_ended(reason: DoneReason, subtype: &str, is_error: bool) {
@@ -2268,8 +2222,6 @@ mod tests {
 
         pump.handle(top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 1,
@@ -2311,8 +2263,6 @@ mod tests {
         .unwrap();
         pump.handle(top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 1,
@@ -2382,8 +2332,6 @@ mod tests {
     fn run_done(totals: RunTotals) -> AgentEvent {
         AgentEvent::Done {
             usage: totals.usage,
-            cost: totals.cost,
-            list_cost: totals.list_cost,
             context_size: 0,
             context_window: 0,
             num_turns: 1,
@@ -2482,8 +2430,6 @@ mod tests {
                 usage: TokenUsage::default(),
                 model: String::new(),
                 timing: Default::default(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
             })),
@@ -2527,17 +2473,10 @@ mod tests {
         );
     }
 
-    /// Background work can pay after the last result, when no turn is left
-    /// to carry it. That spend gets a message of its own, and only that spend.
-    /// A failed run bills its result just like a finished one.
-    #[test_case(0, 0.0, false ; "nothing_after_the_last_result")]
-    #[test_case(LATE_INPUT_TOKENS, LATE_COST, false ; "spend_after_the_last_result")]
-    #[test_case(LATE_INPUT_TOKENS, LATE_COST, true ; "spend_after_a_failed_run")]
-    fn only_spend_no_result_carried_is_reported_at_the_end(
-        late_input: u64,
-        late_cost: f64,
-        failed: bool,
-    ) {
+    #[test_case(0, false ; "nothing_after_the_last_result")]
+    #[test_case(LATE_INPUT_TOKENS, false ; "usage_after_the_last_result")]
+    #[test_case(LATE_INPUT_TOKENS, true ; "usage_after_a_failed_run")]
+    fn only_usage_no_result_carried_is_reported_at_the_end(late_input: u64, failed: bool) {
         let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
         let tokens = |input| TokenUsage {
             input,
@@ -2545,8 +2484,6 @@ mod tests {
         };
         let run = RunTotals {
             usage: tokens(RESULT_INPUT_TOKENS),
-            cost: Some(RESULT_COST),
-            list_cost: None,
         };
         let ending = if failed {
             AgentEvent::Error {
@@ -2560,8 +2497,6 @@ mod tests {
         pump.handle(top_level(ending)).unwrap();
         let spent = RunTotals {
             usage: tokens(RESULT_INPUT_TOKENS + late_input),
-            cost: Some(RESULT_COST + late_cost),
-            list_cost: None,
         };
 
         emit_unreported(&pump.writer, spent.since(&pump.reported)).unwrap();
@@ -2572,27 +2507,17 @@ mod tests {
         assert_eq!(
             result["usage"]["input_tokens"].as_u64(),
             Some(RESULT_INPUT_TOKENS),
-            "{RESULT_BILLED}"
-        );
-        assert_eq!(
-            result["total_cost_usd"].as_f64(),
-            Some(RESULT_COST),
-            "{RESULT_BILLED}"
+            "{RESULT_COUNTED}"
         );
 
-        let unreported: Vec<(u64, f64)> = iter::from_fn(|| out_rx.try_recv().ok())
+        let unreported: Vec<u64> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| serde_json::from_str::<Value>(&line).unwrap())
             .filter(|message| {
                 message["type"] == SYSTEM_TYPE && message["subtype"] == BACKGROUND_USAGE_SUBTYPE
             })
-            .map(|message| {
-                (
-                    message["usage"]["input_tokens"].as_u64().unwrap(),
-                    message["total_cost_usd"].as_f64().unwrap(),
-                )
-            })
+            .map(|message| message["usage"]["input_tokens"].as_u64().unwrap())
             .collect();
-        let expected = Vec::from_iter((late_input > 0).then_some((late_input, late_cost)));
+        let expected = Vec::from_iter((late_input > 0).then_some(late_input));
         assert_eq!(unreported, expected, "{UNREPORTED_ONLY}");
     }
 }

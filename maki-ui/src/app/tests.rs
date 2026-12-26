@@ -63,14 +63,14 @@ use maki_lua::{
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
-    ContentBlock, Effort, FastPricing, FastSupport, Message, Model, RequestOptions, Role,
-    THINKING_USAGE, TaskAnswer, TaskEnd, TaskSettled, ThinkingSupport, TokenUsage,
+    ContentBlock, Effort, FastSupport, Message, Model, RequestOptions, Role, THINKING_USAGE,
+    TaskAnswer, TaskEnd, TaskSettled, ThinkingSupport, TokenUsage,
 };
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
-    StoredWriters, ThinkingParseError,
+    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredWriters,
+    ThinkingParseError,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -100,7 +100,6 @@ const TASK_ID: &str = "task1";
 const COMPACT_INSTRUCTIONS: &str = "keep tests";
 pub(crate) const STARTED_AT_KEY: &str = "started_at";
 const ENDED_AT_KEY: &str = "ended_at";
-const COST_KEY: &str = "cost";
 const TOOL_KEY: &str = "tool";
 const TASK_TOOL: &str = "task";
 const PACKUPDATE: &str = "/packupdate";
@@ -224,10 +223,6 @@ fn test_opus_model() -> Model {
     model.id = "opus".into();
     model.thinking_override = Some(ThinkingSupport::Yes);
     model.supports_fast_override = Some(FastSupport::Supported);
-    model.pricing.fast = Some(FastPricing {
-        input: 30.0,
-        output: 150.0,
-    });
     model
 }
 
@@ -398,8 +393,6 @@ fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
 pub(crate) fn done() -> AgentEvent {
     AgentEvent::Done {
         usage: TokenUsage::default(),
-        cost: None,
-        list_cost: None,
         context_size: 0,
         context_window: 0,
         num_turns: 1,
@@ -500,13 +493,11 @@ pub(crate) fn tool_start(id: &str, tool: &str) -> AgentEvent {
     }))
 }
 
-fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEvent {
+fn turn_complete(usage: TokenUsage, model: &str) -> AgentEvent {
     AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
         message: Default::default(),
         usage,
         model: model.into(),
-        cost,
-        subsidised_list_cost: None,
         context_size: None,
         context_window: 0,
         timing: Default::default(),
@@ -814,8 +805,6 @@ fn reset_session_clears_exit_request_source() {
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::Done {
         usage: TokenUsage::default(),
-        cost: None,
-        list_cost: None,
         context_size: 0,
         context_window: 0,
         num_turns: 1,
@@ -2211,7 +2200,7 @@ fn turn_complete_tracks_usage_and_context_per_chat() {
         output: 50,
         ..Default::default()
     };
-    app.update(agent_msg(turn_complete(main_usage, "test", None)));
+    app.update(agent_msg(turn_complete(main_usage, "test")));
 
     let sub_usage = TokenUsage {
         input: 200,
@@ -2219,7 +2208,7 @@ fn turn_complete_tracks_usage_and_context_per_chat() {
         ..Default::default()
     };
     app.update(subagent_msg(
-        turn_complete(sub_usage, "test", None),
+        turn_complete(sub_usage, "test"),
         TASK_ID,
         None,
     ));
@@ -2239,120 +2228,38 @@ const SUB_TOKENS: TokenUsage = TokenUsage {
     output: 200,
     cache_creation: 300,
     cache_read: 400,
-    cost: None,
 };
-const SUB_COST: Option<f64> = Some(0.007);
 const MAIN_TOKENS: TokenUsage = TokenUsage {
     input: 500,
     output: 100,
     cache_creation: 0,
     cache_read: 0,
-    cost: None,
 };
-const MAIN_COST: Option<f64> = Some(0.002);
 const MAIN_MODEL: &str = "main-model";
 
 fn main_turn() -> Msg {
-    agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL, MAIN_COST))
+    agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL))
 }
 
 fn sub_turn_complete() -> Msg {
     subagent_msg(
-        turn_complete(SUB_TOKENS, "child-model", SUB_COST),
+        turn_complete(SUB_TOKENS, "child-model"),
         TASK_ID,
         Some(SUBAGENT_NAME),
     )
 }
 
-/// Built with the header's own formatter: these tests pin which tool gets the
-/// usage, not how it is spelled (maki-providers covers the spelling).
-fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
-}
-
-/// Each turn bills at the rates of the model that ran it, subagent tiers
-/// included, so the session total is the sum of what the turns recorded.
 #[test]
-fn session_cost_sums_what_each_model_recorded() {
+fn reset_session_clears_tokens_and_the_model_breakdown() {
     let mut app = streaming_app();
     app.update(main_turn());
-    app.update(agent_msg(tool_start(TASK_ID, "task")));
-    app.update(sub_turn_complete());
-
-    let expected = MAIN_COST.unwrap() + SUB_COST.unwrap();
-    assert_eq!(app.state.cost, Some(expected));
-    let stored: f64 = app
-        .state
-        .session
-        .usage_by_model()
-        .values()
-        .filter_map(|u| u.cost)
-        .sum();
-    assert_eq!(stored, expected);
-}
-
-const RESTORED_COST: f64 = 0.42;
-/// Counters big enough that re-pricing them could never land on
-/// [`RESTORED_COST`], so a total derived from them stands out.
-const RESTORED_TOKENS: TokenUsage = TokenUsage {
-    input: 1_000_000,
-    output: 0,
-    cache_creation: 0,
-    cache_read: 0,
-    cost: None,
-};
-const RESTORED_MODEL: &str = "model-that-ran-before";
-const SIGMA_MISSING: &str = "the status bar must draw the session total";
-const COST_WAS_NOT_BILLED: &str = "the turn must bill something for the reset to prove anything";
-
-/// A new session opens on a clean bill. The total is never re-derived from the
-/// counters, so anything left behind here follows the user forever.
-#[test]
-fn reset_session_clears_the_bill_and_the_model_breakdown() {
-    let mut app = streaming_app();
-    app.update(main_turn());
-    assert_eq!(app.state.cost, MAIN_COST, "{COST_WAS_NOT_BILLED}");
+    assert_eq!(app.state.token_usage, MAIN_TOKENS);
+    assert!(app.state.session.usage_by_model().contains_key(MAIN_MODEL));
 
     app.reset_session();
 
-    assert_eq!(app.state.cost, None);
+    assert_eq!(app.state.token_usage, TokenUsage::default());
     assert!(app.state.session.usage_by_model().is_empty());
-}
-
-/// `None` is what hides the cost, so an unpriced turn must leave the total
-/// alone. `Some(0.0)` would advertise a free session.
-#[test_case(None, None ; "unpriced_turns_only")]
-#[test_case(MAIN_COST, MAIN_COST ; "priced_turn_after_an_unpriced_one")]
-fn session_cost_counts_only_priced_turns(second: Option<f64>, expected: Option<f64>) {
-    let mut app = streaming_app();
-    // How an unpriced session opens; `session_state` covers the seeding.
-    app.state.cost = None;
-    app.update(agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL, None)));
-
-    app.update(agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL, second)));
-
-    assert_eq!(app.state.cost, expected);
-}
-
-/// The restored bill is a running total later turns add to, so a resumed
-/// session shows what it paid back then plus what it pays now, never its
-/// counters re-priced at today's rates.
-#[test]
-fn resumed_session_keeps_adding_to_the_restored_bill() {
-    let mut app = test_app();
-    let mut stored = AppSession::new("test-model", "/tmp");
-    stored.token_usage = RESTORED_TOKENS;
-    stored.add_model_usage(RESTORED_MODEL, RESTORED_TOKENS.billed(Some(RESTORED_COST)));
-
-    app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
-    assert_eq!(app.state.cost, Some(RESTORED_COST));
-    assert_eq!(app.chats[0].cost, Some(RESTORED_COST));
-
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.update(main_turn());
-
-    assert_eq!(app.state.cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
 }
 
 #[test_case("", "[high | high]" ; "inherited")]
@@ -2368,22 +2275,6 @@ fn status_bar_draws_combo_thinking(effort_suffix: &str, expected: &str) {
     assert!(rendered(&mut app).contains(expected));
 }
 
-/// The sigma the status bar draws once subagents split the bill is the session
-/// total itself, so it cannot drift from what `/usage` sums.
-#[test]
-fn status_bar_sigma_draws_the_session_cost() {
-    let mut app = app_with_subagent();
-    app.update(main_turn());
-    app.update(sub_turn_complete());
-
-    let total = app.state.cost.expect("both turns were priced");
-    let sigma = format!("\u{03a3}${total:.3}");
-    assert!(
-        rendered(&mut app).contains(&sigma),
-        "{SIGMA_MISSING}: {sigma}"
-    );
-}
-
 #[test]
 fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
     let mut app = streaming_app();
@@ -2397,12 +2288,12 @@ fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
         ..SUB_TOKENS
     };
     app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
+        turn_complete(last, "child-model"),
         TASK_ID,
         Some(SUBAGENT_NAME),
     ));
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    let expected = last.format();
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -2423,45 +2314,15 @@ fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
     app.update(agent_msg(tool_results_submitted()));
 
     let expected = if subagent_ran {
-        sub_usage_text()
+        SUB_TOKENS
     } else {
-        MAIN_TOKENS.format(MAIN_COST)
-    };
+        MAIN_TOKENS
+    }
+    .format();
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
     );
-}
-
-#[test]
-fn turn_usage_omits_cost_when_show_cost_is_false() {
-    let mut app = streaming_app();
-    app.ui_config.show_cost = false;
-    app.update(main_turn());
-    app.update(agent_msg(tool_start(TASK_ID, "task")));
-    app.update(agent_msg(tool_results_submitted()));
-
-    let expected = MAIN_TOKENS.format(None);
-    assert_eq!(
-        app.chats[0].tool_turn_usage(TASK_ID),
-        Some(expected.as_str())
-    );
-    assert!(!expected.contains('$'));
-}
-
-#[test]
-fn subagent_turn_usage_omits_cost_when_show_cost_is_false() {
-    let mut app = app_with_subagent();
-    app.ui_config.show_cost = false;
-    app.update(agent_msg(tool_start(TASK_ID, "task")));
-    app.update(sub_turn_complete());
-
-    let expected = SUB_TOKENS.format_sum_cost(None);
-    assert_eq!(
-        app.chats[0].tool_turn_usage(TASK_ID),
-        Some(expected.as_str())
-    );
-    assert!(!expected.contains('$'));
 }
 
 #[test]
@@ -2484,7 +2345,7 @@ fn tool_inside_subagent_chat_gets_its_turn_usage() {
 
     assert_eq!(
         app.chats[1].tool_turn_usage(TOOL_ID),
-        Some(SUB_TOKENS.format(SUB_COST).as_str())
+        Some(SUB_TOKENS.format().as_str())
     );
 }
 
@@ -2500,7 +2361,6 @@ fn turn_complete_accumulates_usage_by_model() {
             ..Default::default()
         },
         "main-model",
-        None,
     )));
     app.update(subagent_msg(
         turn_complete(
@@ -2510,7 +2370,6 @@ fn turn_complete_accumulates_usage_by_model() {
                 ..Default::default()
             },
             "sub-model",
-            None,
         ),
         TASK_ID,
         None,
@@ -2527,13 +2386,11 @@ fn turn_complete_accumulates_usage_by_model() {
     assert_eq!(sub.output, 75);
 }
 
-const MONITOR_TURN: StoredTokenUsage = StoredTokenUsage {
+const MONITOR_TURN: TokenUsage = TokenUsage {
     input: 300,
     output: 40,
     cache_creation: 0,
     cache_read: 0,
-    cost: Some(0.011),
-    subsidised_list_cost: None,
 };
 pub(crate) const MONITOR_PLUGIN: &str = "ci";
 pub(crate) const MONITOR_ID: &str = "session-01";
@@ -2564,11 +2421,7 @@ pub(crate) fn app_with_plugin_task() -> App {
 }
 
 fn monitor_turn() -> AgentEvent {
-    turn_complete(
-        TokenUsage::from(MONITOR_TURN),
-        TEST_MODEL_SPEC,
-        MONITOR_TURN.cost,
-    )
+    turn_complete(MONITOR_TURN, TEST_MODEL_SPEC)
 }
 
 fn monitor_history(messages: Vec<Message>) -> AgentEvent {
@@ -2742,14 +2595,12 @@ fn plugin_task_stores_its_transcript_per_prompt_and_finishes_on_close() {
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
-/// What a finished plugin task shows after a reload: who spent it, and how
-/// much. Restored as finished, since no plugin session survives a restart.
+/// No plugin session survives a restart, so the task resumes as finished.
 #[test]
-fn plugin_task_restores_with_its_owner_and_cost() {
+fn plugin_task_restores_with_its_owner() {
     let mut app = app_with_plugin_task();
     plugin_event(&mut app, monitor_turn());
-    assert_eq!(app.chats[1].cost, MONITOR_TURN.cost);
-    assert_eq!(app.state.cost, MONITOR_TURN.cost);
+    assert_eq!(app.state.token_usage, MONITOR_TURN);
     plugin_event(&mut app, monitor_history(vec![]));
     plugin_event(&mut app, AgentEvent::StreamClosed);
 
@@ -2757,37 +2608,20 @@ fn plugin_task_restores_with_its_owner_and_cost() {
 
     let chat = &app.chats[1];
     assert_eq!(chat.plugin.as_deref(), Some(MONITOR_PLUGIN));
-    assert_eq!(chat.cost, MONITOR_TURN.cost);
     assert_eq!(chat.task_status(), TaskStatus::Done);
     assert!(app.chat_index.is_empty());
 }
 
-/// `show_cost = false` hides money everywhere, the task list included, while
-/// the clock stays.
 #[test]
-fn tasks_omit_cost_when_show_cost_is_false() {
-    let mut app = app_with_plugin_task();
-    plugin_event(&mut app, monitor_turn());
-    app.ui_config.show_cost = false;
-
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    assert_eq!(tasks[1].get(COST_KEY), None);
-    assert!(tasks[1][STARTED_AT_KEY].is_u64());
-}
-
-/// The picker's clock and price tag. The main chat reports none of them, and
-/// a reload keeps all of them, the clock as the checkpoint last saw it.
-#[test]
-fn tasks_report_running_time_and_cost() {
+fn tasks_report_running_time() {
     let mut app = app_with_plugin_task();
     plugin_event(&mut app, monitor_turn());
     let tasks = serde_json::to_value(app.tasks()).unwrap();
-    for key in [STARTED_AT_KEY, ENDED_AT_KEY, COST_KEY] {
+    for key in [STARTED_AT_KEY, ENDED_AT_KEY] {
         assert_eq!(tasks[0].get(key), None);
     }
     assert!(tasks[1][STARTED_AT_KEY].is_u64());
     assert_eq!(tasks[1].get(ENDED_AT_KEY), None);
-    assert_eq!(tasks[1][COST_KEY].as_f64(), MONITOR_TURN.cost);
 
     plugin_event(&mut app, monitor_history(vec![]));
     plugin_event(&mut app, AgentEvent::StreamClosed);
@@ -2800,7 +2634,6 @@ fn tasks_report_running_time_and_cost() {
     let tasks = serde_json::to_value(app.tasks()).unwrap();
     assert_eq!(tasks[1][STARTED_AT_KEY].as_u64(), Some(started));
     assert_eq!(tasks[1][ENDED_AT_KEY].as_u64(), Some(ended));
-    assert_eq!(tasks[1][COST_KEY].as_f64(), MONITOR_TURN.cost);
 }
 
 /// A reload of a task the file left running, killed mid-run, has a start
@@ -2892,7 +2725,7 @@ fn restore_snapshots_reach_only_their_owning_chat() {
 }
 
 /// A rewind rebuilds the main chat, not the monitor a plugin runs beside it.
-/// The live task keeps its tab, its cost and its status, and a transcript
+/// The live task keeps its tab and status, and a transcript
 /// no tool use in the history anchors is not pruned as an orphan.
 #[test]
 fn rewind_leaves_a_live_plugin_task_alone() {
@@ -2906,7 +2739,6 @@ fn rewind_leaves_a_live_plugin_task_alone() {
     assert_eq!(app.chats.len(), 2);
     let chat = &app.chats[1];
     assert_eq!(chat.task_status(), TaskStatus::Idle);
-    assert_eq!(chat.cost, MONITOR_TURN.cost);
     assert!(
         app.state
             .session
@@ -2914,7 +2746,7 @@ fn rewind_leaves_a_live_plugin_task_alone() {
             .contains_key(MONITOR_ID)
     );
     app.checkpoint();
-    assert_eq!(app.state.session.subagents()[0].cost, MONITOR_TURN.cost);
+    assert_eq!(app.state.session.subagents()[0].tool_use_id, MONITOR_ID);
     plugin_event(&mut app, next_prompt());
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
@@ -13509,7 +13341,6 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
         parent_call: None,
-        cost: None,
         started_at: None,
         ended_at: None,
     }]);
@@ -13538,7 +13369,6 @@ fn a_restored_subagent_keeps_its_description() {
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
         parent_call: None,
-        cost: None,
         started_at: None,
         ended_at: None,
     }]);

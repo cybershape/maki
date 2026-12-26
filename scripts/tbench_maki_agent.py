@@ -42,7 +42,7 @@ import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 
-from collect import append_csv, compute_cost, lookup_pricing
+from collect import append_csv
 from harbor.agents.installed.base import (  # ty: ignore[import-not-found]
     BaseInstalledAgent,
     with_prompt_template,
@@ -110,7 +110,6 @@ def parse_stream_json(log_text: str) -> tuple[dict, dict[int, dict], list[dict]]
             result = {
                 "session_id": session_id,
                 "model": model,
-                "total_cost_usd": msg.get("total_cost_usd"),
                 "duration_ms": msg.get("duration_ms"),
                 "num_turns": msg.get("num_turns"),
                 "usage": msg.get("usage", {}),
@@ -191,12 +190,6 @@ class MakiAgent(BaseInstalledAgent):
         context.n_cache_tokens = usage.get("cache_read_input_tokens", 0)
         context.n_output_tokens = usage.get("output_tokens", 0)
 
-        cost = result.get("total_cost_usd") or 0
-        if cost == 0:
-            pricing = lookup_pricing(result.get("model", ""))
-            cost = compute_cost(usage, pricing)
-        context.cost_usd = cost
-
         context.metadata = {
             "session_id": result.get("session_id"),
             "model": result.get("model"),
@@ -216,7 +209,6 @@ class MakiAgent(BaseInstalledAgent):
             "prompt": self._last_instruction[:200],
         }
         summary = {
-            "total_cost_usd": cost,
             "duration_ms": result.get("duration_ms", 0),
             "num_turns": result.get("num_turns", 0),
             "usage": usage,

@@ -35,7 +35,7 @@ standard error. In a container, add `--trust` to load it for that run.
 maki "fix the tests" --print --output-format json
 ```
 
-JSON output includes `type`, `subtype`, `is_error`, `duration_ms`, `num_turns`, `result`, `stop_reason`, `session_id`, `total_cost_usd`, and `usage`.
+JSON output includes `type`, `subtype`, `is_error`, `duration_ms`, `num_turns`, `result`, `stop_reason`, `session_id`, and `usage`.
 
 `usage` totals the whole run rather than the last turn. On a multi-turn run
 `input_tokens` is near zero and `cache_read_input_tokens` carries the volume,
@@ -102,10 +102,10 @@ With the flag set, work moves as in the [TUI](/docs/background-tasks/), and Maki
 | SDK, stdin open | Results ride along with the next user message. No turn starts on its own, so the client gets exactly one result per message. |
 | SDK, stdin closed | As `--print`, but each woken turn sends a result of its own. |
 
-`--print` counts spend after the last turn, such as a subagent stopped mid-run, in the final `total_cost_usd` and `usage`, and in the stored session. An SDK result cannot include spend that came after it, so Maki sends that spend in one extra message before it exits, only when there is some. Add its `total_cost_usd` to the sum of the results for the full bill:
+`--print` includes tokens from background work that finishes after the last turn in the final `usage` and the stored session. If the SDK has already sent the last result, it sends any remaining usage in a `background_usage` message before exiting. Add its token counts to the result totals.
 
 ```json
-{"type":"system","subtype":"background_usage","total_cost_usd":0.12,"usage":{"input_tokens":5300,"output_tokens":800,...},"session_id":"..."}
+{"type":"system","subtype":"background_usage","usage":{"input_tokens":5300,"output_tokens":800,...},"session_id":"..."}
 ```
 
 With `--verbose` and in SDK mode, a notice comes before each woken turn, so its messages do not run on from the last turn's. Claude Code has no such message.
@@ -199,7 +199,7 @@ Inbound messages (`user`, `control_request`, `control_response`, `control_cancel
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
 
-A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends no assistant message and no result. Its cost goes into the next result, or into `background_usage` when none follows. A failure arrives as a `notice`, and an `interrupt` ends it. When input ends, maki waits up to 2 seconds for the last turn's `TurnEnd` and `TurnError` handlers, so a compaction they request still runs.
+A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends no assistant message and no result. Its token usage goes into the next result, or into `background_usage` when none follows. A failure arrives as a `notice`, and an `interrupt` ends it. When input ends, maki waits up to 2 seconds for the last turn's `TurnEnd` and `TurnError` handlers, so a compaction they request still runs.
 
 Two caveats:
 
@@ -245,8 +245,8 @@ grep -rl 'old_api_call' src/ | while read file; do
 done
 ```
 
-Cost tracking:
+To inspect token usage, extract the `usage` object.
 
 ```bash
-maki "refactor the database layer" -p --output-format json | jq '.total_cost_usd'
+maki "refactor the database layer" -p --output-format json | jq '.usage'
 ```

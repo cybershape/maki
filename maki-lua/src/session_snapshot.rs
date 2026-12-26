@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::{AgentEvent, Envelope};
-use maki_providers::{TokenUsage, add_cost};
+use maki_providers::TokenUsage;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::StoredMode;
 use serde::Serialize;
@@ -53,8 +53,7 @@ pub struct SessionSnapshot {
     /// this out beats reporting a zero the plugin would trust.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<SessionQueueSnapshot>,
-    /// Subagent turns included, their tokens are real spend on this session
-    /// too.
+    /// Includes tokens consumed by subagents.
     pub usage: TokenUsage,
     /// Main session only. A subagent fills its own window, not ours.
     pub context_size: u32,
@@ -62,16 +61,9 @@ pub struct SessionSnapshot {
     /// only resolved when the session opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    /// What the session bills, `None` on an unpriced model. No list price
-    /// twin here, because `cost` is re-settled from stored usage when a
-    /// session resumes and list price is not stored. Per turn list price
-    /// lives on the `TurnEnd` autocmd instead.
-    pub cost: Option<f64>,
 }
 
 impl SessionSnapshot {
-    /// What the file says. Nothing runs it here, so no cost: that is settled
-    /// against the model's rates when the session opens.
     pub fn stored(session: &StoredSession) -> Self {
         Self::unhosted(session.id, SessionHeader::of(session), STATUS_STORED)
     }
@@ -87,7 +79,7 @@ impl SessionSnapshot {
         Self::unhosted(id, header, status)
     }
 
-    /// A session this host holds no runtime for: no window, cost or queue.
+    /// A session this host holds no runtime for has no window or queue.
     fn unhosted(id: MakiId, header: SessionHeader, status: &'static str) -> Self {
         Self {
             id: id.to_string(),
@@ -107,7 +99,6 @@ impl SessionSnapshot {
             usage: header.usage,
             context_size: header.context_size,
             context_window: None,
-            cost: None,
         }
     }
 }
@@ -130,7 +121,6 @@ pub struct HeadlessMeta {
 #[derive(Default)]
 struct Totals {
     usage: TokenUsage,
-    cost: Option<f64>,
     context_size: u32,
     context_window: u32,
     working: bool,
@@ -164,21 +154,16 @@ impl HeadlessSnapshot {
         if envelope.is_chat_turn() {
             totals.working = !matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. });
         }
-        // Each run ending carries that run's whole bill, subagents and
-        // compaction included, so summing them lands on the exact session
-        // total. A failed run paid for its rounds too. Summing `TurnComplete`
-        // would miss compaction.
+        // Run totals include subagents and compaction, even on failure.
         match event {
             AgentEvent::Done {
                 usage,
-                cost,
                 context_size,
                 context_window,
                 ..
             } => {
                 totals.usage += *usage;
-                add_cost(&mut totals.cost, *cost);
-                // The bill sums across runs, but the gauge belongs to the
+                // Token usage sums across runs, but the gauge belongs to the
                 // run that ended: a subagent's final numbers must not land
                 // as the session's own context.
                 if envelope.subagent.is_none() {
@@ -186,10 +171,7 @@ impl HeadlessSnapshot {
                     totals.context_window = *context_window;
                 }
             }
-            AgentEvent::Error { totals: run, .. } => {
-                totals.usage += run.usage;
-                add_cost(&mut totals.cost, run.cost);
-            }
+            AgentEvent::Error { totals: run, .. } => totals.usage += run.usage,
             AgentEvent::TurnComplete(turn) if envelope.subagent.is_none() => {
                 totals.context_size = turn.context_size.unwrap_or(totals.context_size);
                 totals.context_window = turn.context_window;
@@ -239,7 +221,6 @@ impl HeadlessSnapshot {
                 usage: totals.usage,
                 context_size: totals.context_size,
                 context_window: Some(totals.context_window),
-                cost: totals.cost,
             })
             .map_err(|e| e.to_string())
         }));
@@ -255,7 +236,6 @@ mod tests {
 
     const FIRST_TURN_INPUT: u32 = 1_000;
     const SECOND_TURN_INPUT: u32 = 400;
-    const TURN_COST: f64 = 0.25;
     const WINDOW: u32 = 200_000;
     const GROWS_MSG: &str = "session totals add up across turns, they never restart at one turn";
     const WORKING_MSG: &str = "a second turn has to read as working again";
@@ -268,15 +248,13 @@ mod tests {
         }
     }
 
-    /// Carries no usage or cost of its own, so a fold that summed these instead
+    /// Carries no usage of its own, so a fold that summed these instead
     /// of `Done` would leave the totals empty and fail below.
     fn turn_complete(context_size: u32) -> Envelope {
         envelope(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: Message::user("go".into()),
             usage: TokenUsage::default(),
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: Some(context_size),
             context_window: WINDOW,
             timing: Default::default(),
@@ -309,8 +287,6 @@ mod tests {
                 input: u64::from(input),
                 ..Default::default()
             },
-            cost: Some(TURN_COST),
-            list_cost: None,
             context_size: input,
             context_window: window,
             num_turns: 1,
@@ -345,12 +321,11 @@ mod tests {
             u64::from(FIRST_TURN_INPUT + SECOND_TURN_INPUT),
             "{GROWS_MSG}"
         );
-        assert_eq!(totals.cost, Some(TURN_COST * 2.0), "{GROWS_MSG}");
         assert_eq!(totals.context_size, SECOND_TURN_INPUT);
     }
 
     #[test]
-    fn failed_run_bill_joins_the_session_totals() {
+    fn failed_run_usage_joins_the_session_totals() {
         let snapshot = HeadlessSnapshot::default();
         snapshot.observe(&done(FIRST_TURN_INPUT));
 
@@ -362,8 +337,6 @@ mod tests {
                     input: u64::from(SECOND_TURN_INPUT),
                     ..Default::default()
                 },
-                cost: Some(TURN_COST),
-                list_cost: None,
             },
         }));
 
@@ -373,7 +346,6 @@ mod tests {
             totals.usage.input,
             u64::from(FIRST_TURN_INPUT + SECOND_TURN_INPUT)
         );
-        assert_eq!(totals.cost, Some(TURN_COST * 2.0));
         assert_eq!(totals.context_size, FIRST_TURN_INPUT);
     }
 
@@ -395,7 +367,7 @@ mod tests {
             assert_eq!(
                 totals.usage.input,
                 u64::from(SUB_SIZE),
-                "the subagent's bill still joins the totals"
+                "the subagent's usage still joins the totals"
             );
             assert_eq!(totals.context_size, FIRST_TURN_INPUT);
             assert_eq!(totals.context_window, WINDOW);
@@ -412,8 +384,6 @@ mod tests {
                 message: Message::user("sub go".into()),
                 usage: TokenUsage::default(),
                 model: String::new(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: Some(SUB_SIZE),
                 context_window: SUB_WINDOW,
                 timing: Default::default(),

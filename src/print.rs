@@ -74,7 +74,6 @@ struct PrintResult {
     result: String,
     stop_reason: Option<DoneReason>,
     session_id: SessionRef,
-    total_cost_usd: f64,
     usage: TokenUsage,
 }
 
@@ -167,7 +166,7 @@ struct RetryEvent<'a> {
     session_id: &'a SessionRef,
 }
 
-/// What the result reports besides the spend. A turn woken by a background
+/// What the result reports besides token usage. A turn woken by a background
 /// result belongs to the same invocation, so turns add up over every run,
 /// and the answer is the last one a run gave. A woken run that says nothing
 /// keeps the answer before it.
@@ -208,8 +207,7 @@ impl Totals {
             } => {
                 self.num_turns += *num_turns;
                 self.stop_reason = Some(*reason);
-                // A stop or a spent budget cuts the answer short.
-                self.is_error |= matches!(reason, DoneReason::Cancelled | DoneReason::MaxBudget);
+                self.is_error |= matches!(reason, DoneReason::Cancelled);
                 let run_text = mem::take(&mut self.run_text);
                 self.completed_len = 0;
                 if !run_text.is_empty() {
@@ -615,9 +613,6 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
     if let Some(out) = &mut out {
         out.emit_tasks(tasks.finish(), &session_id)?;
     }
-    // Background work and plugin jobs are stopped by now, so nothing spends
-    // any more. Dropping the track saves the full bill, also what no turn
-    // was left to report.
     drop(track);
     let spent = spend.totals();
 
@@ -631,8 +626,6 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
     } = totals;
     // A stop before the session read the prompt runs nothing at all.
     let is_error = is_error || stop_reason.is_none();
-    // Zero on an unpriced model, which is what its turns reported too.
-    let total_cost_usd = spent.cost.unwrap_or_default();
 
     match format {
         OutputFormat::Text => {
@@ -648,7 +641,6 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
                 result: result_text,
                 stop_reason,
                 session_id,
-                total_cost_usd,
                 usage: spent.usage,
             };
             match out {
@@ -726,8 +718,6 @@ mod tests {
     fn run_done(reason: DoneReason) -> AgentEvent {
         AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: RUN_TURNS,
@@ -753,8 +743,8 @@ mod tests {
     }
 
     /// A plugin's compaction answers no prompt: its summary is no assistant
-    /// message and no answer, and its failure ends nothing. `-p` bills from
-    /// the session's ledger, which the compaction spent on too.
+    /// message and no answer, and its failure ends nothing. Its tokens are
+    /// included in the session totals.
     #[test]
     fn a_requested_compaction_answers_no_prompt() {
         let session_id = SessionRef::generate();
@@ -769,8 +759,6 @@ mod tests {
             message: Message::user(COMPACTION_SUMMARY.into()),
             usage: TokenUsage::default(),
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: Default::default(),
@@ -832,7 +820,6 @@ mod tests {
     }
 
     #[test_case(DoneReason::Cancelled ; "stopped")]
-    #[test_case(DoneReason::MaxBudget ; "budget_spent")]
     fn a_run_cut_short_is_an_error(reason: DoneReason) {
         let mut totals = Totals::default();
         assert!(totals.fold(&text_delta(FIRST_ANSWER), None));
@@ -867,8 +854,6 @@ mod tests {
             message: Default::default(),
             usage: TokenUsage::default(),
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: Default::default(),
@@ -921,7 +906,6 @@ mod tests {
         "result",
         "stop_reason",
         "session_id",
-        "total_cost_usd",
         "usage",
         "duration_ms",
     ];
@@ -948,7 +932,6 @@ mod tests {
             result: "done".into(),
             stop_reason: Some(DoneReason::EndTurn),
             session_id: SessionRef::generate(),
-            total_cost_usd: 0.003,
             usage: TokenUsage::default(),
         };
         let json: Value = serde_json::to_value(&result).unwrap();

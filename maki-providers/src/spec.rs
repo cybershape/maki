@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::AgentError;
 use crate::model::{Model, ModelEntry, ModelFamily};
-use crate::pricing::PricingSchedule;
 use crate::provider::Provider;
 use crate::providers::{ResolvedAuth, Timeouts, custom, plugin};
 use crate::types::{ThinkingConfig, ThinkingFallback};
@@ -25,7 +24,6 @@ pub static RESPONSES_SPEC: ProviderSpec = ProviderSpec {
     fallback_max_output: Some(32_000),
     fallback_context_window: 128_000,
     models_toml: NO_CURATED_MODELS,
-    pricing_schedule: None,
     build: Build::Declared(&[]),
     aperture: None,
     login: None,
@@ -88,9 +86,6 @@ pub struct ProviderSpec {
     /// catalog, and for a declaration, which carries its rows on
     /// [`Build::Declared`].
     pub models_toml: &'static str,
-    /// Set by the providers whose rates move with the wall clock, so the hours
-    /// sit next to the prices they scale. Everyone else bills flat.
-    pub pricing_schedule: Option<&'static PricingSchedule>,
 
     pub build: Build,
     /// `Some` iff Aperture can proxy onto this provider. Lives on the spec, not
@@ -344,7 +339,6 @@ pub static TEST_COPILOT_SPEC: ProviderSpec = ProviderSpec {
     fallback_max_output: Some(32_000),
     fallback_context_window: 128_000,
     models_toml: NO_CURATED_MODELS,
-    pricing_schedule: None,
     build: Build::Declared(&[]),
     aperture: None,
     login: None,
@@ -372,7 +366,6 @@ pub static TEST_OLLAMA_SPEC: ProviderSpec = ProviderSpec {
     fallback_max_output: Some(32_000),
     fallback_context_window: 128_000,
     models_toml: NO_CURATED_MODELS,
-    pricing_schedule: None,
     build: Build::Declared(&[]),
     aperture: None,
     login: None,
@@ -400,7 +393,6 @@ pub static TEST_ANTHROPIC_SPEC: ProviderSpec = ProviderSpec {
     fallback_max_output: Some(32_000),
     fallback_context_window: 128_000,
     models_toml: NO_CURATED_MODELS,
-    pricing_schedule: None,
     build: Build::Declared(&[]),
     aperture: None,
     login: None,

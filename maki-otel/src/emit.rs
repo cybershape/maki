@@ -46,7 +46,6 @@ const KEY_INPUT_TOKENS: &str = "input_tokens";
 const KEY_OUTPUT_TOKENS: &str = "output_tokens";
 const KEY_CACHE_READ_TOKENS: &str = "cache_read_tokens";
 const KEY_CACHE_CREATION_TOKENS: &str = "cache_creation_tokens";
-const KEY_COST_USD: &str = "cost_usd";
 const KEY_PROMPT: &str = "prompt";
 const KEY_PROMPT_LENGTH: &str = "prompt_length";
 const KEY_TOOL_INPUT: &str = "tool_input";
@@ -86,7 +85,6 @@ pub struct ApiRequest<'a> {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
-    pub cost_usd: f64,
     pub duration: Duration,
     pub stop_reason: Option<&'a str>,
 }
@@ -110,7 +108,6 @@ pub fn api_request(request: &ApiRequest<'_>) {
             KEY_CACHE_CREATION_TOKENS,
             saturating_i64(request.cache_creation_tokens),
         );
-        record.add_attribute(KEY_COST_USD, request.cost_usd);
         record.add_attribute(
             KEY_DURATION_MS,
             saturating_i64(request.duration.as_millis()),
@@ -139,9 +136,6 @@ pub fn api_request(request: &ApiRequest<'_>) {
             count,
             &[model, provider, KeyValue::new(KEY_TYPE, kind)],
         );
-    }
-    if request.cost_usd > 0.0 {
-        handle.count(|m| &m.cost_usage, request.cost_usd, &model_attrs);
     }
 }
 

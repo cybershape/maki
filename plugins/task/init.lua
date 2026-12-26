@@ -362,7 +362,7 @@ local function handler(input, ctx)
     end
 
     if Runner.backend == "herdr-core" then
-      return require("herdr_parent").run(sess, prepared, input, ctx, Runner.run)
+      return require("herdr_parent").run(sess, prepared, input, ctx)
     end
     return Runner.run(sess, prepared, ctx)
   end)

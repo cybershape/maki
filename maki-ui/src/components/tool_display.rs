@@ -2566,7 +2566,7 @@ mod tests {
         expect_usage: bool,
         expect_timestamp: bool,
     ) {
-        const USAGE: &str = "148↓ $0.009";
+        const USAGE: &str = "10.6k↑ 148↓";
         let mut line = Line::from(HEADER_TEXT);
         append_right_info(&mut line, None, Some(USAGE), Some(TIMESTAMP), width);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();

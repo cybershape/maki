@@ -238,9 +238,9 @@ local function trailer(task, room, tasks, dispw)
   return Rows.trailer(task, NOW, room, secs, Rows.columns(tasks or { task }, NOW, secs, dispw), dispw)
 end
 
-case("a_running_task_shows_its_running_time_and_cost", function()
-  local task = { id = "toolu_06", name = "lint", status = "working", started_at = NOW - 12, cost = 0.0421 }
-  eq(trailer(task, WIDE), "12s  $0.042 ")
+case("a_running_task_shows_its_running_time", function()
+  local task = { id = "toolu_06", name = "lint", status = "working", started_at = NOW - 12 }
+  eq(trailer(task, WIDE), "12s ")
 end)
 
 case("a_finished_task_shows_its_total_time_not_a_growing_one", function()
@@ -268,25 +268,25 @@ end)
 case("trailers_line_up_in_columns_over_every_task", function()
   local moved =
     { id = "toolu_10", name = "pull", status = "done", started_at = NOW - 3601, ended_at = NOW, tool = "bash" }
-  local loaded = { id = "toolu_11", name = "review", status = "done", cost = 12.5, tool = "task" }
+  local loaded = { id = "toolu_11", name = "review", status = "done", tool = "task" }
   local tasks = { MAIN, moved, loaded }
-  eq(trailer(moved, WIDE, tasks), "3601s           bash ")
-  eq(trailer(loaded, WIDE, tasks), "       $12.500  task ")
-  eq(trailer(MAIN, WIDE, tasks), "                     ", "the main chat keeps the columns blank")
+  eq(trailer(moved, WIDE, tasks), "3601s  bash ")
+  eq(trailer(loaded, WIDE, tasks), "       task ")
+  eq(trailer(MAIN, WIDE, tasks), "            ", "the main chat keeps the columns blank")
   eq(trailer(loaded, 8, tasks), "task ", "a narrow row keeps only the owner")
 end)
 
 -- A CJK owner takes two cells per char, so its column pads by cells, not by
 -- codepoints, and every trailer still ends on the same edge.
 case("cjk_owners_pad_by_terminal_cells", function()
-  local wide = { id = "toolu_12", name = "审查", status = "done", cost = 0.25, tool = "审查工具" }
-  local plain = { id = "toolu_13", name = "lint", status = "done", cost = 1, tool = "ci" }
+  local wide = { id = "toolu_12", name = "审查", status = "done", tool = "审查工具" }
+  local plain = { id = "toolu_13", name = "lint", status = "done", tool = "ci" }
   local tasks = { wide, plain }
   local wide_trailer = trailer(wide, WIDE, tasks, cells_wide)
   local plain_trailer = trailer(plain, WIDE, tasks, cells_wide)
   eq(cells_wide(wide_trailer), cells_wide(plain_trailer), "both trailers occupy the same cells")
-  eq(wide_trailer, "$0.250  审查工具 ")
-  eq(plain_trailer, "$1.000  ci       ")
+  eq(wide_trailer, "审查工具 ")
+  eq(plain_trailer, "ci       ")
 end)
 
 case("only_a_live_task_with_a_start_keeps_the_clock_ticking", function()

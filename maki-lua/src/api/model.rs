@@ -47,78 +47,40 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
     tbl.set("supports_thinking", thinking)?;
     tbl.set("supports_vision", vision)?;
     tbl.set("supports_audio", model.supports_audio())?;
+    tbl.set("supports_fast", model.supports_fast())?;
     let sources = lua.create_table()?;
     sources.set("context_window", model.sources.context_window.as_str())?;
     sources.set(
         "max_output_tokens",
         model.sources.max_output_tokens.as_str(),
     )?;
-    sources.set("pricing", model.sources.pricing.as_str())?;
     sources.set("thinking", thinking_source.as_str())?;
     sources.set("vision", vision_source.as_str())?;
     tbl.set("sources", sources)?;
-    // `None` writes nil, which is the third state: a plugin reads false as
-    // "metered" and nil as "we never learned a price".
-    tbl.set("free", model.free())?;
-    // Top level, not under `pricing`: the subsidy is a property of the route
-    // to the provider, and `pricing` is absent on exactly the subsidised
-    // models whose rates never resolved, which is the case it exists for.
-    tbl.set("subsidised_by", model.subsidy_source())?;
-    if !model.pricing.is_zero() {
-        let pricing = lua.create_table()?;
-        pricing.set("input", model.pricing.input)?;
-        pricing.set("output", model.pricing.output)?;
-        pricing.set("cache_write", model.pricing.cache_write)?;
-        pricing.set("cache_read", model.pricing.cache_read)?;
-        if let Some(fast) = &model.pricing.fast {
-            let f = lua.create_table()?;
-            f.set("input", fast.input)?;
-            f.set("output", fast.output)?;
-            pricing.set("fast", f)?;
-        }
-        tbl.set("pricing", pricing)?;
-    }
     Ok(tbl)
 }
 
-/// Resolve a model spec to everything maki knows about it: identity,
-/// limits, capabilities, and the price table the session would be billed by --
-/// including rates resolved from provider config or the bundled catalog
-/// (e.g. subsidised custom providers), which the provider's own /v1/models
-/// endpoint may never report. The provider's own adjustments apply, as they do
-/// for a session. Purely local -- no UI round-trip, no network -- so it also
-/// works from slash commands and headless embeddings.
+/// Resolve a model spec to its identity, limits and capabilities. The
+/// provider's adjustments apply as they do for a session. This local lookup
+/// also works from slash commands and headless embeddings.
 ///
 /// @param spec string `"provider/id"`, as listed by `available()`.
 /// @return (table|nil, string|nil) `{spec, id, provider, provider_display,
-///   family, subsidised_by?, context_window, max_output_tokens?, free?,
-///   supports_thinking, supports_vision, supports_audio, pricing?, sources}`, or nil and an
-///   error.
+///   family, context_window, max_output_tokens?, supports_thinking,
+///   supports_vision, supports_audio, supports_fast, sources}`, or nil and an error.
 ///
 ///   `family` is `"generic"`, `"claude"`, `"gpt"`, `"gemini"`, `"glm"` or
 ///   `"synthetic"`.
 ///
 ///   `sources` names what decided each fact, as
-///   `{context_window, max_output_tokens, pricing, thinking, vision}`. Each is
+///   `{context_window, max_output_tokens, thinking, vision}`. Each is
 ///   `"config"` (`providers.toml`), `"discovery"` (the provider's live model
 ///   list), `"table"` (a curated or plugin model row), `"like"` (the row a
 ///   `like` names), `"catalog"` (models.dev) or `"default"` (nothing described
 ///   the model, so a provider or family default applies).
-///
-///   `free` has three states: `true` when the model is known to cost nothing,
-///   `false` when it is metered, and nil when no source ever quoted a rate.
-///   Check `~= nil` before trusting it.
-///
-///   `subsidised_by` names the subscription prepaying this provider (billed
-///   cost is $0, the rates are the list-price reference). It sits at the top
-///   level because it holds whether or not rates resolved.
-///
-///   `pricing` is present only when rates are known:
-///   `{input, output, cache_write, cache_read}` in USD per million tokens,
-///   plus optional `fast = {input, output}`.
 /// @example
 /// local m, err = maki.model.info("anthropic/claude-opus-4-6")
-/// if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
+/// if m then print(m.context_window, m.supports_fast) end
 #[lua_fn]
 fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
     let mut model = try_pair!(Model::from_spec(&spec));
@@ -433,16 +395,10 @@ mod tests {
         let (val, err) = eval(&lua, "return model.info('responses/test-model')").await;
         assert_eq!(err, None);
         assert_eq!(val["family"], json!("gpt"));
-        for fact in ["context_window", "max_output_tokens", "pricing", "vision"] {
+        for fact in ["context_window", "max_output_tokens", "thinking", "vision"] {
             assert!(val["sources"][fact].is_string(), "{fact}");
         }
-    }
-    #[tokio::test]
-    async fn info_free_unknown_price() {
-        let lua = lua_with_model(None);
-        let (val, err) = eval(&lua, "return model.info('responses/test-model')").await;
-        assert_eq!(err, None);
-        assert_eq!(val["free"], Json::Null);
+        assert!(val["supports_fast"].is_boolean());
     }
 
     /// `pick` answers the assigned model in the same shape `info` does, so a
@@ -491,32 +447,6 @@ mod tests {
         let (val, err) = eval(&lua, "return model.info('no-such-provider/nope')").await;
         assert_eq!(val, Json::Null);
         assert!(err.is_some());
-    }
-
-    /// The subsidy sits at the top level so pickers can render "$0 (Max)"
-    /// rows without re-deriving it.
-    #[test]
-    fn info_table_carries_the_subsidy_source() {
-        let lua = Lua::new();
-        let mut model = Model::from_spec("responses/test-model").unwrap();
-        model.subsidised_by = Some(std::sync::Arc::from("Max"));
-        let tbl = model_info_table(&lua, &model).unwrap();
-        let json = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(json["subsidised_by"], json!("Max"));
-    }
-
-    /// The case the feature exists for: a subsidised provider whose rates
-    /// never resolved. Nesting the source under `pricing` hid it exactly
-    /// here, because `pricing` is omitted at zero rates.
-    #[test]
-    fn info_table_reports_a_subsidy_with_no_price_table() {
-        let lua = Lua::new();
-        let mut model = Model::from_spec("responses/test-model").unwrap();
-        model.subsidised_by = Some(std::sync::Arc::from("Max"));
-        let tbl = model_info_table(&lua, &model).unwrap();
-        let json = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(json["pricing"], Json::Null);
-        assert_eq!(json["subsidised_by"], json!("Max"));
     }
 
     /// A non-spec argument is a programmer error, so it throws instead of

@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, Table};
@@ -69,35 +70,63 @@ pub struct ModelDef {
     pub use_developer_message: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_cache_write: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_cache_read: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_fast_input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing_fast_output: Option<f64>,
+    #[serde(
+        flatten,
+        with = "fast_support",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub supports_fast: bool,
     /// `<slug>/<model>` whose family, vision and tool examples fill the ones
     /// this row leaves out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub like: Option<String>,
 }
 
-impl ModelDef {
-    /// Any pricing field set means the user provided pricing (other fields default to 0).
-    pub fn has_pricing(&self) -> bool {
-        self.pricing_input.is_some()
-            || self.pricing_output.is_some()
-            || self.pricing_cache_write.is_some()
-            || self.pricing_cache_read.is_some()
+/// Older model declarations and cached listings marked Fast through a nested
+/// tier or either of two flat keys. Only the capability survives a round trip.
+#[doc(hidden)]
+pub mod fast_support {
+    use serde::de::IgnoredAny;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    struct LegacyTiers {
+        fast: Option<IgnoredAny>,
     }
 
-    pub fn has_fast_pricing(&self) -> bool {
-        self.pricing_fast_input.is_some() || self.pricing_fast_output.is_some()
+    #[derive(Deserialize)]
+    struct Fields {
+        supports_fast: Option<bool>,
+        pricing: Option<LegacyTiers>,
+        pricing_fast_input: Option<IgnoredAny>,
+        pricing_fast_output: Option<IgnoredAny>,
+        #[serde(rename = "pricing_input")]
+        _input: Option<IgnoredAny>,
+        #[serde(rename = "pricing_output")]
+        _output: Option<IgnoredAny>,
+        #[serde(rename = "pricing_cache_write")]
+        _cache_write: Option<IgnoredAny>,
+        #[serde(rename = "pricing_cache_read")]
+        _cache_read: Option<IgnoredAny>,
+    }
+
+    pub fn deserialize_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        let fields = Fields::deserialize(d)?;
+        let legacy = fields.pricing.is_some_and(|tiers| tiers.fast.is_some())
+            || fields.pricing_fast_input.is_some()
+            || fields.pricing_fast_output.is_some();
+        Ok(fields.supports_fast.or(legacy.then_some(true)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(deserialize_optional(d)?.unwrap_or_default())
+    }
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map([("supports_fast", value)])
     }
 }
 
@@ -281,12 +310,9 @@ pub struct ProviderDef {
     /// missing name instead of a silent 401.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
-    /// Set when this provider's cost is prepaid via a flat subscription
-    /// (e.g. `"Max"` for Claude Max through cliproxy). Every model resolved
-    /// through it bills `$0` while still tracking the published list
-    /// price as a reference; see [`maki_providers::Model::subsidised_by`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subsidised_by: Option<String>,
+    #[doc(hidden)]
+    #[serde(default, rename = "subsidised_by", skip_serializing)]
+    pub legacy_subscription: IgnoredAny,
     /// Whether the endpoint expands `tool_reference` blocks into
     /// `defer_loading` definitions, so a deferred MCP tool loads without
     /// rewriting the cached tools prefix. Unset falls back to the built-in
@@ -319,7 +345,7 @@ pub struct ProvidersConfig {
 
 impl ProvidersConfig {
     /// Read and parse `providers.toml`. Hard-exits on parse errors so a typo
-    /// in a field name or pricing surfaces immediately instead of silently dropping
+    /// in a field name surfaces immediately instead of silently dropping
     /// every provider and starting maki with an empty registry.
     pub fn load() -> Self {
         Self::read().unwrap_or_else(|e| {
@@ -674,9 +700,6 @@ fn ignored_local_model_fields(slug: &str, models: &[ModelDef]) -> Vec<&'static s
     if any(|m| m.like.is_some()) {
         ignored.push("models.like");
     }
-    if any(|m| m.has_pricing() || m.has_fast_pricing()) {
-        ignored.push("models.pricing_*");
-    }
     ignored
 }
 
@@ -719,6 +742,7 @@ fn row_sets_ignored_builtin_field(row: &ModelDef) -> bool {
     let mut probe = row.clone();
     probe.context_window = None;
     probe.use_developer_message = false;
+    probe.supports_fast = false;
     !row_states_nothing(&probe)
 }
 
@@ -965,6 +989,24 @@ tier = "strong"
         assert!(msg.contains("tier"), "expected field hint, got: {msg}");
     }
 
+    #[test_case("supports_fast = true", true ; "explicit")]
+    #[test_case("pricing_fast_input = 0", true ; "legacy_input")]
+    #[test_case("pricing_fast_output = 0", true ; "legacy_output")]
+    #[test_case("pricing.fast = { input = 1, output = 2 }", true ; "legacy_tier")]
+    #[test_case("pricing_input = 1\npricing_output = 2\npricing_cache_read = 3\npricing_cache_write = 4", false ; "legacy_standard_only")]
+    fn fast_support_survives_config_migration(fields: &str, expected: bool) {
+        let source = format!("subsidised_by = 'Max'\n[[models]]\nid = 'm'\n{fields}");
+        let provider: ProviderDef = toml::from_str(&source).unwrap();
+        assert_eq!(provider.models[0].supports_fast, expected);
+        let saved = toml::to_string(&provider).unwrap();
+        assert!(!saved.contains("pricing"));
+        assert!(!saved.contains("subsidised_by"));
+        assert_eq!(
+            toml::from_str::<ProviderDef>(&saved).unwrap().models,
+            provider.models
+        );
+    }
+
     #[test_case("[litellm]\nprotocol = \"openai\"\ndrop_params = true\n", "drop_params" ; "provider_key")]
     #[test_case("[litellm]\nprotocol = \"openai\"\n[[litellm.models]]\nid = \"m\"\ncontext_windw = 1\n", "context_windw" ; "model_key")]
     #[test_case("[aperture.overrides.zai]\nbsae = \"zai\"\n", "bsae" ; "override_provider_key")]
@@ -1089,20 +1131,19 @@ tier = "strong"
     }
 
     const THINKING_MODEL: &str = r#"models = [{ id = "qwen", thinking_fields = { high = { reasoning_effort = "xhigh" } } }]"#;
-    const RICH_MODEL: &str = r#"models = [{ id = "qwen", context_window = 131072, supports_vision = true, pricing_input = 1.0 }]"#;
+    const RICH_MODEL: &str = r#"models = [{ id = "qwen", context_window = 131072, supports_vision = true, supports_fast = true }]"#;
     const WINDOW_MODEL: &str = r#"models = [{ id = "qwen", context_window = 131072 }]"#;
 
-    /// A local slug reads the thinking keys and nothing else, so the half it
-    /// drops still has to say so: exempting the whole table would leave a user
-    /// wondering why their `context_window` never took.
+    /// Local slugs read only part of a model row. Warn about the remaining keys.
     #[test_case("ollama", THINKING_MODEL, Vec::new() ; "local_slug_reads_thinking_keys")]
     #[test_case("responses", THINKING_MODEL, Vec::new() ; "responses_slug_reads_thinking_keys")]
     #[test_case("responses", WINDOW_MODEL, Vec::new() ; "responses_slug_reads_context_window")]
     #[test_case("responses", r#"models = [{ id = "m", use_developer_message = true }]"#, Vec::new() ; "responses_reads_developer_message")]
+    #[test_case("anthropic", r#"models = [{ id = "m", supports_fast = true }]"#, Vec::new() ; "builtin_reads_fast_support")]
     #[test_case("anthropic", THINKING_MODEL, vec!["models"] ; "other_builtins_keep_their_catalog")]
     #[test_case("anthropic", WINDOW_MODEL, Vec::new() ; "builtin_reads_a_context_row")]
     #[test_case("ollama", WINDOW_MODEL, vec!["models.context_window"] ; "local_slug_drops_a_context_row")]
-    #[test_case("ollama", RICH_MODEL, vec!["models.context_window", "models.supports_vision", "models.pricing_*"] ; "local_slug_names_what_it_dropped")]
+    #[test_case("ollama", RICH_MODEL, vec!["models.context_window", "models.supports_vision"] ; "local_slug_names_what_it_dropped")]
     fn ignored_builtin_fields_on_declared_models(slug: &str, entry: &str, expected: Vec<&str>) {
         let def: ProviderDef = toml::from_str(entry).unwrap();
         assert_eq!(ignored_builtin_fields(slug, &def), expected);
@@ -1138,12 +1179,7 @@ tier = "strong"
             thinking_fields: Some(ThinkingFields::default()),
             use_developer_message: true,
             supports_vision: Some(true),
-            pricing_input: Some(1.0),
-            pricing_output: Some(1.0),
-            pricing_cache_write: Some(1.0),
-            pricing_cache_read: Some(1.0),
-            pricing_fast_input: Some(1.0),
-            pricing_fast_output: Some(1.0),
+            supports_fast: true,
             like: Some("deepseek/deepseek-chat".to_string()),
         };
         assert_eq!(
@@ -1154,7 +1190,6 @@ tier = "strong"
                 "models.supports_tool_examples",
                 "models.supports_vision",
                 "models.like",
-                "models.pricing_*",
             ]
         );
     }

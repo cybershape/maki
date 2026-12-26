@@ -10,7 +10,6 @@ pub(crate) mod manifest;
 pub mod model;
 pub mod model_registry;
 pub mod models_cache;
-pub mod pricing;
 pub mod provider;
 pub(crate) mod providers;
 pub mod retry;
@@ -26,12 +25,10 @@ pub(crate) mod types;
 pub use browser::open_url;
 pub use child_env::{shell_command, strip_provider_keys};
 pub use error::{AgentError, Overflow, RepetitionChannel};
-pub use maki_storage::sessions::add_cost;
 pub use model::{
-    FactSource, FactSources, FastPricing, FastSupport, Model, ModelEntry, ModelError, ModelFamily,
-    ModelInfo, ModelPricing, ThinkingOption, ThinkingSupport, TokenUsage, format_tokens,
+    FactSource, FactSources, FastSupport, Model, ModelEntry, ModelError, ModelFamily, ModelInfo,
+    ThinkingOption, ThinkingSupport, TokenUsage, format_tokens,
 };
-pub use pricing::{model_cost, settle_session};
 pub use providers::custom;
 pub use providers::plugin;
 pub use providers::responses::{

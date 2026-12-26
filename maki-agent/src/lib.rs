@@ -63,7 +63,7 @@ pub use maki_providers::{
     EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, TaskEnd, ThinkingConfig,
 };
 pub use types::{
-    AgentEvent, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason, Envelope, EventSender,
+    AgentEvent, BufWatch, BufferSnapshot, CallRecord, DoneReason, Envelope, EventSender,
     EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
     NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SessionEndReason,
     SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, SteerKind,

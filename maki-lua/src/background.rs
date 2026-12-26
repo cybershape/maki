@@ -266,7 +266,6 @@ pub(crate) struct BackgroundInfo {
     pub(crate) description: Option<String>,
     pub(crate) kind: Kind,
     pub(crate) started_at: u64,
-    pub(crate) cost: Option<f64>,
 }
 
 /// The one owner of a moved call's end, handed to dispatch as the call's
@@ -1062,7 +1061,6 @@ pub(crate) mod tests {
                 description: None,
                 kind: Kind::Agent,
                 started_at: 0,
-                cost: None,
             },
             session,
             task,

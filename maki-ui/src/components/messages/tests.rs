@@ -1422,7 +1422,7 @@ fn turn_stats_notice_renders_date_and_time_for_past_date() {
 #[test]
 fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
-    const USAGE: &str = "1.2k↑ 345↓ $0.010";
+    const USAGE: &str = "1.2k↑ 345↓";
 
     let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "task")]);
     panel.annotate_tool("t1", MODEL);

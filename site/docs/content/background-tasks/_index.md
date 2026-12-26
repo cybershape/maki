@@ -84,13 +84,13 @@ Other moved calls cannot prompt. A tool they call after the move is denied unles
 
 ### `/tasks`
 
-`/tasks` or `Ctrl+X` lists moved calls and subagents, with their running time and, for subagents, their cost. Set [`ui.show_cost = false`](/docs/configuration/) to hide the cost. A moved `batch` lists each of its calls as a task of its own:
+`/tasks` or `Ctrl+X` lists moved calls and subagents, with their running time. A moved `batch` lists each of its calls as a task of its own:
 
 ```
   Running
   ⠹ Start the dev server                    30s · bash
   Finished
-  ✓ Review the diff                23s · $0.004 · task
+  ✓ Review the diff                         23s · task
 ```
 
 | Key | Effect |

@@ -35,7 +35,6 @@
           "context_window": 1000000,
           "id": "mistral-large-4",
           "max_output_tokens": null,
-          "pricing": null,
           "supports_thinking": true,
           "supports_vision": true,
           "tier": null
@@ -44,7 +43,6 @@
           "context_window": 262144,
           "id": "mistral-medium-latest",
           "max_output_tokens": null,
-          "pricing": null,
           "supports_thinking": true,
           "supports_vision": true,
           "tier": null
@@ -53,7 +51,6 @@
           "context_window": 32768,
           "id": "mistral-small-latest",
           "max_output_tokens": null,
-          "pricing": null,
           "supports_thinking": null,
           "supports_vision": true,
           "tier": null

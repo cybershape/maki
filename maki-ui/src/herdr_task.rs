@@ -115,11 +115,9 @@ impl Pane {
             frame.render_widget(Line::styled(self.chat.name.as_str(), t.panel_title), area);
             return;
         };
-        let [title_area, meter_area] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(meter_width as u16),
-        ])
-        .areas(area);
+        let [title_area, meter_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(meter_width as u16)])
+                .areas(area);
         let title_text = truncate_to_width(self.chat.name.as_str(), usize::from(title_area.width));
         frame.render_widget(Line::styled(title_text, t.panel_title), title_area);
         frame.render_widget(Line::from(meter_spans), meter_area);
@@ -494,9 +492,9 @@ mod tests {
         AgentEvent, AgentMode, EndReason, Envelope, TurnCompleteEvent, TurnTiming,
         permissions::{PermissionAnswer, TaggedAnswer},
     };
-    use maki_providers::{Message, TokenUsage};
     use maki_config::{ToolKey, UiConfig};
     use maki_lua::EventHandle;
+    use maki_providers::{Message, TokenUsage};
     use maki_storage::id::MakiId;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -659,7 +657,10 @@ mod tests {
         pane.context_window = INITIAL_WINDOW;
 
         let initial = render_width(&mut pane, &config, 100);
-        assert!(initial.contains("[░░░░░░░░░░] 0/450.0K (0.0%)"), "{initial:?}");
+        assert!(
+            initial.contains("[░░░░░░░░░░] 0/450.0K (0.0%)"),
+            "{initial:?}"
+        );
 
         pane.event(TaskTerminalEvent::Agent(Box::new(Envelope {
             run_id: 1,
@@ -668,8 +669,6 @@ mod tests {
                 message: Message::user(String::new()),
                 usage: TokenUsage::default(),
                 model: "proxy/group/gpt-astra".into(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: Some(TURN_SIZE),
                 context_window: INITIAL_WINDOW,
                 timing: TurnTiming::default(),

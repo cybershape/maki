@@ -571,7 +571,7 @@ Pay particular attention to the following potential conflicts and integration re
 
 - **Affected files**: `maki-ui/`, `maki-config/`
 - **Key changes**:
-  - `show_cost`: Set `show_cost = false` in the configuration to hide pricing and billing information from the status bar, usage statistics popup, and model picker.
+  - Token usage and cache statistics remain available. The fork omits monetary budgets, pricing, and cost displays. Fast mode uses `supports_fast` independently of pricing.
   - `prefer_model_name`: Prefer friendly model names (such as "GPT-6.1 Sol") over raw slugs in the status bar and model picker.
   - Context usage progress bar: Visualize the current session's context window usage in the status bar, for example, `[████░░░░░░] 40.0%/1.0M`.
   - Adaptive space for long notifications: Prioritize displaying the full flash notification in the status bar, automatically shrinking or hiding the persistent path and model displays when necessary.

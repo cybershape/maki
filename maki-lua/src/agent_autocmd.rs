@@ -78,8 +78,6 @@ pub enum HostEvent<'a> {
     TurnEnd {
         reason: &'static str,
         usage: &'a TokenUsage,
-        cost: Option<f64>,
-        list_cost: Option<f64>,
         context_size: u32,
         context_window: u32,
         num_turns: u32,
@@ -236,8 +234,6 @@ impl HostEventKind {
                 &[
                     "reason",
                     "usage",
-                    "cost",
-                    "list_cost",
                     "context_size",
                     "context_window",
                     "num_turns",
@@ -355,8 +351,6 @@ pub fn host_event_for<'a>(
         AgentEvent::Done {
             reason,
             usage,
-            cost,
-            list_cost,
             context_size,
             context_window,
             num_turns,
@@ -365,8 +359,6 @@ pub fn host_event_for<'a>(
             Some(HostEvent::TurnEnd {
                 reason: turn_end_reason(*reason)?,
                 usage,
-                cost: *cost,
-                list_cost: *list_cost,
                 context_size: *context_size,
                 context_window: *context_window,
                 num_turns: *num_turns,
@@ -384,7 +376,6 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
         DoneReason::EndTurn => "finished",
         DoneReason::MaxTokens => "max_tokens",
         DoneReason::MaxTurns => "max_turns",
-        DoneReason::MaxBudget => "max_budget",
         DoneReason::Cancelled => "cancelled",
         DoneReason::Dropped => "dropped",
         DoneReason::Compact => return None,
@@ -436,8 +427,6 @@ mod tests {
                 output: 500,
                 ..Default::default()
             },
-            cost: Some(0.05),
-            list_cost: Some(0.25),
             context_size: 12_000,
             context_window: 200_000,
             num_turns: 4,
@@ -450,8 +439,6 @@ mod tests {
             message,
             usage: TokenUsage::default(),
             model: "m".into(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size,
             context_window: 200_000,
             timing: maki_agent::TurnTiming::default(),
@@ -527,7 +514,6 @@ mod tests {
     #[test_case(DoneReason::EndTurn, Some("finished") ; "finished")]
     #[test_case(DoneReason::MaxTokens, Some("max_tokens") ; "max_tokens")]
     #[test_case(DoneReason::MaxTurns, Some("max_turns") ; "max_turns")]
-    #[test_case(DoneReason::MaxBudget, Some("max_budget") ; "max_budget")]
     #[test_case(DoneReason::Cancelled, Some("cancelled") ; "cancelled")]
     #[test_case(DoneReason::Dropped, Some("dropped") ; "dropped")]
     fn done_maps_to_a_turn_end_reason(reason: DoneReason, expected: Option<&str>) {
@@ -563,14 +549,10 @@ mod tests {
         }
     }
 
-    /// A budget watchdog reads the whole bill off this one payload, so the keys
-    /// it charges against have to survive refactors.
     #[test]
     fn turn_end_carries_the_turn_totals() {
         let (_, data) = fired(&done(DoneReason::EndTurn)).unwrap();
         assert_eq!(data["usage"]["input_tokens"], 1_000);
-        assert_eq!(data["cost"], 0.05);
-        assert_eq!(data["list_cost"], 0.25);
         assert_eq!(data["context_size"], 12_000);
         assert_eq!(data["context_window"], 200_000);
         assert_eq!(data["num_turns"], 4);
@@ -642,8 +624,6 @@ mod tests {
             HostEventKind::TurnEnd => HostEvent::TurnEnd {
                 reason: SAMPLE_TEXT,
                 usage: Box::leak(Box::default()),
-                cost: Some(0.0),
-                list_cost: Some(0.0),
                 context_size: 0,
                 context_window: 0,
                 num_turns: 0,

@@ -307,10 +307,6 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             json,
         }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            // Pricing resolves each session's model against the registry, so
-            // plugin providers and the catalog must load first, as in `maki
-            // models`.
-            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
             usage::run(
                 usage::Options {
                     period: by,

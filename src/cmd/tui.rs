@@ -109,7 +109,6 @@ fn load_config(
     if let Some(max_width) = cli.max_width {
         config.ui.max_width = Some(max_width);
     }
-    config.agent.max_budget_usd = cli.max_budget_usd;
     config.validate()?;
     install_context_ceiling(config.context_window);
     Ok(config)

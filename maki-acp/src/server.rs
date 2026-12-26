@@ -3,7 +3,7 @@ use std::fmt::Display;
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,16 +33,15 @@ use maki_agent::tools::{
 };
 use maki_agent::types::AgentEvent;
 use maki_agent::{
-    AgentInput, AgentMode, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
-    InputSource, McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker, SessionEndReason,
-    SessionEvents,
+    AgentInput, AgentMode, Envelope, HostPrompt, ImageMediaType, ImageSource, InputSource,
+    McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker, SessionEndReason, SessionEvents,
 };
 use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, SessionDefaults, TrustConfig};
+use maki_providers::ThinkingConfig;
 use maki_providers::model::Model;
 use maki_providers::models_cache::{cached_model_specs, fetch_all_models_cached};
 use maki_providers::provider::available_model_specs;
-use maki_providers::{ThinkingConfig, settle_session};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking};
@@ -64,10 +63,6 @@ use crate::{AcpParams, ProjectStack, elicitation, methods, permissions, translat
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const FIRST_RUN_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Turns already recorded were priced when they ran. `always_fast` is a live
-/// config value, so reading it here would reprice history the user paid for at
-/// standard rates. New turns still honour it.
-const RESTORED_FAST: bool = false;
 /// From JSON-RPC's range for application errors. A session another maki holds
 /// is not an internal error (`-32603`), nothing broke here, and the message
 /// already says which session and why.
@@ -101,13 +96,7 @@ enum Ask {
 
 type PendingState = Arc<Mutex<Pending>>;
 
-#[derive(Debug, Default, Clone)]
-struct SessionUsage {
-    used: u64,
-    cost: Option<f64>,
-}
-
-type SharedUsage = Arc<Mutex<SessionUsage>>;
+type SharedUsage = Arc<AtomicU64>;
 
 /// Keyed by the id the client names the session with.
 type Sessions = HashMap<SessionId, SessionState>;
@@ -343,14 +332,11 @@ fn refresh_models(srv: &mut Server, batch: Vec<String>) {
         let options = match Model::from_spec(&session.current_model) {
             Ok(model) => {
                 let _ = session.handle.model_tx.send(model.clone());
-                let (used, cost) = {
-                    let u = session.usage.lock().unwrap();
-                    (u.used, u.cost)
-                };
+                let used = session.usage.load(Ordering::Relaxed);
                 session_update(
                     &srv.out_tx,
                     sid,
-                    translate::gauge_usage_update(used, u64::from(model.context_window), cost),
+                    translate::gauge_usage_update(used, u64::from(model.context_window)),
                 );
                 methods::session_config_options(&model, &srv.model_specs, session.current_thinking)
             }
@@ -526,7 +512,7 @@ fn answer_open(srv: &mut Server, id: RequestId, opened: Result<Opened, AcpError>
             session_update(
                 &srv.out_tx,
                 &sid,
-                translate::gauge_usage_update(0, u64::from(model.context_window), None),
+                translate::gauge_usage_update(0, u64::from(model.context_window)),
             );
             advertise_commands(srv, &sid);
         }
@@ -615,7 +601,6 @@ async fn new_session(
         mcp,
         project_config,
         0,
-        None,
         current_thinking,
         Vec::new(),
     )
@@ -658,21 +643,9 @@ async fn load_session(
     let home = maki_storage::paths::home();
     let replay_cwd = recorded_cwd(&restored).unwrap_or(&req.cwd);
     let replay = translate::replay_history(restored.messages(), replay_cwd, home.as_deref());
-    // Priced against the model the session recorded, not the one selected now
-    // (which may cost 10x more or less). Later turns add their own exact cost.
     let recorded_model = Model::from_spec_or_warm_catalog(&restored.model)
         .await
         .unwrap_or_else(|_| srv.stack.model.clone());
-    // Settling writes today's estimate into entries that never recorded a cost.
-    // The run saves this session back, so we settle a copy and keep that
-    // estimate off disk.
-    let mut by_model = restored.usage_by_model().clone();
-    let restored_cost = settle_session(
-        &restored.token_usage,
-        &mut by_model,
-        &recorded_model,
-        RESTORED_FAST,
-    );
     let used = if restored.meta.context_size > 0 {
         u64::from(restored.meta.context_size)
     } else {
@@ -692,7 +665,6 @@ async fn load_session(
         mcp,
         project_config,
         used,
-        restored_cost,
         current_thinking,
         replay,
     )
@@ -700,11 +672,7 @@ async fn load_session(
     session_update(
         &srv.out_tx,
         &sid,
-        translate::gauge_usage_update(
-            used,
-            u64::from(recorded_model.context_window),
-            restored_cost,
-        ),
+        translate::gauge_usage_update(used, u64::from(recorded_model.context_window)),
     );
     #[cfg(feature = "otel")]
     maki_otel::emit::session_started(maki_otel::emit::START_RESUME, Some(sid.0.as_ref()));
@@ -810,7 +778,6 @@ async fn start_session(
     mcp: Option<McpHandle>,
     project_config: ProjectConfig,
     initial_used: u64,
-    initial_cost: Option<f64>,
     current_thinking: ThinkingConfig,
     replay: Vec<SessionUpdate>,
 ) -> SessionId {
@@ -872,10 +839,7 @@ async fn start_session(
     for update in replay {
         session_update(&srv.out_tx, &sid, update);
     }
-    let usage = Arc::new(Mutex::new(SessionUsage {
-        used: initial_used,
-        cost: initial_cost,
-    }));
+    let usage = Arc::new(AtomicU64::new(initial_used));
     let pump = start_event_pump(
         events,
         sid.clone(),
@@ -884,7 +848,6 @@ async fn start_session(
         cwd,
         maki_storage::paths::home(),
         project_trusted,
-        initial_cost,
         Arc::clone(&usage),
     );
     let state = SessionState {
@@ -1121,7 +1084,7 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
             hook(id, reason).await;
         }
         // Only after the hook, which stops the background work the task may
-        // still wait on, so the track this drops saves the full bill.
+        // still wait on, so the session saves the final token counts.
         handle.task.abort();
         let _ = handle.task.await;
         if let Some(mcp) = mcp {
@@ -1312,14 +1275,11 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
         session.current_model = spec.clone();
 
         let sid = client_id(&session.handle.session_id);
-        let (used, cost) = {
-            let u = session.usage.lock().unwrap();
-            (u.used, u.cost)
-        };
+        let used = session.usage.load(Ordering::Relaxed);
         session_update(
             &srv.out_tx,
             &sid,
-            translate::gauge_usage_update(used, u64::from(model.context_window), cost),
+            translate::gauge_usage_update(used, u64::from(model.context_window)),
         );
 
         let options =
@@ -1499,11 +1459,9 @@ fn start_event_pump(
     cwd: PathBuf,
     home: Option<PathBuf>,
     project_trusted: bool,
-    initial_cost: Option<f64>,
     usage: SharedUsage,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut cost = CostTally::starting_at(initial_cost);
         // A permission request only carries scopes, which are matching keys and
         // not always paths, so the file context a client needs has to come from
         // the tool call that asked for permission. Kept for the turn, like
@@ -1514,21 +1472,14 @@ fn start_event_pump(
 
         while let Some(envelope) = events.next().await {
             let origin = runs.observe(&envelope);
-            // A plugin's compaction answers no prompt and the client never
-            // asked for it, so only its bill and its failure show. A run that
-            // never announced itself is the session failing to start, which
-            // answers whatever the client asked.
+            // A plugin's compaction answers no prompt. Only failures show.
+            // A run that never announced itself is the session failing to
+            // start, which answers whatever the client asked.
             let requested = matches!(origin, Some(RunOrigin::Requested));
             let answers_prompt = origin.is_none_or(|origin| origin.input().is_some());
             let Envelope {
                 event, subagent, ..
             } = envelope;
-            // A subagent's turn spends session money even though its events
-            // stay out of the transcript.
-            if let AgentEvent::TurnComplete(tc) = &event {
-                cost.turn(tc.cost);
-            }
-
             if subagent.is_none()
                 && matches!(
                     event,
@@ -1614,25 +1565,11 @@ fn start_event_pump(
                     continue;
                 }
                 _ if subagent.is_some() => continue,
-                AgentEvent::Error {
-                    message,
-                    auth,
-                    totals,
-                } => {
+                AgentEvent::Error { message, auth, .. } => {
                     // A turn that dies on a provider 500 never reaches `Done`,
                     // and the pump lives as long as the session, so without this the
                     // whole file a `write` was carrying stays pinned forever.
                     tool_inputs.clear();
-                    cost.settle(totals.cost);
-                    {
-                        // The ledger moved, so the snapshot a later config
-                        // refresh reads must follow it or it re-emits the
-                        // pre-error cost. `used` stays: a failed turn commits
-                        // no new context, and `totals` only carries the whole
-                        // run's cumulative tokens, not the live context size.
-                        let mut u = usage.lock().unwrap();
-                        u.cost = cost.total();
-                    }
                     if answers_prompt {
                         if let Some(id) = finish_turn(&pending) {
                             let mut error = if auth {
@@ -1655,17 +1592,10 @@ fn start_event_pump(
                 AgentEvent::Done {
                     context_size,
                     reason,
-                    cost: ledger,
                     ..
                 } => {
-                    cost.settle(ledger);
-                    let cost_total = cost.total();
                     tool_inputs.clear();
-                    {
-                        let mut u = usage.lock().unwrap();
-                        u.used = u64::from(context_size);
-                        u.cost = cost_total;
-                    }
+                    usage.store(u64::from(context_size), Ordering::Relaxed);
                     if answers_prompt && let Some(id) = finish_turn(&pending) {
                         let resp = PromptResponse::new(translate::map_done_reason(reason));
                         send(
@@ -1700,30 +1630,17 @@ fn start_event_pump(
                     translate::tool_done(&event, &cwd, home.as_deref())
                 }
                 AgentEvent::TurnComplete(event) => {
-                    let cost_total = cost.total();
-                    let used = event
-                        .context_size
-                        .map_or_else(|| event.usage.context_tokens(), u64::from);
-                    {
-                        let mut u = usage.lock().unwrap();
-                        u.used = used;
-                        u.cost = cost_total;
-                    }
-                    translate::usage_update(&event, cost_total)
+                    usage.store(translate::context_used(&event), Ordering::Relaxed);
+                    translate::usage_update(&event)
                 }
                 AgentEvent::CompactionDone {
                     context_size_after,
                     context_window,
                     ..
                 } => {
-                    let cost_total = cost.total();
                     let used = u64::from(context_size_after);
-                    {
-                        let mut u = usage.lock().unwrap();
-                        u.used = used;
-                        u.cost = cost_total;
-                    }
-                    translate::gauge_usage_update(used, u64::from(context_window), cost_total)
+                    usage.store(used, Ordering::Relaxed);
+                    translate::gauge_usage_update(used, u64::from(context_window))
                 }
                 AgentEvent::ObservationLine { text, .. } => {
                     translate::notice(&MakiId::generate().to_string(), &text)
@@ -1827,11 +1744,6 @@ mod tests {
     const OFFLINE_SPEC: &str = "responses/gpt-5";
     const SELECTED_SPEC: &str = "responses/gpt-5.6-sol";
     const FAILED_LOAD_KEEPS_SESSION: &str = "a load that failed must not close the running session";
-    /// Neither resolves in the price tables, so nothing can re-price a restored
-    /// session back onto the recorded number by luck.
-    const RETIRED_SPEC: &str = "retired-vendor/retired-model-9000";
-    const RETIRED_MODEL_ID: &str = "retired-model-9000";
-    const RECORDED_COST: f64 = 1.25;
     /// Generous on purpose: the work under test is a few file reads, so any
     /// wait near this long is the deadlock and not a slow machine.
     const STDIN_DEADLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2320,9 +2232,7 @@ mod tests {
     const CHILD_NOTICE_LINE: &str = "a child's own notice";
     const HOST_NOTICE: &str = "the prompt changed, so the cache starts over";
     const PROMPT_ID: i64 = 7;
-    const SUBAGENT_COST: f64 = 0.25;
-    const TURN_COST: f64 = 0.5;
-    const LEDGER_COST: f64 = 0.75;
+    const TURN_CONTEXT_SIZE: u32 = 1_000;
     const CONTEXT_WINDOW: u32 = 200_000;
     const PARENT_TOOL_USE_ID: &str = "toolu_1";
     /// A string id no ask can ever carry, since ours are minted as numbers.
@@ -2339,10 +2249,9 @@ mod tests {
     /// mints unique ids now, but a provider can still repeat one, and the pump
     /// has to keep the runs apart either way.
     const COLLIDING_TOOL_USE_ID: &str = "maki_unnamed_0";
-    /// These cover cost and transcript plumbing, not the trust-scoped wording
-    /// of permission options.
+    /// These cover the transcript, not the trust-scoped wording of permission options.
     const PUMP_TRUSTED: bool = true;
-    async fn run_pump(srv: &Server, initial_cost: Option<f64>, feed: impl FnOnce(&EventSender)) {
+    async fn run_pump(srv: &Server, feed: impl FnOnce(&EventSender)) {
         let session = only_session(srv);
         let (guard, events) = maki_agent::event_stream();
         let pump = start_event_pump(
@@ -2353,7 +2262,6 @@ mod tests {
             PathBuf::from(PUMP_CWD),
             None,
             PUMP_TRUSTED,
-            initial_cost,
             Arc::clone(&session.usage),
         );
         let sender = guard.sender(0);
@@ -2362,14 +2270,12 @@ mod tests {
         pump.await.unwrap();
     }
 
-    fn turn_complete(cost: f64) -> Box<TurnCompleteEvent> {
+    fn turn_complete() -> Box<TurnCompleteEvent> {
         Box::new(TurnCompleteEvent {
             message: Message::user(String::new()),
             usage: TokenUsage::default(),
             model: SELECTED_SPEC.to_owned(),
-            cost: Some(cost),
-            subsidised_list_cost: None,
-            context_size: None,
+            context_size: Some(TURN_CONTEXT_SIZE),
             context_window: CONTEXT_WINDOW,
             timing: Default::default(),
         })
@@ -2392,8 +2298,6 @@ mod tests {
     fn done_event() -> AgentEvent {
         AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: CONTEXT_WINDOW,
             num_turns: 1,
@@ -2429,7 +2333,7 @@ mod tests {
     async fn concurrent_subagent_permissions(cancel: bool) {
         let (srv, mut main_rx, mut out_rx) = test_server();
         let children = [unbounded_channel(), unbounded_channel()];
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             for ((answer_tx, _), child_id) in children.iter().zip(CHILD_TOOL_USE_IDS) {
                 let info = subagent(Some(answer_tx.clone()));
                 for event in [
@@ -2513,7 +2417,7 @@ mod tests {
     #[tokio::test]
     async fn a_subagent_permission_without_an_answer_channel_is_never_asked() {
         let (srv, main_rx, out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send_envelope(Envelope {
                     event: permission_request(CHILD_TOOL_USE_IDS[0]),
@@ -2596,7 +2500,7 @@ mod tests {
             "session/cancel",
             &cancel_notification(&only_sid(&srv)),
         );
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender.send(permission_request(PARENT_TOOL_USE_ID)).unwrap();
         })
         .await;
@@ -2664,7 +2568,7 @@ mod tests {
     async fn event_pump_delivers_everything_queued_before_the_close() {
         let (srv, .., mut out_rx) = test_server();
         pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(AgentEvent::TextDelta {
                     text: QUEUED_TEXT.to_owned(),
@@ -2686,8 +2590,7 @@ mod tests {
     }
 
     /// A plugin's compaction answers no prompt: the client's prompt stays
-    /// pending through it and its summary never streams, but it bills the
-    /// session and its failure arrives as a notice card.
+    /// pending through it, its summary never streams and failures arrive as notices.
     #[test_case(false ; "landed")]
     #[test_case(true ; "failed")]
     #[tokio::test]
@@ -2696,28 +2599,22 @@ mod tests {
         const PROMPT_INPUT: InputId = 1;
         let (srv, .., mut out_rx) = test_server();
         pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        let ledger = RunTotals {
-            cost: Some(LEDGER_COST),
-            ..RunTotals::default()
-        };
         let ending = if failed {
             AgentEvent::Error {
                 message: TURN_ERROR.to_owned(),
                 auth: false,
-                totals: ledger,
+                totals: RunTotals::default(),
             }
         } else {
             AgentEvent::Done {
-                usage: ledger.usage,
-                cost: ledger.cost,
-                list_cost: None,
+                usage: TokenUsage::default(),
                 context_size: 0,
                 context_window: CONTEXT_WINDOW,
                 num_turns: 1,
                 reason: DoneReason::Compact,
             }
         };
-        run_pump(&srv, Some(RECORDED_COST), |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(AgentEvent::RunStarted {
                     origin: RunOrigin::Requested,
@@ -2729,7 +2626,7 @@ mod tests {
                 })
                 .unwrap();
             sender
-                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
+                .send(AgentEvent::TurnComplete(turn_complete()))
                 .unwrap();
             sender.send(ending).unwrap();
             let prompt_run = sender.with_run_id(PROMPT_RUN);
@@ -2742,7 +2639,7 @@ mod tests {
                 })
                 .unwrap();
             prompt_run
-                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
+                .send(AgentEvent::TurnComplete(turn_complete()))
                 .unwrap();
             prompt_run.send(done_event()).unwrap();
         })
@@ -2754,11 +2651,7 @@ mod tests {
             assert_eq!(card["params"]["update"]["title"], TURN_ERROR);
         }
         let usage = wire.next().expect("the prompt's turn reports");
-        assert_eq!(
-            usage["params"]["update"]["cost"]["amount"].as_f64(),
-            Some(RECORDED_COST + LEDGER_COST + TURN_COST),
-            "the compaction bills the session"
-        );
+        assert_eq!(usage["params"]["update"]["used"], TURN_CONTEXT_SIZE);
         let answer = wire.next().expect("the prompt is answered");
         assert_eq!(answer["id"], PROMPT_ID);
         assert!(wire.next().is_none(), "the compaction streamed nothing");
@@ -2772,7 +2665,7 @@ mod tests {
     async fn an_unprompted_run_reports_its_failure_as_a_notice(origin: RunOrigin) {
         let (srv, .., mut out_rx) = test_server();
         pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender.send(AgentEvent::RunStarted { origin }).unwrap();
             sender
                 .send(AgentEvent::Error {
@@ -2798,7 +2691,7 @@ mod tests {
     async fn an_accepted_notice_reaches_the_client_in_stream_order() {
         let (srv, .., mut out_rx) = test_server();
         pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(AgentEvent::ObservationLine {
                     text: NOTICE_LINE.to_owned(),
@@ -2866,7 +2759,7 @@ mod tests {
             id: id.to_owned(),
             name: PERMISSION_TOOL.to_owned(),
         };
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender.send(tool_pending(PARENT_TOOL_USE_ID)).unwrap();
             sender.send(write_tool_start(PARENT_TOOL_USE_ID)).unwrap();
             sender.send(tool_pending(COLLIDING_TOOL_USE_ID)).unwrap();
@@ -2936,7 +2829,7 @@ mod tests {
     async fn a_failed_turn_answers_the_prompt_with_its_error_kind(auth: bool, expected: AcpError) {
         let (srv, .., mut out_rx) = test_server();
         pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(AgentEvent::Error {
                     message: TURN_ERROR.to_owned(),
@@ -2967,7 +2860,7 @@ mod tests {
         keeps_input: bool,
     ) {
         let (srv, .., mut out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender.send(write_tool_start(PARENT_TOOL_USE_ID)).unwrap();
             if let Some(event) = terminal {
                 sender.send(event).unwrap();
@@ -2992,7 +2885,7 @@ mod tests {
     async fn a_subagent_permission_ignores_a_colliding_cached_input() {
         let (srv, .., mut out_rx) = test_server();
         let (answer_tx, _answer_rx) = unbounded_channel();
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(write_tool_start(COLLIDING_TOOL_USE_ID))
                 .unwrap();
@@ -3023,7 +2916,7 @@ mod tests {
     #[tokio::test]
     async fn permission_title_carries_the_escalation_reason(reason: Option<&str>, title: &str) {
         let (srv, .., mut out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send(AgentEvent::PermissionRequest {
                     id: PARENT_TOOL_USE_ID.to_owned(),
@@ -3042,21 +2935,19 @@ mod tests {
         assert_eq!(request["params"]["toolCall"]["title"], title);
     }
 
-    /// A resumed session opens with a bill, and subagent turns spend against it
-    /// even though their events never enter the transcript.
     #[tokio::test]
-    async fn event_pump_folds_restored_and_subagent_cost_into_the_usage_update() {
+    async fn event_pump_reports_only_the_main_turn_context() {
         let (srv, .., mut out_rx) = test_server();
-        run_pump(&srv, Some(RECORDED_COST), |sender| {
+        run_pump(&srv, |sender| {
             sender
                 .send_envelope(Envelope {
-                    event: AgentEvent::TurnComplete(turn_complete(SUBAGENT_COST)),
+                    event: AgentEvent::TurnComplete(turn_complete()),
                     subagent: Some(subagent(None)),
                     run_id: 0,
                 })
                 .unwrap();
             sender
-                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
+                .send(AgentEvent::TurnComplete(turn_complete()))
                 .unwrap();
         })
         .await;
@@ -3064,60 +2955,11 @@ mod tests {
         let usage = out_rx.try_recv().expect("the session's own turn reports");
         let update = &usage["params"]["update"];
         assert_eq!(update["sessionUpdate"], "usage_update");
-        assert_eq!(
-            update["cost"]["amount"].as_f64(),
-            Some(RECORDED_COST + SUBAGENT_COST + TURN_COST)
-        );
+        assert_eq!(update["used"], TURN_CONTEXT_SIZE);
+        assert_eq!(update["size"], CONTEXT_WINDOW);
         assert!(
             out_rx.is_empty(),
-            "the subagent turn pays but stays out of the transcript"
-        );
-    }
-
-    /// A run's `Done` or `Error` carries its ledger, which also bills
-    /// compaction and moved work, so it replaces what the run's turns added
-    /// up to.
-    #[test_case(false ; "a_finished_run")]
-    #[test_case(true ; "a_failed_run")]
-    #[tokio::test]
-    async fn event_pump_settles_a_run_on_its_ledger(failed: bool) {
-        let (srv, .., mut out_rx) = test_server();
-        let ledger = RunTotals {
-            cost: Some(LEDGER_COST),
-            ..RunTotals::default()
-        };
-        let ending = if failed {
-            AgentEvent::Error {
-                message: TURN_ERROR.to_owned(),
-                auth: false,
-                totals: ledger,
-            }
-        } else {
-            AgentEvent::Done {
-                usage: ledger.usage,
-                cost: ledger.cost,
-                list_cost: None,
-                context_size: 0,
-                context_window: CONTEXT_WINDOW,
-                num_turns: 1,
-                reason: DoneReason::EndTurn,
-            }
-        };
-        run_pump(&srv, Some(RECORDED_COST), |sender| {
-            sender
-                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
-                .unwrap();
-            sender.send(ending).unwrap();
-            sender
-                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
-                .unwrap();
-        })
-        .await;
-
-        let last = drain(&mut out_rx).pop().expect("the next turn reports");
-        assert_eq!(
-            last["params"]["update"]["cost"]["amount"].as_f64(),
-            Some(RECORDED_COST + LEDGER_COST + TURN_COST)
+            "the subagent stays out of the transcript"
         );
     }
 
@@ -3497,7 +3339,6 @@ mod tests {
             PathBuf::from(PUMP_CWD),
             None,
             PUMP_TRUSTED,
-            None,
             Arc::clone(&srv.sessions[&sid].usage),
         );
         srv.sessions.get_mut(&sid).expect(SESSION_INSTALLED).pump = AbortOnDropHandle::new(pump);
@@ -3982,22 +3823,16 @@ mod tests {
 
         maki_providers::model_registry::set_known_models(
             slug,
-            vec![maki_providers::model::ModelInfo {
-                id: model_id.to_string(),
-                name: None,
+            vec![ModelInfo {
                 context_window: Some(500000),
                 max_output_tokens: Some(500000),
-                pricing: None,
                 supports_thinking: Some(true),
                 supports_vision: Some(true),
-                supports_audio: None,
-                provider_info: None,
-                extra: None,
                 effort: Some(maki_providers::model::ModelEffort {
                     supported: vec![maki_providers::Effort::Low, maki_providers::Effort::High],
                     send_off: Some(false),
                 }),
-                supports_fast: None,
+                ..ModelInfo::id_only(model_id.to_string())
             }],
         );
 
@@ -4168,11 +4003,13 @@ mod tests {
         let mut session: Session<Message, TokenUsage, maki_agent::ToolOutput> =
             Session::new("anthropic/test-model", "/project");
         session.replace_messages(messages.clone());
-        session.token_usage = TokenUsage {
+        let usage = StoredTokenUsage {
             input: 1_000,
             output: 200,
             ..Default::default()
         };
+        session.token_usage = usage.into();
+        session.add_model_usage("test-model", usage);
         session
             .save(&SessionClaim::acquire(session.id, &dir).unwrap(), &dir)
             .unwrap();
@@ -4186,51 +4023,7 @@ mod tests {
         );
         assert_eq!(recorded_cwd(&restored), Some(Path::new("/project")));
         assert_eq!(restored.token_usage, session.token_usage);
-    }
-
-    /// Resuming must bill what the session actually paid. If the per-model
-    /// breakdown came back empty or lost its recorded costs, ACP would re-price
-    /// the restored total against today's table and disagree with the TUI.
-    #[tokio::test]
-    async fn load_history_prices_a_resumed_session_at_what_it_paid() {
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let mut session: Session<Message, TokenUsage, maki_agent::ToolOutput> =
-            Session::new(RETIRED_SPEC, "/project");
-        session.token_usage = TokenUsage {
-            input: 1_000_000,
-            output: 200_000,
-            ..Default::default()
-        };
-        session.add_model_usage(
-            RETIRED_MODEL_ID,
-            StoredTokenUsage {
-                input: 1_000_000,
-                output: 200_000,
-                cost: Some(RECORDED_COST),
-                ..Default::default()
-            },
-        );
-        session
-            .save(&SessionClaim::acquire(session.id, &dir).unwrap(), &dir)
-            .unwrap();
-
-        let restored = claim_history(&dir, session.id).await.unwrap().0;
-        let mut by_model = restored.usage_by_model().clone();
-        assert_eq!(
-            by_model[RETIRED_MODEL_ID].cost,
-            Some(RECORDED_COST),
-            "the per-model breakdown survives the file"
-        );
-
-        // Mirrors `load_session`: the recorded spec no longer parses, so the
-        // selected model stands in, and that must not change the bill.
-        let recorded_model = Model::from_spec(&restored.model)
-            .unwrap_or_else(|_| Model::from_spec(SELECTED_SPEC).expect("a shipped model"));
-        assert_eq!(
-            settle_session(&restored.token_usage, &mut by_model, &recorded_model, false),
-            Some(RECORDED_COST)
-        );
+        assert_eq!(restored.usage_by_model(), session.usage_by_model());
     }
 
     #[tokio::test]

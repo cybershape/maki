@@ -47,7 +47,7 @@ async fn roundtrip(
 /// `plugin` field.
 ///
 /// @return (table|nil, string|nil) Array of `{id, session, name, description?, focused, status?,
-///   plugin?, tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
+///   plugin?, tool?, parent?, part?, wrapper?, started_at?, ended_at?}`, or nil and an error.
 ///   `description` is the task's short description beside its codename, absent
 ///   when the task had none.
 ///   `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
@@ -60,8 +60,7 @@ async fn roundtrip(
 ///   call that `/tasks` replaces with the tasks under it, so it gets no row and does
 ///   not count as running. `started_at` and `ended_at` are Unix seconds: when the
 ///   task started or moved, and when it finished. Tasks saved before they were
-///   recorded lack them. `cost` is what a subagent billed so far, in dollars,
-///   absent when `ui.show_cost` is false. The main chat has none of the three.
+///   recorded lack them. The main chat has neither timestamp.
 /// @example
 /// for _, t in ipairs(maki.task.list() or {}) do
 ///   print(t.name, t.status or "main")
@@ -575,10 +574,9 @@ mod tests {
         lua.load(format!(
             "tasks[2].name = '{CJK_NAME}'
              tasks[2].started_at = os.time() - 17
-             tasks[2].cost = 0.03
              tasks[3] = {{id = '{DONE_ID}', session = chat_session, name = 'lint',
                          status = 'done', started_at = os.time() - 40,
-                         ended_at = os.time() - 10, cost = 0.25}}
+                         ended_at = os.time() - 10}}
              open_tasks()"
         ))
         .exec()

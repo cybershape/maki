@@ -59,7 +59,6 @@ def parse_args():
         help=f"Model for all agents (default: {DEFAULT_MODEL})",
     )
     p.add_argument("--max-turns", type=int, default=None)
-    p.add_argument("--max-budget-usd", type=float, default=None)
     p.add_argument("--cwd", default=".")
     p.add_argument(
         "--output",
@@ -103,8 +102,6 @@ def build_collect_cmd(args, agent, output):
     ]
     if args.max_turns is not None:
         cmd += ["--max-turns", str(args.max_turns)]
-    if args.max_budget_usd is not None:
-        cmd += ["--max-budget-usd", str(args.max_budget_usd)]
     if args.tag:
         cmd += ["--tag", args.tag]
     return cmd

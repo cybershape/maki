@@ -321,8 +321,6 @@ mod tests {
                 ..Default::default()
             },
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: TurnTiming::default(),
@@ -355,8 +353,6 @@ mod tests {
     fn run_done() -> Envelope {
         top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 1,

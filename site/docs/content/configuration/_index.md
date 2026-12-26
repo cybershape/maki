@@ -86,7 +86,6 @@ All fields are optional. Typos in field names cause an error right away.
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 | `prefer_model_name` | bool | `true` | - | Display human-readable model name instead of raw model ID in model picker and status bar when available |
-| `show_cost` | bool | `true` | - | Show cost and pricing amounts in the UI (status bar, messages, usage modal, model picker, and task list) |
 | `compact_tools` | bool | `false` | - | Render tool calls and reasoning in a compact tree view |
 | `compact_lines` | usize | `10` | 0 | Maximum visible rows per compact group, including child tools and thinking. The header stays visible even at 0. |
 | `max_width` | integer \| float | `none` | - | Maximum width of the UI: column count (e.g. 120), fraction of viewport (e.g. 0.8), or negative offset from viewport (e.g. -10), centered horizontally when terminal is wider |

@@ -311,7 +311,6 @@ impl App {
                     fast: chat.opts.is_some_and(|o| o.fast),
                     plugin: chat.plugin.clone(),
                     parent_call: chat.parent.as_ref().map(|parent| parent.call().to_string()),
-                    cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
                 })
@@ -380,11 +379,7 @@ impl App {
             self.ui_config.clock_format,
         );
         self.main_chat().load_messages(display_msgs);
-        let cost = self.state.cost;
-        let context_size = self.state.context_size;
-        let main = self.main_chat();
-        main.cost = cost;
-        main.context_size = context_size;
+        self.main_chat().context_size = self.state.context_size;
         let meta = &self.state.session.meta;
         if let Some(draft) = meta.input_draft.clone() {
             let writers = meta.input_draft_writers;
@@ -426,7 +421,6 @@ impl App {
             chat.parent = sa
                 .parent_call
                 .map(|call| TaskParent::Started(Arc::from(call)));
-            chat.cost = sa.cost;
             chat.model_id = sa.model;
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
                 thinking: thinking.into(),
@@ -638,7 +632,6 @@ impl App {
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
         self.checkpoint_now();
         self.state.token_usage = TokenUsage::default();
-        self.state.cost = None;
         self.state.context_size = 0;
         self.state.plan = PlanState::None;
         if self.state.mode == Mode::Plan {

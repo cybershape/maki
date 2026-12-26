@@ -401,7 +401,7 @@ pub(crate) async fn stream_with_retry(
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
                 #[cfg(feature = "otel")]
-                emit_api_request(model, &r, opts, started.elapsed());
+                emit_api_request(model, &r, started.elapsed());
                 if let Some(gauge) = gauge.as_deref_mut() {
                     gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
                 }
@@ -531,7 +531,7 @@ pub(crate) async fn stream_with_retry(
 }
 
 #[cfg(feature = "otel")]
-fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, took: Duration) {
+fn emit_api_request(model: &Model, r: &StreamResponse, took: Duration) {
     if !maki_otel::enabled() {
         return;
     }
@@ -543,7 +543,6 @@ fn emit_api_request(model: &Model, r: &StreamResponse, opts: RequestOptions, too
         output_tokens: usage.output,
         cache_read_tokens: usage.cache_read,
         cache_creation_tokens: usage.cache_creation,
-        cost_usd: model.billed_cost(usage, opts.fast).unwrap_or(0.0),
         duration: took,
         stop_reason: r.stop_reason.map(<&'static str>::from),
     });
@@ -987,7 +986,7 @@ mod tests {
     /// against the request still sent it about half the time. `race` checks the
     /// token before it polls at all.
     #[tokio::test]
-    async fn a_cancelled_run_is_never_billed_for_a_request() {
+    async fn a_cancelled_run_never_sends_a_request() {
         let server = StrictServer::new(STRICT_WINDOW);
         let (trigger, cancel) = CancelToken::new();
         trigger.cancel();

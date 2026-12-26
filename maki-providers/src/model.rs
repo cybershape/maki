@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-use jiff::Timestamp;
 use maki_config::ModelPolicy;
 use maki_storage::sessions::{
     Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
@@ -19,7 +18,7 @@ use tracing::debug;
 
 use crate::ThinkingConfig;
 use crate::model_registry;
-use crate::providers::{custom, plugin};
+use crate::providers::custom;
 use crate::spec::{ProviderRegistry, ProviderSpec};
 use crate::types::{
     EffortDialect, FALLBACK_MAX_THINKING_BUDGET, ThinkingFallback, dialect, thinks_by_default,
@@ -27,11 +26,10 @@ use crate::types::{
 use maki_config::combo;
 use maki_config::providers::{
     ModelDef, ProviderDef, ProvidersConfig, ThinkingFields, base_url_override, builtin_provider,
-    is_local_endpoint, is_local_server,
+    fast_support, is_local_endpoint, is_local_server,
 };
 use url::Url;
 
-const PER_MILLION: f64 = 1_000_000.0;
 const MAX_AMBIGUOUS_MATCHES: usize = 25;
 pub const FACT_SOURCE_CONFIG: &str = "config";
 pub const FACT_SOURCE_DISCOVERY: &str = "discovery";
@@ -140,22 +138,6 @@ fn match_candidates(candidates: &BTreeSet<String>, query: &str) -> Vec<String> {
     filter_by_tokens(candidates, &sep_tokens)
 }
 
-/// Also the shape of a rate in `models/<slug>.toml`. None of the four rates may
-/// ever gain a `#[serde(default)]`: a curated row that forgets one has to fail
-/// loudly instead of quietly billing the user zero.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-pub struct ModelPricing {
-    pub input: f64,
-    pub output: f64,
-    pub cache_write: f64,
-    pub cache_read: f64,
-    /// Anthropic fast mode charges a premium that differs per model. `None`
-    /// means the model has no fast tier, so asking for fast mode quietly falls
-    /// back to standard rates instead of overcharging.
-    #[serde(default)]
-    pub fast: Option<FastPricing>,
-}
-
 /// Metadata discovered at runtime from a provider's `/models` endpoint.
 /// All fields optional -- most providers only return an ID.
 ///
@@ -174,8 +156,6 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
-    #[serde(default)]
-    pub pricing: Option<ModelPricing>,
     #[serde(default)]
     pub supports_thinking: Option<bool>,
     #[serde(default)]
@@ -200,7 +180,12 @@ pub struct ModelInfo {
     /// Whether the listing declared a fast service tier. Derived from
     /// `extra.service_tiers` at parse time, but unlike `extra` it serializes,
     /// so a cache replay keeps the capability the live answer published.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        flatten,
+        deserialize_with = "fast_support::deserialize_optional",
+        serialize_with = "fast_support::serialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub supports_fast: Option<bool>,
 }
 
@@ -272,78 +257,24 @@ impl ModelInfo {
         }
     }
 
+    pub(crate) fn has_fast_tier(&self) -> bool {
+        self.supports_fast == Some(true)
+            || self.extra.as_ref().is_some_and(Self::fast_tier_declared)
+    }
+
     /// Reads a fast service tier off a raw `/models` row. `priority` is the
     /// tier's former name, which gateways still publish.
     pub fn fast_tier_declared(row: &Value) -> bool {
-        row.get("service_tiers")
-            .and_then(Value::as_array)
-            .is_some_and(|tiers| {
-                tiers
-                    .iter()
-                    .any(|t| t["id"] == "priority" || t["id"] == "fast")
-            })
-    }
-}
-
-/// Cache rates are missing on purpose: Anthropic derives them from `input` with
-/// the same multipliers it uses for standard pricing, so storing them would just
-/// invite the two copies to drift apart.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct FastPricing {
-    pub input: f64,
-    pub output: f64,
-}
-
-impl ModelPricing {
-    /// Rates in USD per 1M tokens, with no fast tier and no subsidy -- the shape of
-    /// every static catalog entry. `const` so provider catalogs can call it;
-    /// it also spares each entry from spelling out fields it never sets.
-    pub const fn per_million(input: f64, output: f64, cache_write: f64, cache_read: f64) -> Self {
-        Self {
-            input,
-            output,
-            cache_write,
-            cache_read,
-            fast: None,
-        }
-    }
-
-    pub const ZERO: Self = Self {
-        input: 0.0,
-        output: 0.0,
-        cache_write: 0.0,
-        cache_read: 0.0,
-        fast: None,
-    };
-
-    pub fn is_zero(&self) -> bool {
-        self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
-    }
-
-    /// Whether replaying a cached prefix costs less than sending it fresh, the
-    /// only reason a compaction forks. An unpriced model counts as yes: it
-    /// bills nothing either way, and the fork still keeps the session's own
-    /// model writing the summary.
-    pub fn discounts_cached_input(&self) -> bool {
-        self.is_zero() || self.cache_read < self.input
-    }
-
-    /// Cache multipliers Anthropic applies on top of the base input rate.
-    const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
-    const CACHE_READ_MULTIPLIER: f64 = 0.10;
-
-    /// Fast mode only ever quotes two rates, so its cache rates come off its own
-    /// input rate rather than the standard one they no longer relate to.
-    fn rates(&self, fast: bool) -> (f64, f64, f64, f64) {
-        match &self.fast {
-            Some(f) if fast => (
-                f.input,
-                f.output,
-                f.input * Self::CACHE_WRITE_MULTIPLIER,
-                f.input * Self::CACHE_READ_MULTIPLIER,
-            ),
-            _ => (self.input, self.output, self.cache_write, self.cache_read),
-        }
+        row["supports_fast"] == true
+            || row["pricing"]["fast"].is_object()
+            || row
+                .get("service_tiers")
+                .and_then(Value::as_array)
+                .is_some_and(|tiers| {
+                    tiers
+                        .iter()
+                        .any(|t| t["id"] == "priority" || t["id"] == "fast")
+                })
     }
 }
 
@@ -394,8 +325,12 @@ pub struct ModelEntry {
     /// plugin row that leaves it out takes its provider's.
     #[serde(default)]
     pub context_window: Option<u32>,
-    #[serde(default)]
-    pub pricing: Option<ModelPricing>,
+    #[serde(
+        flatten,
+        with = "fast_support",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub supports_fast: bool,
     #[serde(default)]
     pub thinking_fields: Option<ThinkingFields>,
     /// `None` speaks the family of the spec the row is served through.
@@ -410,7 +345,7 @@ pub struct ModelEntry {
 }
 
 /// What `like` lends: how a model behaves, which holds wherever it is served.
-/// Limits, price and thinking describe one deployment and the wire it speaks,
+/// Limits, Fast mode and thinking describe one deployment and the wire it speaks,
 /// so they stay with the row that borrows.
 #[derive(Debug)]
 pub(crate) struct Capabilities {
@@ -474,11 +409,8 @@ impl ModelEntry {
             ),
             use_developer_message: false,
             supports_vision_override: self.supports_vision,
-            supports_fast_override: None,
+            supports_fast_override: self.supports_fast.then_some(FastSupport::Supported),
             supports_deferred_tools_override: self.supports_deferred_tools,
-            pricing: self.pricing.clone().unwrap_or_default(),
-            subsidised_by: None,
-            discovered_free: false,
             max_output_tokens: self.max_output_tokens.or(base.fallback_max_output),
             turn_output_tokens: None,
             context_window: self.context_window.unwrap_or(base.fallback_context_window),
@@ -572,8 +504,6 @@ impl ModelFamily {
         matches!(self, Self::Claude | Self::Gpt | Self::Gemini)
     }
 }
-
-const FAST_PROVIDER: &str = "responses";
 
 /// Who vouches that an endpoint loads deferred tools.
 #[derive(Debug, PartialEq, Eq)]
@@ -738,7 +668,6 @@ impl FactSource {
 pub struct FactSources {
     pub context_window: FactSource,
     pub max_output_tokens: FactSource,
-    pub pricing: FactSource,
     /// Who set [`Model::thinking_override`]. Read only while it is set.
     pub thinking: FactSource,
     /// Who set [`Model::supports_vision_override`]. Read only while it is set.
@@ -779,19 +708,6 @@ pub struct Model {
     pub supports_vision_override: Option<bool>,
     pub supports_fast_override: Option<FastSupport>,
     pub supports_deferred_tools_override: Option<bool>,
-    pub pricing: ModelPricing,
-    /// Set when this route to the model is prepaid via a flat subscription
-    /// (e.g. Claude Max through cliproxy), so the billed cost is always `$0`
-    /// even though [`Self::pricing`] still reflects the provider's published
-    /// list price. Holds the subscription's display name (e.g. `"Max"`),
-    /// shown next to the list-price reference. It lives on the model rather
-    /// than the rate table because it describes the route to the provider,
-    /// not a per-token rate. `Arc<str>` so the status bar can clone the name
-    /// into its per-frame stats without allocating a fresh string.
-    pub subsidised_by: Option<Arc<str>>,
-    /// Discovery reported an explicit all-zero price. Distinct from a zero
-    /// `pricing`, which also covers "no price is known".
-    pub discovered_free: bool,
     /// What the model declares it can generate, `None` when unknown (see
     /// [`ProviderSpec::fallback_max_output`]). Stays the same across requests,
     /// because [`Self::max_thinking_budget`] scales effort levels off it.
@@ -816,7 +732,7 @@ impl Model {
         Some((fields, fallback))
     }
 
-    /// Rates and limits come from the most specific source that names this
+    /// Limits come from the most specific source that names this
     /// model: live discovery, then [`ModelSources`], then provider defaults.
     /// Family is about which dialect a model speaks, which a relative answers
     /// just as well, so it reads the curated row whether or not it was an
@@ -833,11 +749,6 @@ impl Model {
             .and_then(|entry| entry.family)
             .or(like.map(|like| like.family))
             .unwrap_or(base.family);
-        let discovered_pricing = discovered.and_then(|info| info.pricing.as_ref());
-        let (pricing, pricing_source) = discovered_pricing
-            .map(|pricing| (pricing.clone(), FactSource::Discovery))
-            .or_else(|| sources.pick(|entry| entry.pricing.clone()))
-            .unwrap_or_default();
         let (max_output_tokens, max_output_source) = discovered
             .and_then(|info| info.max_output_tokens)
             .map(|tokens| (tokens, FactSource::Discovery))
@@ -886,19 +797,11 @@ impl Model {
             thinking_override,
             use_developer_message: declared.is_some_and(|row| row.use_developer_message),
             supports_vision_override: None,
-            supports_fast_override: discovered
-                .is_some_and(|info| {
-                    info.supports_fast == Some(true)
-                        || info
-                            .extra
-                            .as_ref()
-                            .is_some_and(ModelInfo::fast_tier_declared)
-                })
-                .then_some(FastSupport::Supported),
+            supports_fast_override: (declared.is_some_and(|row| row.supports_fast)
+                || entry.is_some_and(|row| row.supports_fast)
+                || discovered.is_some_and(ModelInfo::has_fast_tier))
+            .then_some(FastSupport::Supported),
             supports_deferred_tools_override: None,
-            pricing,
-            subsidised_by: None,
-            discovered_free: discovered_pricing.is_some_and(ModelPricing::is_zero),
             max_output_tokens,
             turn_output_tokens: None,
             context_window,
@@ -906,7 +809,6 @@ impl Model {
             sources: FactSources {
                 context_window: context_source,
                 max_output_tokens: max_output_source,
-                pricing: pricing_source,
                 thinking: thinking_source,
                 vision: FactSource::Default,
             },
@@ -1121,22 +1023,8 @@ impl Model {
         self.output_tokens().map(|n| n / 2)
     }
 
-    /// A provider that knows its own plan speaks through the override: a Codex
-    /// subscription bills a flat rate, so there is no fast per-token price to
-    /// read. Everyone else falls back to fast-tier pricing, so capability and
-    /// billing can never disagree. The provider gate keeps that path to
-    /// Anthropic-based providers, resolved through the base spec so oauth
-    /// scripts keep it; Bedrock separately ignores `opts.fast` at request time.
     pub fn supports_fast(&self) -> bool {
-        match self.supports_fast_override {
-            Some(support) => support == FastSupport::Supported,
-            None => {
-                self.pricing.fast.is_some()
-                    && plugin::native_spec(&self.provider)
-                        .or_else(|| ProviderRegistry::for_slug(&self.provider))
-                        .is_some_and(|m| m.slug == FAST_PROVIDER)
-            }
-        }
+        self.supports_fast_override == Some(FastSupport::Supported)
     }
 
     /// Whether definitions may carry [`crate::DEFER_LOADING_KEY`] and load
@@ -1170,7 +1058,7 @@ impl Model {
         self.supports_fast_override == Some(FastSupport::Pending)
     }
 
-    /// Assembles a combo: the outer model is the main one, so pricing, limits
+    /// Assembles a combo: the outer model is the main one, so limits
     /// and the status bar all describe what the session actually runs. The
     /// sub half may not itself be a combo.
     fn from_combo(main: &str, sub: &str, effort: Option<Effort>) -> Result<Self, ModelError> {
@@ -1222,65 +1110,6 @@ impl Model {
         model.context_window = cap;
         model.sources.context_window = FactSource::Session;
         Some(model)
-    }
-
-    /// What the provider charges right now, so it is only ever correct for a
-    /// turn that just finished: under a
-    /// [`PricingSchedule`](crate::pricing::PricingSchedule) the answer moves
-    /// with the clock. Anything historical wants [`Self::list_cost`].
-    ///
-    /// `None` on an unpriced model (oauth, local), so callers can hide the cost
-    /// instead of showing a misleading "$0.000".
-    ///
-    /// A bill the provider sent us is the whole answer, so it skips both the
-    /// table and the surcharge: it is already the price at this hour, and we
-    /// have one even for a model nothing ever quoted a rate for. Except a bill
-    /// of zero, which is all a free model ever sends, and free has always shown
-    /// no cost rather than "$0.000".
-    pub fn billed_cost(&self, usage: &TokenUsage, fast: bool) -> Option<f64> {
-        if self.subsidised_by.is_some() {
-            // Prepaid via a flat subscription: the turn ran, but nothing was
-            // billed per-token. Still require a real price table so an
-            // unpriced model does not report a false "$0.000".
-            return self.list_cost(usage, fast).map(|_| 0.0);
-        }
-        usage.cost.filter(|bill| *bill > 0.0).or_else(|| {
-            let cost = self.list_cost(usage, fast)?;
-            let schedule =
-                ProviderRegistry::for_slug(&self.provider).and_then(|m| m.pricing_schedule);
-            Some(schedule.map_or(cost, |s| cost * s.multiplier_at(Timestamp::now())))
-        })
-    }
-
-    /// The quoted rates, with no wall-clock surcharge. Deterministic, which is
-    /// what makes it right for re-pricing a session whose turns never recorded
-    /// what they paid: the rate back then is unknown, and the table price is
-    /// the honest guess.
-    ///
-    /// `fast` arrives as the user's raw preference and is gated here, against
-    /// *this* model. Callers often price a model they are not running (a
-    /// session's per-model breakdown, a compaction model), so a gate on their
-    /// side would answer for the wrong one.
-    pub fn list_cost(&self, usage: &TokenUsage, fast: bool) -> Option<f64> {
-        (!self.pricing.is_zero())
-            .then(|| usage.estimate(&self.pricing, fast && self.supports_fast()))
-    }
-
-    /// What a subsidised turn *would* have cost at [`list_cost`]
-    /// (Self::list_cost) rates, kept as a reference next to the `$0` it
-    /// actually billed. `None` for every model that is not subsidised, so
-    /// callers do not show a redundant list-price figure next to a real bill.
-    pub fn subsidised_list_cost(&self, usage: &TokenUsage, fast: bool) -> Option<f64> {
-        self.subsidised_by
-            .is_some()
-            .then(|| self.list_cost(usage, fast))
-            .flatten()
-    }
-
-    /// Name of the subscription covering this model's cost (e.g. `"Max"`),
-    /// or `None` when the model is billed per-token as usual.
-    pub fn subsidy_source(&self) -> Option<&str> {
-        self.subsidised_by.as_deref()
     }
 
     pub fn provider_display_name(&self) -> &'static str {
@@ -1414,38 +1243,6 @@ impl Model {
     pub async fn from_spec_or_warm_catalog(spec: &str) -> Result<Self, ModelError> {
         Self::from_spec(spec)
     }
-
-    pub fn is_free(&self) -> bool {
-        self.discovered_free || self.curated_free()
-    }
-
-    /// A curated row that names this id was checked against the provider's own
-    /// pricing page, so its zero is a real `$0` (zai's free glm rows) and not
-    /// an empty table. A row reached by prefix prices a relative and says
-    /// nothing about this id.
-    fn curated_free(&self) -> bool {
-        let Some(spec) = ProviderRegistry::for_slug(&self.provider) else {
-            return false;
-        };
-        let sources = ModelSources::resolve(spec, &self.id);
-        sources.exact
-            && sources
-                .entry
-                .and_then(|entry| entry.pricing.as_ref())
-                .is_some_and(ModelPricing::is_zero)
-    }
-
-    /// Free, metered, or unknown. Three states rather than [`Self::is_free`]'s
-    /// two, because a zero [`Self::pricing`] covers both "$0" and "nobody ever
-    /// quoted a rate": a caller that has to render the difference (the Lua
-    /// model table) would otherwise publish "not free" for a model it knows
-    /// nothing about.
-    pub fn free(&self) -> Option<bool> {
-        if self.is_free() {
-            return Some(true);
-        }
-        (!self.pricing.is_zero()).then_some(false)
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1461,15 +1258,6 @@ pub struct TokenUsage {
     pub cache_creation: u64,
     #[serde(rename = "cache_read_input_tokens")]
     pub cache_read: u64,
-    /// What this one response cost, straight from the provider, when it bothers
-    /// to say (OpenRouter's `usage.cost`). Worth preferring on a router, where
-    /// our table prices the model we asked for and the router bills for
-    /// whichever upstream it picked.
-    ///
-    /// One response only, so it is neither summed nor stored. Sessions add up
-    /// their bill a turn at a time in [`StoredTokenUsage::cost`].
-    #[serde(skip)]
-    pub cost: Option<f64>,
 }
 
 impl From<StoredTokenUsage> for TokenUsage {
@@ -1479,39 +1267,22 @@ impl From<StoredTokenUsage> for TokenUsage {
             output: s.output,
             cache_creation: s.cache_creation,
             cache_read: s.cache_read,
-            // A stored cost belongs to a whole session and this field to one
-            // response, so there is nothing honest to carry across.
-            cost: None,
+        }
+    }
+}
+
+impl From<TokenUsage> for StoredTokenUsage {
+    fn from(usage: TokenUsage) -> Self {
+        Self {
+            input: usage.input,
+            output: usage.output,
+            cache_creation: usage.cache_creation,
+            cache_read: usage.cache_read,
         }
     }
 }
 
 impl TokenUsage {
-    /// Ready to store, with what the turn was billed. No `From<TokenUsage>` on
-    /// purpose: a caller that forgets the cost quietly loses money from the
-    /// session total, so saying it out loud is mandatory.
-    pub fn billed(&self, cost: Option<f64>) -> StoredTokenUsage {
-        self.billed_with_subsidised_list_cost(cost, None)
-    }
-
-    /// Like [`billed`](Self::billed), but also records what a subsidised
-    /// turn would have cost at the provider's list rates. `subsidised_list_cost`
-    /// is `None` for every non-subsidised turn.
-    pub fn billed_with_subsidised_list_cost(
-        &self,
-        cost: Option<f64>,
-        subsidised_list_cost: Option<f64>,
-    ) -> StoredTokenUsage {
-        StoredTokenUsage {
-            input: self.input,
-            output: self.output,
-            cache_creation: self.cache_creation,
-            cache_read: self.cache_read,
-            cost,
-            subsidised_list_cost,
-        }
-    }
-
     pub fn total_input(&self) -> u64 {
         self.input
             .saturating_add(self.cache_read)
@@ -1522,35 +1293,12 @@ impl TokenUsage {
         self.total_input().saturating_add(self.output)
     }
 
-    pub fn format(&self, cost: Option<f64>) -> String {
-        self.format_cost(cost, "")
-    }
-
-    /// Like [`format`](Self::format), but marks the cost as a running total.
-    pub fn format_sum_cost(&self, cost: Option<f64>) -> String {
-        self.format_cost(cost, "Σ")
-    }
-
-    fn format_cost(&self, cost: Option<f64>, prefix: &str) -> String {
-        let tokens = format!(
+    pub fn format(&self) -> String {
+        format!(
             "{}↑ {}↓",
             format_tokens(self.total_input()),
             format_tokens(self.output)
-        );
-        match cost {
-            Some(cost) => format!("{tokens} {prefix}${cost:.3}"),
-            None => tokens,
-        }
-    }
-
-    /// Crate-private on purpose: pricing outside [`Model`] skips the provider's
-    /// schedule, and the bill it may have sent us.
-    pub(crate) fn estimate(&self, pricing: &ModelPricing, fast: bool) -> f64 {
-        let (input, output, cache_write, cache_read) = pricing.rates(fast);
-        self.input as f64 * input / PER_MILLION
-            + self.output as f64 * output / PER_MILLION
-            + self.cache_creation as f64 * cache_write / PER_MILLION
-            + self.cache_read as f64 * cache_read / PER_MILLION
+        )
     }
 }
 
@@ -1569,16 +1317,13 @@ impl AddAssign for TokenUsage {
         self.output = self.output.saturating_add(rhs.output);
         self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
-        // Only some responses arrive with a bill, so a running total of them is
-        // part paid and part missing while looking like the lot.
-        self.cost = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{isolated_home, register_bundled};
+    use crate::test_support::isolated_home;
     use serde_json::json;
     use test_case::test_case;
 
@@ -1599,40 +1344,13 @@ mod tests {
         .unwrap()
     }
 
-    const EPSILON: f64 = 1e-10;
-
-    /// A declared provider with a surcharge like DeepSeek's peak hours, and one
-    /// priced text-only model. The window covers the whole day, so the bill
-    /// does not depend on when the test runs.
-    const SCHEDULED_SLUG: &str = "scheduled-plugin";
-    const SCHEDULED_MODEL: &str = "priced-model";
-    const FREE_SCHEDULED_MODEL: &str = "free-model";
-    const SCHEDULED_SPEC: &str = "scheduled-plugin/priced-model";
-    const FREE_SCHEDULED_SPEC: &str = "scheduled-plugin/free-model";
-    const UNPRICED_SCHEDULED_SPEC: &str = "scheduled-plugin/my-custom-model";
-    const SCHEDULED_HOST: &str = "scheduled.example";
-    const SURCHARGE: f64 = 2.0;
-    const MILLION: u64 = 1_000_000;
-    const INPUT_ONLY: TokenUsage = TokenUsage {
-        input: MILLION,
-        output: 0,
-        cache_creation: 0,
-        cache_read: 0,
-        cost: None,
-    };
     /// Four counters that cannot be confused with each other.
     const COUNTERS: TokenUsage = TokenUsage {
         input: 11,
         output: 22,
         cache_creation: 33,
         cache_read: 44,
-        cost: None,
     };
-    const RECORDED_COST: f64 = 0.25;
-    const TABLE_MUST_NOT_AGREE_BY_LUCK: &str =
-        "the table has to disagree, or preferring the bill proves nothing";
-    const FREE_MEANS_A_KNOWN_ZERO: &str = "only an explicit zero from discovery makes a model free";
-    const PAID_PRICING: ModelPricing = ModelPricing::per_million(3.0, 15.0, 0.0, 0.0);
 
     /// Two rows where one prefix extends the other, so row order cannot be
     /// what decides the match.
@@ -1646,8 +1364,6 @@ mod tests {
     }
 
     /// Each of these is a different model that merely starts with the row's id.
-    /// Letting the row answer for them is how `glm-5.4` would bill at `glm-5`
-    /// rates forever, silently, rather than reading models.dev.
     #[test_case(&["glm-5"], "glm-5.4"; "version bump")]
     #[test_case(&["glm-5"], "glm-5-code"; "named variant")]
     #[test_case(&["claude-opus-5"], "claude-opus-5-2"; "version bump behind a dash")]
@@ -1657,7 +1373,7 @@ mod tests {
         assert!(!names_exactly(&entry, model_id));
         assert!(
             lookup_entry(std::slice::from_ref(&entry), model_id).is_some(),
-            "still the right row for family, just not for rates"
+            "a relative still matches the family prefix"
         );
     }
 
@@ -1704,7 +1420,7 @@ mod tests {
         assert!(!row.default);
         assert!(row.max_output_tokens.is_none());
         assert!(row.context_window.is_none());
-        assert!(row.pricing.is_none());
+        assert!(!row.supports_fast);
         assert!(row.supports_vision.is_none());
         assert!(!row.requires_thinking);
     }
@@ -1726,24 +1442,11 @@ mod tests {
         assert_eq!(format_tokens(tokens), expected);
     }
 
-    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100, cost: None }, None, "12.3k↑ 456↓" ; "without_cost")]
-    #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000, cost: None }, Some(5.4), "1.7m↑ 100.0k↓ $5.400" ; "with_cost")]
-    #[test_case(TokenUsage { input: u64::from(u32::MAX) + 1, output: 1, cache_creation: 1, cache_read: 1, cost: None }, None, "4295.0m↑ 1↓" ; "past_u32_max")]
-    fn usage_formatting(usage: TokenUsage, cost: Option<f64>, expected: &str) {
-        assert_eq!(usage.format(cost), expected);
-    }
-
-    #[test]
-    fn sum_marker_applies_only_to_the_cost() {
-        let usage = TokenUsage {
-            input: 12_000,
-            output: 456,
-            cache_creation: 200,
-            cache_read: 100,
-            ..Default::default()
-        };
-        assert_eq!(usage.format_sum_cost(Some(1.5)), "12.3k↑ 456↓ Σ$1.500");
-        assert_eq!(usage.format_sum_cost(None), usage.format(None));
+    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100 }, "12.3k↑ 456↓" ; "cache_included")]
+    #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000 }, "1.7m↑ 100.0k↓" ; "million")]
+    #[test_case(TokenUsage { input: u64::from(u32::MAX) + 1, output: 1, cache_creation: 1, cache_read: 1 }, "4295.0m↑ 1↓" ; "past_u32_max")]
+    fn usage_formatting(usage: TokenUsage, expected: &str) {
+        assert_eq!(usage.format(), expected);
     }
 
     #[test_case("no-slash-here", ModelError::InvalidFormat ; "invalid_format")]
@@ -1900,60 +1603,18 @@ mod tests {
             output: 1_000,
             cache_creation: 10_000,
             cache_read: 150_000,
-            ..Default::default()
         };
         assert_eq!(usage.total_input(), 165_000);
     }
 
     #[test]
-    fn estimate_computes_all_token_types() {
-        let pricing = ModelPricing::per_million(3.00, 15.00, 3.75, 0.30);
-        let usage = TokenUsage {
-            input: 1_000_000,
-            output: 100_000,
-            cache_creation: 200_000,
-            cache_read: 500_000,
-            ..Default::default()
-        };
-        let cost = usage.estimate(&pricing, false);
-        let expected = 3.0 + 1.5 + 0.75 + 0.15;
-        assert!((cost - expected).abs() < 1e-10);
-    }
-
-    /// A bill wins outright, and the two ways it used to get lost are the two
-    /// cases here: DeepSeek would have scaled it by the hour on top, and an
-    /// unpriced model would have thrown it away for having no rate to quote.
-    #[test_case(SCHEDULED_SPEC ; "priced_and_scheduled")]
-    #[test_case(UNPRICED_SCHEDULED_SPEC ; "unpriced")]
-    fn a_reported_cost_is_the_whole_answer(spec: &str) {
-        register_scheduled();
-        let model = Model::from_spec(spec).unwrap();
-        let billed = TokenUsage {
-            cost: Some(RECORDED_COST),
-            ..INPUT_ONLY
-        };
-        assert_ne!(
-            model.billed_cost(&INPUT_ONLY, false),
-            Some(RECORDED_COST),
-            "{TABLE_MUST_NOT_AGREE_BY_LUCK}"
-        );
-        assert_eq!(model.billed_cost(&billed, false), Some(RECORDED_COST));
-    }
-
-    /// Only some responses arrive with a bill, so a total of them would be part
-    /// paid and part missing while looking like the whole session.
-    #[test]
-    fn adding_usage_sums_counters_and_drops_the_bill() {
-        let mut total = TokenUsage {
-            cost: Some(RECORDED_COST),
-            ..COUNTERS
-        };
-        total += TokenUsage {
-            cost: Some(RECORDED_COST),
-            ..COUNTERS
-        };
+    fn adding_usage_sums_each_counter() {
+        let mut total = COUNTERS;
+        total += COUNTERS;
         assert_eq!(total.input, COUNTERS.input * 2);
-        assert_eq!(total.cost, None);
+        assert_eq!(total.output, COUNTERS.output * 2);
+        assert_eq!(total.cache_creation, COUNTERS.cache_creation * 2);
+        assert_eq!(total.cache_read, COUNTERS.cache_read * 2);
     }
 
     #[test]
@@ -1970,62 +1631,26 @@ mod tests {
         assert_eq!(format_tokens(total.input), "4295.0m");
     }
 
-    #[test]
-    fn fast_mode_applies_premium_rates() {
-        let pricing = ModelPricing {
-            fast: Some(FastPricing {
-                input: 30.00,
-                output: 150.00,
-            }),
-            ..ModelPricing::per_million(5.00, 25.00, 6.25, 0.50)
-        };
-        let usage = TokenUsage {
-            input: 1_000_000,
-            output: 1_000_000,
-            cache_creation: 1_000_000,
-            cache_read: 1_000_000,
-            ..Default::default()
-        };
-        let fast = usage.estimate(&pricing, true);
-        let expected = 30.0 + 150.0 + 37.5 + 3.0;
-        assert!((fast - expected).abs() < 1e-10);
-        assert!(fast > usage.estimate(&pricing, false));
-    }
-
-    #[test]
-    fn fast_flag_ignored_without_fast_tier() {
-        let pricing = ModelPricing::per_million(3.00, 15.00, 3.75, 0.30);
-        let usage = TokenUsage {
-            input: 1_000_000,
-            output: 1_000_000,
-            cache_creation: 0,
-            cache_read: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            usage.estimate(&pricing, true),
-            usage.estimate(&pricing, false)
+    #[test_case(json!({"supports_fast": true}), true ; "declared")]
+    #[test_case(json!({"pricing": {"fast": {"input": 1, "output": 2}}}), true ; "legacy")]
+    #[test_case(json!({"pricing": {"fast": null}}), false ; "legacy_standard")]
+    #[test_case(json!({"pricing": {"input": 1}, "supports_fast":true}), true ; "cached_with_flag")]
+    fn fast_tier_survives_model_declaration_and_cache(mut fields: Value, expected: bool) {
+        fields["prefixes"] = json!([DECLARED_ID]);
+        let entry = declared(fields.clone()).unwrap();
+        assert_eq!(entry.supports_fast, expected);
+        assert!(
+            serde_json::to_value(&entry)
+                .unwrap()
+                .get("pricing")
+                .is_none()
         );
-    }
-
-    #[test]
-    fn fast_pricing_is_always_a_premium() {
-        for spec in ProviderRegistry::all_compiled() {
-            for entry in spec.models() {
-                let Some(pricing) = &entry.pricing else {
-                    continue;
-                };
-                let Some(fast) = &pricing.fast else {
-                    continue;
-                };
-                assert!(
-                    fast.input >= pricing.input && fast.output >= pricing.output,
-                    "{}/{}: fast pricing must not be cheaper than standard",
-                    spec.slug,
-                    entry.prefixes[0],
-                );
-            }
-        }
+        fields["id"] = json!(DECLARED_ID);
+        let info: ModelInfo = serde_json::from_value(fields).unwrap();
+        let cached = serde_json::to_value(info).unwrap();
+        assert!(cached.get("pricing").is_none());
+        let restored: ModelInfo = serde_json::from_value(cached).unwrap();
+        assert_eq!(restored.supports_fast, expected.then_some(true));
     }
 
     #[test]
@@ -2210,120 +1835,15 @@ mod tests {
         let cleared = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(cleared.context_window, before, "{ROW_WINS}");
     }
-    #[test_case(ModelPricing::ZERO, true                                  ; "unpriced")]
-    #[test_case(ModelPricing::per_million(3.00, 15.00, 3.75, 0.30), true  ; "cheaper_cache_reads")]
-    #[test_case(ModelPricing::per_million(3.00, 15.00, 0.0, 3.00), false  ; "full_rate_cache_reads")]
-    fn cached_input_discount_comes_from_the_rates(pricing: ModelPricing, expected: bool) {
-        assert_eq!(pricing.discounts_cached_input(), expected);
-    }
 
-    /// "We could not read a price" must never reach the picker as "free", so
-    /// only an explicit zero from discovery sets the flag.
-    #[test_case(Some(ModelPricing::ZERO), true  ; "explicit_zero_is_free")]
-    #[test_case(Some(PAID_PRICING),       false ; "priced_is_not_free")]
-    #[test_case(None,                     false ; "unknown_price_is_not_free")]
-    fn discovered_pricing_decides_free(pricing: Option<ModelPricing>, expected: bool) {
-        let model_id = "test-discovered-free-model";
-        model_registry::set_known_models(
-            "ollama",
-            vec![ModelInfo {
-                pricing,
-                ..ModelInfo::id_only(model_id.to_string())
-            }],
-        );
-
-        let model = Model::from_base(ProviderRegistry::get("ollama").unwrap(), "ollama", model_id);
-        assert_eq!(model.is_free(), expected, "{FREE_MEANS_A_KNOWN_ZERO}");
-    }
-
-    /// The tri-state is the public one: a plugin has to be able to tell a `$0`
-    /// model from one nothing ever priced, which the boolean collapses.
-    #[test_case(FREE_SCHEDULED_SPEC,                   Some(true)  ; "curated_zero_is_free")]
-    #[test_case(SCHEDULED_SPEC,                        Some(false) ; "priced_is_not_free")]
-    #[test_case(UNPRICED_SCHEDULED_SPEC,               None        ; "no_price_table_is_unknown")]
-    fn free_separates_zero_from_unknown(spec: &str, expected: Option<bool>) {
-        register_scheduled();
-        assert_eq!(Model::from_spec(spec).unwrap().free(), expected);
-    }
-
-    fn register_scheduled() {
-        register_bundled(
-            json!({
-                "slug": SCHEDULED_SLUG,
-                "display_name": "Scheduled",
-                "codec": "openai-responses",
-                "family": "generic",
-                "accepts_arbitrary_models": false,
-                "pricing_schedule": { "windows": [[0, 24]], "multiplier": SURCHARGE },
-                "models": [{
-                    "prefixes": [SCHEDULED_MODEL],
-                    "supports_vision": false,
-                    "pricing": { "input": 0.5, "output": 2.0, "cache_write": 0.0, "cache_read": 0.0 },
-                }, {
-                    "prefixes": [FREE_SCHEDULED_MODEL],
-                    "supports_vision": false,
-                    "pricing": { "input": 0.0, "output": 0.0, "cache_write": 0.0, "cache_read": 0.0 },
-                }],
-            }),
-            SCHEDULED_HOST,
-        );
-    }
-
-    /// The only test that sees the schedule travel from a declaration into a
-    /// real bill. `list_cost` must stay at the table price, because it
-    /// re-prices old turns and nobody knows what hour those ran at.
     #[test]
-    fn a_declared_schedule_bills_its_surcharge_on_top_of_the_table() {
-        register_scheduled();
-        let model = Model::from_spec(SCHEDULED_SPEC).unwrap();
-
-        let list = model.list_cost(&INPUT_ONLY, false).unwrap();
-        let table_price = INPUT_ONLY.input as f64 * model.pricing.input / PER_MILLION;
-        assert!(
-            (list - table_price).abs() < EPSILON,
-            "list_cost {list} must be the table price {table_price}, surcharge free"
-        );
-
-        let billed = model.billed_cost(&INPUT_ONLY, false).unwrap();
-        assert!(
-            (billed - list * SURCHARGE).abs() < EPSILON,
-            "billed {billed} is not {list} with the {SURCHARGE}x surcharge"
-        );
-    }
-
-    /// A schedule must not turn "no price" into "$0.000". Callers hide `None`,
-    /// and any multiple of nothing is still nothing. A free model billing us
-    /// zero lands in the same place, which is where it has always been.
-    #[test]
-    fn unpriced_models_stay_unpriced_under_a_schedule() {
-        register_scheduled();
-        let model = Model::from_spec(UNPRICED_SCHEDULED_SPEC).unwrap();
-        let free = TokenUsage {
-            cost: Some(0.0),
-            ..INPUT_ONLY
-        };
-        assert!(model.pricing.is_zero());
-        assert_eq!(model.list_cost(&INPUT_ONLY, false), None);
-        assert_eq!(model.billed_cost(&INPUT_ONLY, false), None);
-        assert_eq!(model.billed_cost(&free, false), None);
-    }
-
-    /// Every later total is rebuilt from what was stored, so storing a turn must
-    /// not shuffle the counters, invent one, or drop the cost.
-    #[test]
-    fn billed_stores_every_counter_and_the_cost() {
-        assert_eq!(
-            COUNTERS.billed(Some(RECORDED_COST)),
-            StoredTokenUsage {
-                input: COUNTERS.input,
-                output: COUNTERS.output,
-                cache_creation: COUNTERS.cache_creation,
-                cache_read: COUNTERS.cache_read,
-                cost: Some(RECORDED_COST),
-                subsidised_list_cost: None,
-            }
-        );
-        assert_eq!(COUNTERS.billed(None).cost, None);
+    fn stored_usage_preserves_all_counters() {
+        let stored = StoredTokenUsage::from(COUNTERS);
+        assert_eq!(stored.input, COUNTERS.input);
+        assert_eq!(stored.output, COUNTERS.output);
+        assert_eq!(stored.cache_creation, COUNTERS.cache_creation);
+        assert_eq!(stored.cache_read, COUNTERS.cache_read);
+        assert_eq!(TokenUsage::from(stored), COUNTERS);
     }
 
     /// Twice [`FALLBACK_MAX_THINKING_BUDGET`], so a declared window and a
@@ -2350,9 +1870,6 @@ mod tests {
             supports_vision_override: None,
             supports_fast_override: None,
             supports_deferred_tools_override: None,
-            pricing: ModelPricing::default(),
-            subsidised_by: None,
-            discovered_free: false,
             max_output_tokens,
             turn_output_tokens: None,
             sources: FactSources::default(),
@@ -2571,44 +2088,6 @@ mod tests {
             .collect();
         let expected: Vec<Option<u32>> = [None, None].into_iter().chain(levels.map(Some)).collect();
         assert_eq!(tokens, expected);
-    }
-
-    /// A subsidy zeroes the bill while the list price stays visible as a
-    /// reference, so "covered by the subscription" and "free" read apart.
-    #[test]
-    fn subsidised_pricing_bills_zero_and_keeps_the_list_price() {
-        register_scheduled();
-        let mut model = Model::from_spec(UNPRICED_SCHEDULED_SPEC).unwrap();
-        model.pricing = PAID_PRICING;
-        model.subsidised_by = Some(Arc::from("Max"));
-        let list = model.list_cost(&INPUT_ONLY, false).unwrap();
-        assert!(list > 0.0);
-        assert_eq!(model.billed_cost(&INPUT_ONLY, false), Some(0.0));
-        assert_eq!(model.subsidised_list_cost(&INPUT_ONLY, false), Some(list));
-        assert_eq!(model.subsidy_source(), Some("Max"));
-    }
-
-    /// A subsidy must not turn "no price table" into a false `$0.000`: with
-    /// zero rates there is nothing to reference, so both costs stay `None`.
-    #[test]
-    fn subsidised_but_unpriced_model_stays_unpriced() {
-        register_scheduled();
-        let mut model = Model::from_spec(UNPRICED_SCHEDULED_SPEC).unwrap();
-        assert!(model.pricing.is_zero());
-        model.subsidised_by = Some(Arc::from("Max"));
-        assert_eq!(model.billed_cost(&INPUT_ONLY, false), None);
-        assert_eq!(model.subsidised_list_cost(&INPUT_ONLY, false), None);
-    }
-
-    /// An ordinary metered model has no list-price reference to show; the
-    /// figure only appears next to a subsidised `$0` bill.
-    #[test]
-    fn metered_model_has_no_subsidised_list_cost() {
-        register_scheduled();
-        let model = Model::from_spec(SCHEDULED_SPEC).unwrap();
-        assert!(model.billed_cost(&INPUT_ONLY, false).is_some());
-        assert_eq!(model.subsidised_list_cost(&INPUT_ONLY, false), None);
-        assert_eq!(model.subsidy_source(), None);
     }
 
     #[test_case(json!({ "supported": ["high", "bogus", 1, null, "LOW", "low", "none"] }), &[Effort::Low, Effort::High] ; "unknown_names_dropped_and_sorted")]

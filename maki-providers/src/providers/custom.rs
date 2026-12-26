@@ -8,9 +8,7 @@ use maki_storage::blocking;
 use super::responses::ResponsesProvider;
 use super::{KeyPool, ResolvedAuth};
 use crate::AgentError;
-use crate::model::{
-    FactSource, FactSources, FastPricing, Model, ModelEntry, ModelInfo, ModelPricing,
-};
+use crate::model::{FactSource, FactSources, Model, ModelEntry, ModelInfo};
 use crate::model_registry;
 use crate::provider::{ModelBatch, Provider, ProviderStatus};
 use crate::providers::Timeouts;
@@ -100,13 +98,7 @@ impl From<&ModelDef> for ModelEntry {
             supports_deferred_tools: None,
             max_output_tokens: def.max_output_tokens,
             context_window: def.context_window,
-            pricing: (def.has_pricing() || def.has_fast_pricing()).then(|| ModelPricing {
-                input: def.pricing_input.unwrap_or(0.0),
-                output: def.pricing_output.unwrap_or(0.0),
-                cache_write: def.pricing_cache_write.unwrap_or(0.0),
-                cache_read: def.pricing_cache_read.unwrap_or(0.0),
-                fast: fast_pricing(def),
-            }),
+            supports_fast: def.supports_fast,
             thinking_fields: def.thinking_fields.clone(),
             family: None,
             default: false,
@@ -115,20 +107,12 @@ impl From<&ModelDef> for ModelEntry {
     }
 }
 
-fn fast_pricing(def: &ModelDef) -> Option<FastPricing> {
-    def.has_fast_pricing().then(|| FastPricing {
-        input: def.pricing_fast_input.unwrap_or(0.0),
-        output: def.pricing_fast_output.unwrap_or(0.0),
-    })
-}
-
 fn model_from_def(
     def: &ProviderDef,
     base: &'static ProviderSpec,
     slug: &str,
     model_id: &str,
 ) -> Model {
-    let subsidy_source = def.subsidised_by.as_deref();
     let def_model = def.models.iter().find(|m| m.id == model_id);
     let mut row = def_model.map(ModelEntry::from).unwrap_or_default();
     let _ = row.inherit_like();
@@ -169,43 +153,15 @@ fn model_from_def(
         FactSource::Default
     };
 
-    let declared_pricing = row.pricing.take();
-    let _using_discovered_pricing = declared_pricing.is_none();
-    let discovered_pricing = discovered.and_then(|d| d.pricing.as_ref());
-    let pricing_source = match (&declared_pricing, discovered_pricing) {
-        (Some(_), _) => FactSource::Config,
-        (None, Some(_)) => FactSource::Discovery,
-        (None, None) => FactSource::Default,
-    };
-    let mut pricing = declared_pricing
-        .or_else(|| discovered_pricing.cloned())
-        .unwrap_or_default();
-    // Discovered pricing never carries a fast tier, so a replayed listing
-    // must not drop the one the config states.
-    if pricing.fast.is_none() {
-        pricing.fast = def_model.and_then(fast_pricing);
-    }
-    row.pricing = Some(pricing);
+    row.supports_fast |= discovered.is_some_and(ModelInfo::has_fast_tier);
     let mut model = row.to_model(slug, base, model_id.to_string());
     model.use_developer_message = def_model.is_some_and(|row| row.use_developer_message);
-    model.subsidised_by = subsidy_source.map(Arc::from);
-    if let Some(d) = discovered {
-        if d.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
-            model.discovered_free = true;
-        }
-        if d.supports_fast == Some(true)
-            || d.extra.as_ref().is_some_and(ModelInfo::fast_tier_declared)
-        {
-            model.supports_fast_override = Some(crate::model::FastSupport::Supported);
-        }
-    }
     model.name = def_model
         .and_then(|m| m.name.clone())
         .or_else(|| discovered.and_then(|d| d.name.clone()));
     model.sources = FactSources {
         context_window: context_source,
         max_output_tokens: max_output_source,
-        pricing: pricing_source,
         thinking: thinking_source,
         vision: vision_source,
     };
@@ -419,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_pricing_alone_makes_the_model_fast_capable() {
+    fn legacy_fast_fields_enable_fast_mode() {
         let slug = "fast-only-gw";
         let mut config = ProvidersConfig::default();
         config.providers.insert(
@@ -431,22 +387,16 @@ mod tests {
         );
         let _guard = maki_config::providers::set_override(config);
         let model = lookup_model(slug, "m").unwrap();
-        assert!(
-            model.supports_fast(),
-            "pricing_fast_* alone must enable fast mode"
-        );
+        assert!(model.supports_fast());
     }
 
     #[test]
-    fn cached_discovery_does_not_mask_configured_fast_pricing() {
+    fn cached_discovery_does_not_mask_configured_fast_support() {
         let slug = "fast-cached-gw";
         let model_id = "m-cached";
-        // A live answer from an earlier run, replayed from disk: pricing
-        // survives serialization, `extra` does not.
         model_registry::set_known_models(
             slug,
             vec![ModelInfo {
-                pricing: Some(ModelPricing::per_million(3.0, 15.0, 3.75, 0.3)),
                 extra: Some(
                     serde_json::json!({"service_tiers": [{"id": "priority", "name": "Fast"}]}),
                 ),
@@ -466,16 +416,13 @@ mod tests {
         config.providers.insert(
             replay_slug.clone(),
             serde_json::from_str(&format!(
-                r#"{{"models":[{{"id":"{model_id}","pricing_fast_input":6.0,"pricing_fast_output":30.0}}]}}"#
+                r#"{{"models":[{{"id":"{model_id}","supports_fast":true}}]}}"#
             ))
             .unwrap(),
         );
         let _guard = maki_config::providers::set_override(config);
         let model = lookup_model(&replay_slug, model_id).unwrap();
-        assert!(
-            model.supports_fast(),
-            "configured fast pricing must hold even when replayed discovery carries standard pricing"
-        );
+        assert!(model.supports_fast());
     }
 
     #[test]
@@ -527,12 +474,7 @@ mod tests {
                     thinking_fields: None,
                     use_developer_message: true,
                     supports_vision: None,
-                    pricing_input: None,
-                    pricing_output: None,
-                    pricing_cache_write: None,
-                    pricing_cache_read: None,
-                    pricing_fast_input: None,
-                    pricing_fast_output: None,
+                    supports_fast: false,
                     like: None,
                 }],
                 ..Default::default()
@@ -573,7 +515,7 @@ mod tests {
 
     #[test]
     #[ignore = "zai provider removed in this fork"]
-    fn like_lends_capabilities_but_not_limits_or_price() {
+    fn like_lends_capabilities_but_not_limits() {
         let model = model_from_def(
             &like_row(LIKE_TARGET, ""),
             &RESPONSES_SPEC,
@@ -586,7 +528,6 @@ mod tests {
         assert_eq!(model.sources.context_window, FactSource::Default);
         assert_eq!(model.context_window, RESPONSES_SPEC.fallback_context_window);
         assert_eq!(model.max_output_tokens, RESPONSES_SPEC.fallback_max_output);
-        assert!(model.pricing.is_zero());
     }
 
     #[test]
@@ -692,66 +633,8 @@ mod tests {
         discovered_vision_flows_into_custom_model(None, None, Some(LIKE_TARGET), false);
     }
 
-    const ENDPOINT_INPUT_PRICE: f64 = 0.5;
-    const ENDPOINT_OUTPUT_PRICE: f64 = 1.5;
-    const DECLARED_INPUT_PRICE: f64 = 3.0;
-    const DECLARED_OUTPUT_PRICE: f64 = 15.0;
-
-    fn seed_discovered_pricing(slug: &str, model_id: &str, pricing: ModelPricing) {
-        crate::model_registry::set_known_models(
-            slug,
-            vec![ModelInfo {
-                pricing: Some(pricing),
-                ..ModelInfo::id_only(model_id.to_string())
-            }],
-        );
-    }
-
     #[test]
-    fn discovered_pricing_fills_a_model_with_no_declared_rates() {
-        let slug = "custom-discovery-pricing-test";
-        let model_id = "endpoint-priced";
-        seed_discovered_pricing(
-            slug,
-            model_id,
-            ModelPricing::per_million(ENDPOINT_INPUT_PRICE, ENDPOINT_OUTPUT_PRICE, 0.0, 0.0),
-        );
-
-        let model = model_from_def(&responses_def(model_id), &RESPONSES_SPEC, slug, model_id);
-        assert_eq!(model.pricing.input, ENDPOINT_INPUT_PRICE);
-        assert_eq!(model.pricing.output, ENDPOINT_OUTPUT_PRICE);
-    }
-
-    #[test]
-    fn declared_pricing_wins_over_discovered_pricing() {
-        let slug = "custom-declared-pricing-test";
-        let model_id = "declared-price-wins";
-        seed_discovered_pricing(
-            slug,
-            model_id,
-            ModelPricing::per_million(ENDPOINT_INPUT_PRICE, ENDPOINT_OUTPUT_PRICE, 0.0, 0.0),
-        );
-        let mut def = responses_def(model_id);
-        def.models[0].pricing_input = Some(DECLARED_INPUT_PRICE);
-        def.models[0].pricing_output = Some(DECLARED_OUTPUT_PRICE);
-
-        let model = model_from_def(&def, &RESPONSES_SPEC, slug, model_id);
-        assert_eq!(model.pricing.input, DECLARED_INPUT_PRICE);
-        assert_eq!(model.pricing.output, DECLARED_OUTPUT_PRICE);
-    }
-
-    #[test]
-    fn discovered_zero_price_marks_the_model_free() {
-        let slug = "custom-discovery-free-test";
-        let model_id = "endpoint-free";
-        seed_discovered_pricing(slug, model_id, ModelPricing::ZERO);
-
-        let model = model_from_def(&responses_def(model_id), &RESPONSES_SPEC, slug, model_id);
-        assert!(model.is_free());
-    }
-
-    #[test]
-    fn custom_model_inherits_discovered_requires_thinking_and_pricing() {
+    fn custom_model_inherits_discovered_requires_thinking() {
         let slug = "magpie-gw";
         let model_id = "group/grok-4.7";
         crate::model_registry::set_known_models(
@@ -761,13 +644,6 @@ mod tests {
                 name: None,
                 context_window: Some(500000),
                 max_output_tokens: Some(500000),
-                pricing: Some(ModelPricing {
-                    input: 2.0,
-                    output: 6.0,
-                    cache_read: 0.5,
-                    cache_write: 0.0,
-                    fast: None,
-                }),
                 supports_thinking: Some(true),
                 supports_vision: Some(true),
                 supports_audio: None,
@@ -796,8 +672,6 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(500000));
         assert!(model.supports_thinking());
         assert!(model.requires_thinking());
-        assert_eq!(model.pricing.input, 2.0);
-        assert_eq!(model.pricing.output, 6.0);
 
         // When user asks for Off, it is clamped to minimal (snapped to low on dialect)
         let opts = crate::RequestOptions {

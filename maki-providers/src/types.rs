@@ -2045,23 +2045,18 @@ pub struct ProviderUsage {
     /// Per-model breakdown of the current UTC day, when the provider exposes
     /// one. The window is part of the contract: the modal labels these rows as
     /// today's, so a provider reporting a month or a lifetime needs its own
-    /// field rather than this one. Sorted by the provider (typically spend
-    /// desc).
+    /// field rather than this one. Sorted by the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_model_today: Vec<ModelUsageRow>,
 }
 
-/// One row of a provider-reported per-model usage table. Money is kept as
-/// integer micro-dollars to keep `ProviderUsage` in `Eq` territory for tests;
-/// callers format at the UI layer.
+/// One row of a provider-reported per-model token usage table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsageRow {
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
-    /// Spend in micro-dollars (1_000_000 = $1.00).
-    pub spend_microdollars: u64,
 }
 
 /// A single quota window (e.g. a 5-hour or weekly token quota).
@@ -2080,7 +2075,7 @@ pub struct UsageLimit {
         deserialize_with = "deserialize_reset_at"
     )]
     pub reset_at: Option<u64>,
-    /// Extra provider-supplied context, e.g. "$2.33 spent" for usage credits.
+    /// Extra provider-supplied context for this quota window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -3427,9 +3422,6 @@ mod tests {
             supports_vision_override: Some(spec.family.supports_vision()),
             supports_fast_override: None,
             supports_deferred_tools_override: None,
-            pricing: crate::model::ModelPricing::default(),
-            subsidised_by: None,
-            discovered_free: false,
             max_output_tokens: Some(8192),
             turn_output_tokens: None,
             sources: FactSources::default(),
@@ -3586,7 +3578,7 @@ mod tests {
         ));
     }
 
-    const USAGE_LABEL: &str = "Spend";
+    const USAGE_LABEL: &str = "Tokens";
     const RESET_MILLIS: u64 = 1_790_812_800_250;
 
     #[test_case(json!(RESET_MILLIS), Some(RESET_MILLIS) ; "epoch_millis")]

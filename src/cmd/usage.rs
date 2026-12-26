@@ -12,14 +12,13 @@ use jiff::tz::TimeZone;
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::UsagePeriod;
-use maki_providers::{Model, model_cost, settle_session};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::paths::canonicalize_strict;
 use maki_storage::sessions::{SESSIONS_DIR, SessionUsage, StoredTokenUsage, usage_all};
 use maki_storage::usage::{TurnUsage, usage_scan};
 
-const HEADERS: [&str; 8] = [
+const HEADERS: [&str; 7] = [
     "PERIOD",
     "MODEL",
     "INPUT",
@@ -27,20 +26,12 @@ const HEADERS: [&str; 8] = [
     "CACHE_READ",
     "CACHE_CREATE",
     "TOTAL",
-    "COST",
 ];
 const COLUMN_GAP: &str = "  ";
 const TOTAL_ROW_LABEL: &str = "TOTAL";
 const NO_USAGE: &str = "No usage found";
-const COST_PREFIX: &str = "$";
-const NO_COST: &str = "-";
 
-const NOTE_BUCKETING: &str = "Each recorded round counts toward the period it was billed in. A session with no recorded rounds counts toward the period it began in.";
-
-/// Unpriced rows estimate at standard list rates. Recorded turns keep the cost
-/// they were billed, and the fast flag is a live setting, so pricing history
-/// with it would reprice turns the user did not run fast.
-const STANDARD_RATES: bool = false;
+const NOTE_BUCKETING: &str = "Each recorded round counts toward the period it ran in. A session with no recorded rounds counts toward the period it began in.";
 
 const DAY_FORMAT: &str = "%Y-%m-%d";
 const WEEK_FORMAT: &str = "%G-W%V";
@@ -84,10 +75,10 @@ pub fn run(opts: Options, storage: &StateDir) -> Result<()> {
             }
         }
     }
-    // A ledger outlives the session it bills for, so a deleted chat still
+    // A ledger outlives the session it records, so a deleted chat still
     // counts toward the month it ran in.
     for rows in ledgers.iter().filter(|(id, _)| !live.contains(id)) {
-        attribute_orphan(rows.1, &opts, &tz, cwd.as_deref(), &range, &mut usage);
+        record_rounds(rows.1, &opts, &tz, cwd.as_deref(), &range, &mut usage);
     }
     if opts.json {
         println!(
@@ -207,9 +198,9 @@ fn period_of(epoch: u64, period: UsagePeriod, tz: &TimeZone) -> Option<String> {
 }
 
 /// Attribute one session's recorded rounds. A round keeps the model it ran on
-/// and lands in the period it was billed in, which a session file cannot answer
+/// and lands in the period it ran in, which a session file cannot answer
 /// because it keeps one start date and one model for the whole session. Each
-/// round is filtered by the project it was billed in, because a session that
+/// round is filtered by the project it ran in, because a session that
 /// moved directories does not keep all its rounds in one place.
 fn attribute_rounds(
     session: &SessionUsage,
@@ -221,20 +212,7 @@ fn attribute_rounds(
     usage: &mut Accumulator,
 ) {
     let filters = Filters::new(opts);
-    let model = Model::from_spec(&session.model).ok();
-    for row in rows {
-        if !cwd.is_none_or(|cwd| row.cwd == cwd) || !range.keeps(row.at) {
-            continue;
-        }
-        let Some(period) = period_of(row.at, opts.period, tz) else {
-            continue;
-        };
-        let mut priced = row.usage;
-        if let Some(model) = &model {
-            priced.cost = model_cost(&row.model, &priced, model, STANDARD_RATES);
-        }
-        usage.add_model(&period, &row.model, priced, &filters);
-    }
+    record_rounds(rows, opts, tz, cwd, range, usage);
     // The leftover has no round to read a project from, so it follows the
     // session's own directory.
     if !in_project(session, cwd) || !range.keeps(session.created_at) {
@@ -242,37 +220,15 @@ fn attribute_rounds(
     }
     // A session records totals its rounds need not cover, a compaction round
     // for one and every round written before the ledger existed. Nothing says
-    // when those were billed, so they land in the period it started in.
+    // when those ran, so they land in the period it started in.
     let Some(period) = period_of(session.created_at, opts.period, tz) else {
         return;
     };
     for (spec, gap) in leftover(session, rows) {
-        let mut priced = gap;
-        if let Some(model) = &model {
-            priced.cost = model_cost(&spec, &gap, model, STANDARD_RATES);
-        }
-        usage.add_model(&period, &spec, priced, &filters);
+        usage.add_model(&period, &spec, gap, &filters);
     }
 }
 
-/// `total` past what the rounds claimed, in tokens and in what was paid. The
-/// stored price goes with the tokens, because a subscription session recorded
-/// what it actually paid and re-estimating it at list rates would invent a
-/// bill. A claim never exceeds the total, so both saturate.
-fn past_paid(total: &StoredTokenUsage, claimed: &StoredTokenUsage) -> StoredTokenUsage {
-    let mut gap = past(total, claimed);
-    gap.cost = match (total.cost, claimed.cost) {
-        (Some(paid), Some(billed)) => Some((paid - billed).max(0.0)),
-        (Some(paid), None) => Some(paid),
-        (None, _) => None,
-    };
-    gap
-}
-
-/// What the session recorded that no round claimed, per model. Splitting it per
-/// model keeps a session that moved models from pricing its whole remainder
-/// against the last one. The part past the breakdown that a headless run never
-/// splits lands under the model it recorded.
 fn leftover(session: &SessionUsage, rows: &[TurnUsage]) -> HashMap<String, StoredTokenUsage> {
     let mut claimed: HashMap<String, StoredTokenUsage> = HashMap::new();
     let mut total = StoredTokenUsage::default();
@@ -283,22 +239,20 @@ fn leftover(session: &SessionUsage, rows: &[TurnUsage]) -> HashMap<String, Store
     let mut left: HashMap<String, StoredTokenUsage> = HashMap::new();
     let mut placed = StoredTokenUsage::default();
     for (spec, recorded) in &session.usage_by_spec {
-        let share = past_paid(recorded, &claimed.get(spec).copied().unwrap_or_default());
+        let share = past(recorded, &claimed.get(spec).copied().unwrap_or_default());
         placed += share;
         if !is_zero(&share) {
             left.insert(spec.clone(), share);
         }
     }
-    let rest = past_paid(&past_paid(&session.total, &total), &placed);
+    let rest = past(&past(&session.total, &total), &placed);
     if !is_zero(&rest) {
         *left.entry(session.model.clone()).or_default() += rest;
     }
     left
 }
 
-/// The rounds of a session that no longer exists. They carry their own project,
-/// since the session file that named it is gone.
-fn attribute_orphan(
+fn record_rounds(
     rows: &[TurnUsage],
     opts: &Options,
     tz: &TimeZone,
@@ -311,14 +265,9 @@ fn attribute_orphan(
         if !cwd.is_none_or(|cwd| row.cwd == cwd) || !range.keeps(row.at) {
             continue;
         }
-        let Some(period) = period_of(row.at, opts.period, tz) else {
-            continue;
-        };
-        let mut priced = row.usage;
-        if let Ok(model) = Model::from_spec(&row.model) {
-            priced.cost = model_cost(&row.model, &priced, &model, STANDARD_RATES);
+        if let Some(period) = period_of(row.at, opts.period, tz) {
+            usage.add_model(&period, &row.model, row.usage, &filters);
         }
-        usage.add_model(&period, &row.model, priced, &filters);
     }
 }
 
@@ -330,32 +279,9 @@ fn attribute(session: &SessionUsage, opts: &Options, tz: &TimeZone, usage: &mut 
         return;
     };
     let filters = Filters::new(opts);
-    let mut by_model = session.usage_by_spec.clone();
-    let gap = breakdown_gap(&session.total, &session.usage_by_spec);
-    let model = Model::from_spec(&session.model).ok();
-    if !is_zero(&gap) {
-        let mut priced_gap = gap;
-        // Price the gap before merging: a row that already stores a cost would
-        // otherwise keep it and hide the gap's price.
-        if let Some(model) = &model {
-            priced_gap.cost = model_cost(&session.model, &gap, model, STANDARD_RATES);
-        }
-        *by_model.entry(session.model.clone()).or_default() += priced_gap;
-    }
-    if let Some(model) = &model {
-        settle_session(&session.total.into(), &mut by_model, model, STANDARD_RATES);
-    }
-    for (spec, entry) in by_model {
+    for (spec, entry) in leftover(session, &[]) {
         usage.add_model(&period, &spec, entry, &filters);
     }
-}
-
-/// The session total past the per-model breakdown sum, in tokens.
-fn breakdown_gap(
-    total: &StoredTokenUsage,
-    specs: &HashMap<String, StoredTokenUsage>,
-) -> StoredTokenUsage {
-    past(total, &sum_specs(specs))
 }
 
 /// `total` past what the rounds claimed, in tokens. A claim never exceeds the
@@ -366,8 +292,6 @@ fn past(total: &StoredTokenUsage, claimed: &StoredTokenUsage) -> StoredTokenUsag
         output: total.output.saturating_sub(claimed.output),
         cache_creation: total.cache_creation.saturating_sub(claimed.cache_creation),
         cache_read: total.cache_read.saturating_sub(claimed.cache_read),
-        cost: None,
-        subsidised_list_cost: None,
     }
 }
 
@@ -451,7 +375,6 @@ struct Row {
     cache_read: u64,
     cache_creation: u64,
     total: u64,
-    cost: Option<f64>,
 }
 
 #[derive(serde::Serialize)]
@@ -462,7 +385,6 @@ struct PeriodTotal {
     cache_read: u64,
     cache_creation: u64,
     total: u64,
-    cost: Option<f64>,
 }
 
 fn report(usage: &Accumulator, opts: &Options) -> Report {
@@ -494,7 +416,6 @@ fn period_totals(usage: &Accumulator) -> Vec<PeriodTotal> {
             cache_read: usage.cache_read,
             cache_creation: usage.cache_creation,
             total: usage.total(),
-            cost: usage.cost,
         })
         .collect()
 }
@@ -535,7 +456,6 @@ fn row(period: &str, spec: &str, usage: StoredTokenUsage) -> Row {
         cache_read: usage.cache_read,
         cache_creation: usage.cache_creation,
         total: usage.total(),
-        cost: usage.cost,
     }
 }
 
@@ -549,7 +469,7 @@ fn granularity(period: UsagePeriod) -> String {
 }
 
 fn render_table(usage: &Accumulator) {
-    let mut rows: Vec<[String; 8]> = Vec::new();
+    let mut rows: Vec<[String; HEADERS.len()]> = Vec::new();
     let mut period: Option<&str> = None;
     let mut subtotal = StoredTokenUsage::default();
     for (entry_period, spec, entry) in sorted_entries(usage) {
@@ -567,7 +487,7 @@ fn render_table(usage: &Accumulator) {
         rows.push(cells(period, TOTAL_ROW_LABEL, subtotal));
     }
     let total = usage.total_row();
-    if !rows.is_empty() && (total.total() > 0 || total.cost.is_some()) {
+    if !rows.is_empty() && total.total() > 0 {
         rows.push(cells(TOTAL_ROW_LABEL, "", total));
     }
     let mut out = String::new();
@@ -582,7 +502,7 @@ fn render_table(usage: &Accumulator) {
         }
         out.push_str(&format_row(&HEADERS, &widths));
         for row in &rows {
-            let cells: [&str; 8] = std::array::from_fn(|i| row[i].as_str());
+            let cells: [&str; HEADERS.len()] = std::array::from_fn(|i| row[i].as_str());
             out.push('\n');
             out.push_str(&format_row(&cells, &widths));
         }
@@ -590,7 +510,7 @@ fn render_table(usage: &Accumulator) {
     println!("{out}\n{NOTE_BUCKETING}");
 }
 
-fn cells(period: &str, model: &str, usage: StoredTokenUsage) -> [String; 8] {
+fn cells(period: &str, model: &str, usage: StoredTokenUsage) -> [String; HEADERS.len()] {
     [
         period.to_owned(),
         model.to_owned(),
@@ -599,7 +519,6 @@ fn cells(period: &str, model: &str, usage: StoredTokenUsage) -> [String; 8] {
         fmt_tokens(usage.cache_read),
         fmt_tokens(usage.cache_creation),
         fmt_tokens(usage.total()),
-        fmt_cost(usage.cost),
     ]
 }
 
@@ -615,11 +534,7 @@ fn fmt_tokens(n: u64) -> String {
     grouped
 }
 
-fn fmt_cost(cost: Option<f64>) -> String {
-    cost.map_or(NO_COST.to_owned(), |c| format!("{COST_PREFIX}{c:.2}"))
-}
-
-fn format_row(cells: &[&str; 8], widths: &[usize; 8]) -> String {
+fn format_row(cells: &[&str; HEADERS.len()], widths: &[usize; HEADERS.len()]) -> String {
     let mut line = String::new();
     for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
         if i > 0 {
@@ -649,8 +564,6 @@ mod tests {
     const USAGE_DAY_B: Tokens = (30, 40, 15, 8);
     const USAGE_SUM: Tokens = (40, 60, 20, 10);
     const NO_TOKENS: Tokens = (0, 0, 0, 0);
-    const RECORDED_COST: f64 = 1.25;
-    const RECORDED_PAID: f64 = 0.75;
     const DAY: u64 = 86_400;
 
     #[test_case(UsagePeriod::Day, EPOCH, "2026-01-02" ; "day")]
@@ -699,8 +612,6 @@ mod tests {
                             output: *output,
                             cache_creation: *cache_creation,
                             cache_read: *cache_read,
-                            cost: None,
-                            subsidised_list_cost: None,
                         },
                     )
                 })
@@ -710,8 +621,6 @@ mod tests {
                 output,
                 cache_creation,
                 cache_read,
-                cost: None,
-                subsidised_list_cost: None,
             },
         }
     }
@@ -727,8 +636,6 @@ mod tests {
                 output,
                 cache_creation,
                 cache_read,
-                cost: None,
-                subsidised_list_cost: None,
             },
         }
     }
@@ -823,28 +730,6 @@ mod tests {
 
         let row = spec(&usage, "2026-01-02", "retired/model");
         assert_eq!(tokens(&row), USAGE_DAY_A);
-        assert_eq!(row.cost, None);
-    }
-
-    #[test]
-    fn a_breakdownless_session_gets_a_cost_for_a_priced_model() {
-        const PRICED_SPEC: &str = "usage-priced/model";
-        let _home = maki_providers::test_support::isolated_home();
-        let config_dir = maki_storage::paths::config_dir().unwrap();
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.toml"),
-            "[usage-priced]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
-             [[usage-priced.models]]\nid = \"model\"\n\
-             pricing_input = 3.0\npricing_output = 15.0\n\
-             pricing_cache_write = 3.75\npricing_cache_read = 0.30\n",
-        )
-        .unwrap();
-        let mut usage = Accumulator::default();
-        let headless = session(EPOCH, PRICED_SPEC, &[], USAGE_DAY_A);
-        attribute(&headless, &default_opts(), &TimeZone::UTC, &mut usage);
-
-        assert!(spec(&usage, "2026-01-02", PRICED_SPEC).cost.is_some());
     }
 
     #[test]
@@ -857,39 +742,6 @@ mod tests {
 
         assert_eq!(spec(&usage, "2026-01-02", SONNET).input, USAGE_DAY_A.0);
         assert_eq!(tokens(&spec(&usage, "2026-01-02", GLM)), USAGE_DAY_B);
-    }
-
-    #[test]
-    fn a_headless_gap_prices_on_top_of_a_same_model_recorded_cost() {
-        const PRICED_SPEC: &str = "usage-priced/model";
-        let _home = maki_providers::test_support::isolated_home();
-        let config_dir = maki_storage::paths::config_dir().unwrap();
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.toml"),
-            "[usage-priced]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
-             [[usage-priced.models]]\nid = \"model\"\n\
-             pricing_input = 3.0\npricing_output = 15.0\n\
-             pricing_cache_write = 3.75\npricing_cache_read = 0.30\n",
-        )
-        .unwrap();
-        let mut usage = Accumulator::default();
-        // The TUI part ran on PRICED_SPEC and stored a cost; headless turns
-        // continued on the same model and only grew the total.
-        let mut continued = session(EPOCH, PRICED_SPEC, &[(PRICED_SPEC, USAGE_DAY_A)], USAGE_SUM);
-        continued.usage_by_spec.get_mut(PRICED_SPEC).unwrap().cost = Some(RECORDED_COST);
-        attribute(&continued, &default_opts(), &TimeZone::UTC, &mut usage);
-
-        let row = spec(&usage, "2026-01-02", PRICED_SPEC);
-        assert_eq!(tokens(&row), USAGE_SUM);
-        // The gap is priced at list rates and added to the recorded cost, not
-        // hidden behind it.
-        let gap = breakdown_gap(&continued.total, &continued.usage_by_spec);
-        let list = Model::from_spec(PRICED_SPEC)
-            .unwrap()
-            .list_cost(&gap.into(), STANDARD_RATES)
-            .unwrap();
-        assert_eq!(row.cost, Some(RECORDED_COST + list));
     }
 
     #[test_case(Some("SONNET"), None ; "model_substring_is_case_insensitive")]
@@ -933,8 +785,6 @@ mod tests {
             attribute(s, &opts, &TimeZone::UTC, &mut usage);
         }
 
-        // The rows add up to the sessions' own totals. Cost is not compared:
-        // the scan reads tokens only, and settling prices rows no scan stored.
         let expected = sum_usage([per_model.total, breakdownless.total, empty.total]);
         assert_eq!(tokens(&usage.total_row()), tokens(&expected));
 
@@ -1086,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_round_lands_in_the_period_and_under_the_model_it_billed_on() {
+    fn a_round_lands_in_the_period_and_under_the_model_it_ran_on() {
         let mut usage = Accumulator::default();
         let s = session(EPOCH, SONNET, &[], USAGE_SUM);
         attribute_rounds(
@@ -1123,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn a_range_keeps_the_rounds_billed_inside_it() {
+    fn a_range_keeps_the_rounds_recorded_inside_it() {
         let mut usage = Accumulator::default();
         let s = session(EPOCH, SONNET, &[], USAGE_SUM);
         attribute_rounds(
@@ -1171,7 +1021,7 @@ mod tests {
     #[test]
     fn a_session_that_moved_models_keeps_each_models_own_remainder() {
         let mut usage = Accumulator::default();
-        // The ledger only saw the GLM rounds, so the session's Sonnet spend is
+        // The ledger only saw the GLM rounds, so the session's Sonnet usage is
         // unclaimed and must stay Sonnet rather than follow the last model.
         let s = session(
             EPOCH,
@@ -1196,7 +1046,7 @@ mod tests {
     fn a_deleted_sessions_rounds_answer_to_the_project_they_carry() {
         let rows = [round(EPOCH, SONNET, USAGE_DAY_A)];
         let mut same = Accumulator::default();
-        attribute_orphan(
+        record_rounds(
             &rows,
             &default_opts(),
             &TimeZone::UTC,
@@ -1207,7 +1057,7 @@ mod tests {
         assert_eq!(tokens(&spec(&same, "2026-01-02", SONNET)), USAGE_DAY_A);
 
         let mut other = Accumulator::default();
-        attribute_orphan(
+        record_rounds(
             &rows,
             &default_opts(),
             &TimeZone::UTC,
@@ -1224,8 +1074,8 @@ mod tests {
 
     #[test]
     fn a_live_sessions_rounds_answer_to_the_project_they_carry() {
-        // A session that moved directories keeps its spend where each round was
-        // billed, the same rule a deleted session's rounds follow.
+        // Each round belongs to the project where it ran, even after the
+        // session moves or is deleted.
         let rows = [
             round_in(PROJECT, EPOCH, SONNET, USAGE_DAY_A),
             round_in("/other/project", EPOCH + DAY, GLM, USAGE_DAY_B),
@@ -1246,7 +1096,7 @@ mod tests {
         assert_eq!(
             tokens(&spec(&here, "2026-01-03", GLM)),
             NO_TOKENS,
-            "the moved round bills to its own project"
+            "the moved round belongs to its own project"
         );
 
         let mut there = Accumulator::default();
@@ -1261,21 +1111,5 @@ mod tests {
         );
         assert_eq!(tokens(&spec(&there, "2026-01-02", SONNET)), NO_TOKENS);
         assert_eq!(tokens(&spec(&there, "2026-01-03", GLM)), USAGE_DAY_B);
-    }
-
-    #[test]
-    fn the_unclaimed_spend_keeps_what_it_was_recorded_to_cost() {
-        // A subscription session stored what it actually paid. Repricing its
-        // unclaimed share at list rates would invent a bill for that month.
-        let mut s = session(EPOCH, GLM, &[(SONNET, USAGE_DAY_A)], USAGE_DAY_A);
-        s.usage_by_spec.get_mut(SONNET).unwrap().cost = Some(RECORDED_PAID);
-        s.total.cost = Some(RECORDED_PAID);
-
-        let left = leftover(&s, &[]);
-        assert_eq!(
-            left.get(SONNET).and_then(|usage| usage.cost),
-            Some(RECORDED_PAID),
-            "the recorded price survives instead of a list-rate guess"
-        );
     }
 }

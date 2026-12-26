@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::env;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -37,7 +36,10 @@ const CONTEXT_BAR_WIDTH: usize = 10;
 const CONTEXT_BAR_PREFIX: &str = "  [";
 const CONTEXT_BAR_SUFFIX: &str = "]";
 
-pub(crate) fn context_bar_spans(context_size: u32, context_window: u32) -> (f64, Vec<Span<'static>>) {
+pub(crate) fn context_bar_spans(
+    context_size: u32,
+    context_window: u32,
+) -> (f64, Vec<Span<'static>>) {
     let (ratio, pct) = if context_window > 0 {
         let r = context_size as f64 / context_window as f64;
         (r, r * 100.0)
@@ -66,19 +68,8 @@ pub(crate) fn context_bar_spans(context_size: u32, context_window: u32) -> (f64,
 }
 
 pub struct UsageStats {
-    /// The whole session's bill, drawn next to the focused chat's own once
-    /// subagents make the two differ.
-    pub global_cost: Option<f64>,
     pub context_size: u32,
-    pub cost: Option<f64>,
-    /// What this chat's turns would have cost at the provider's published list
-    /// price, shown next to `cost` only when the model is subsidised.
-    pub list_cost: Option<f64>,
-    /// Name of the subscription covering the bill (e.g. `"Max"`). `None`
-    /// on every non-subsidised model, which keeps the list-price figure hidden.
-    pub subsidy_source: Option<Arc<str>>,
     pub context_window: u32,
-    pub show_global: bool,
 }
 
 /// Everything on the bar that moves with the clock. The view draws from it and
@@ -350,32 +341,10 @@ impl StatusBar {
                 rest_spans.extend(yolo_span);
 
                 let dim_style = theme::current().status_dim;
-                let fg_style = Style::new().fg(theme::current().foreground);
                 rest_spans.extend(bar_spans);
 
                 let window = format_tokens(ctx.stats.context_window).to_uppercase();
-                rest_spans.push(Span::styled(format!(" {pct:.1}%/{window}"), dim_style));
-
-                let cost_text = match (
-                    ctx.stats.cost,
-                    ctx.stats.list_cost,
-                    &ctx.stats.subsidy_source,
-                ) {
-                    (Some(cost), Some(list), Some(source)) if list > 0.0 => {
-                        format!(" ${cost:.3} (~${list:.3} {source}) ")
-                    }
-                    (Some(cost), _, _) => format!(" ${cost:.3} "),
-                    (None, _, _) => " ".to_string(),
-                };
-                rest_spans.push(Span::styled(cost_text, fg_style));
-
-                if let Some(global) = ctx.stats.global_cost.filter(|_| ctx.stats.show_global) {
-                    let global_text = format!(" \u{03a3}${global:.3} ");
-                    rest_spans.push(Span::styled(
-                        global_text,
-                        Style::new().fg(theme::current().foreground),
-                    ));
-                }
+                rest_spans.push(Span::styled(format!(" {pct:.1}%/{window} "), dim_style));
 
                 let reserved = left_spans
                     .iter()
@@ -541,11 +510,6 @@ mod tests {
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
     const CONTEXT_SIZE: u32 = 12_000;
-    const CHAT_COST: f64 = 0.25;
-    const CHAT_COST_TEXT: &str = "$0.250";
-    const SESSION_COST: f64 = 1.5;
-    const SESSION_COST_TEXT: &str = "\u{03a3}$1.500";
-    const SIGMA: char = '\u{03a3}';
     const RETRY_MESSAGE: &str = "rate limited";
     const RETRY_ATTEMPT: u32 = 2;
     const COUNTDOWN: &str = "retrying in";
@@ -556,19 +520,6 @@ mod tests {
     };
     /// Long enough that the countdown cannot lapse mid-render.
     const RETRY_DELAY: Duration = Duration::from_secs(600);
-
-    fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {
-        render_status(&Status::Idle, global_cost, show_global, yolo)
-    }
-
-    fn render_status(
-        status: &Status,
-        global_cost: Option<f64>,
-        show_global: bool,
-        yolo: bool,
-    ) -> String {
-        draw(&context(status, global_cost, show_global, yolo))
-    }
 
     fn draw(ctx: &StatusBarContext<'_>) -> String {
         draw_bar(&StatusBar::new(FLASH_TTL), ctx)
@@ -581,12 +532,7 @@ mod tests {
         crate::components::buffer_text(terminal.backend().buffer())
     }
 
-    fn context<'a>(
-        status: &'a Status,
-        global_cost: Option<f64>,
-        show_global: bool,
-        yolo: bool,
-    ) -> StatusBarContext<'a> {
+    fn context(status: &Status, yolo: bool) -> StatusBarContext<'_> {
         StatusBarContext {
             status,
             motion: STILL,
@@ -594,13 +540,8 @@ mod tests {
             mode_style: Style::new(),
             model_id: MODEL_ID,
             stats: UsageStats {
-                global_cost,
                 context_size: CONTEXT_SIZE,
-                cost: Some(CHAT_COST),
-                list_cost: None,
-                subsidy_source: None,
                 context_window: crate::components::TEST_CONTEXT_WINDOW,
-                show_global,
             },
             auto_scroll: true,
             chat_name: None,
@@ -621,7 +562,7 @@ mod tests {
     #[test_case(true  => true  ; "a_restricted_folder_says_so")]
     #[test_case(false => false ; "a_trusted_folder_stays_quiet")]
     fn the_bar_advertises_restricted(restricted: bool) -> bool {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.restricted = restricted;
 
         draw(&ctx).contains(RESTRICTED_LABEL.trim())
@@ -629,46 +570,11 @@ mod tests {
 
     #[test]
     fn plugin_segments_render_with_their_style() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.plugin_segments = vec![("2 running".into(), "error".into())];
 
         let text = draw(&ctx);
         assert!(text.contains("[2 running]"), "{text}");
-    }
-
-    /// The sigma is the whole session's bill, and only the session can hand it
-    /// over. Pricing the focused chat's counters instead (what the bar used to
-    /// do) tells the user a paid session was free, or bills another chat's
-    /// tokens at this model's rates. A lone chat has nothing extra to show.
-    #[test_case(Some(SESSION_COST), true  => true  ; "subagents_add_the_session_total")]
-    #[test_case(Some(SESSION_COST), false => false ; "single_chat_shows_its_own_cost_only")]
-    #[test_case(None,               true  => false ; "unpriced_session_claims_nothing")]
-    fn session_total_appears_only_when_there_is_one_to_show(
-        global_cost: Option<f64>,
-        show_global: bool,
-    ) -> bool {
-        let text = render(global_cost, show_global, false);
-        text.contains(SESSION_COST_TEXT)
-    }
-
-    #[test]
-    fn status_bar_omits_cost_when_stats_have_no_cost() {
-        let with_cost = context(&Status::Idle, None, false, false);
-        assert!(draw(&with_cost).contains(CHAT_COST_TEXT));
-
-        let mut ctx = context(&Status::Idle, None, false, false);
-        ctx.stats.cost = None;
-        ctx.stats.list_cost = None;
-        ctx.stats.global_cost = None;
-        let drawn = draw(&ctx);
-        assert!(
-            !drawn.contains('$'),
-            "drawn status bar should not contain '$': {drawn}"
-        );
-        assert!(
-            !drawn.contains(SIGMA),
-            "drawn status bar should not contain sigma: {drawn}"
-        );
     }
 
     /// Yolo now outlives the process that turned it on, so the one-shot flash
@@ -676,7 +582,7 @@ mod tests {
     #[test_case(true  => true  ; "a_bypassed_session_says_so")]
     #[test_case(false => false ; "a_prompting_session_stays_quiet")]
     fn the_bar_advertises_yolo(yolo: bool) -> bool {
-        render(None, false, yolo).contains(YOLO_LABEL.trim())
+        draw(&context(&Status::Idle, yolo)).contains(YOLO_LABEL.trim())
     }
 
     /// The path and the model are there all day, so a message answering
@@ -687,7 +593,7 @@ mod tests {
         bar.cwd_branch = LONG_CWD.into();
         bar.flash(LONG_FLASH.into());
 
-        let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
+        let text = draw_bar(&bar, &context(&Status::Idle, false));
 
         assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
     }
@@ -698,7 +604,7 @@ mod tests {
             message: "something went wrong".into(),
             since: Instant::now(),
         };
-        let text = render_status(&status, None, false, true);
+        let text = draw(&context(&status, true));
         assert!(text.contains(YOLO_LABEL.trim()), "{text}");
     }
 
@@ -878,7 +784,7 @@ mod tests {
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + delay,
         };
-        let mut ctx = context(&Status::Streaming, None, false, false);
+        let mut ctx = context(&Status::Streaming, false);
         ctx.motion.retry = Some(&retry);
 
         let text = draw(&ctx);
@@ -895,8 +801,8 @@ mod tests {
     #[test_case(false, true  ; "restoring")]
     fn a_spinner_is_drawn_exactly_while_the_bar_claims_frames(working: bool, restoring: bool) {
         let bar = StatusBar::new(FLASH_TTL);
-        let still = context(&Status::Idle, None, false, false);
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let still = context(&Status::Idle, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.motion = Motion {
             working,
             restoring,
@@ -917,7 +823,7 @@ mod tests {
 
     #[test]
     fn status_bar_renders_model_name() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.model_id = "GPT-6.1 Sol";
         let text = draw(&ctx);
         assert!(text.contains("GPT-6.1 Sol"), "{text}");
@@ -927,7 +833,7 @@ mod tests {
     #[test_case(745_000, 1_000_000, "[███████░░░] 74.5%/1.0M"     ; "three_quarters")]
     #[test_case(1_000_000, 1_000_000, "[██████████] 100.0%/1.0M" ; "full")]
     fn context_bar_renders_progress_and_percentage(size: u32, window: u32, expected: &str) {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.stats.context_size = size;
         ctx.stats.context_window = window;
         let text = draw(&ctx);
@@ -936,7 +842,7 @@ mod tests {
 
     #[test]
     fn context_bar_uses_theme_styles() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.stats.context_size = 500_000;
         ctx.stats.context_window = 1_000_000;
         let mut terminal =
@@ -960,15 +866,10 @@ mod tests {
             let cell = buffer.cell((x, 0)).unwrap();
             cell.symbol() == "%" && cell.fg == dim_fg
         });
-        let has_cost_fg = (0..buffer.area.width).any(|x| {
-            let cell = buffer.cell((x, 0)).unwrap();
-            cell.symbol() == "$" && cell.fg == theme::current().foreground
-        });
 
         assert!(has_progress_bar);
         assert!(has_bracket);
         assert!(has_percentage_dim);
-        assert!(has_cost_fg);
     }
 
     #[test_case(Duration::from_secs(0), "00:00" ; "zero")]
@@ -986,7 +887,7 @@ mod tests {
 
     #[test]
     fn status_bar_renders_elapsed_time_when_present() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.mode_label = "BUILD".into();
         ctx.elapsed_time = Some(Duration::from_secs(65));
         let text = draw(&ctx);
@@ -995,7 +896,7 @@ mod tests {
 
     #[test]
     fn status_bar_omits_elapsed_time_when_none() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.mode_label = "BUILD".into();
         ctx.elapsed_time = None;
         let text = draw(&ctx);
@@ -1005,7 +906,7 @@ mod tests {
     #[test_case(Some("run parser tests"), true ; "shows_active_scope")]
     #[test_case(None, false ; "omits_when_no_scope")]
     fn status_bar_active_scope(scope: Option<&str>, expected: bool) {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, false);
         ctx.active_scope = scope;
         let text = draw(&ctx);
         assert_eq!(

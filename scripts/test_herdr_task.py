@@ -21,9 +21,6 @@ TEXT = 'fixture child finished'
 ERROR = 'fixture provider rejected child'
 DONE = 'fixture parent finished'
 ROOT = 'Run the fixture task sequence.'
-# One mock response costs $0.125 at 100 billion nano-AIU per dollar.
-TURN_NANO_AIU = 12_500_000_000
-TURN_USD = 0.125
 
 
 def require(condition, message):
@@ -32,8 +29,7 @@ def require(condition, message):
 
 
 def sse(events, input_tokens=12):
-    complete = {'response': {'status': 'completed', 'usage': {'input_tokens': input_tokens, 'output_tokens': 5}},
-                'copilot_usage': {'total_nano_aiu': TURN_NANO_AIU}}
+    complete = {'response': {'status': 'completed', 'usage': {'input_tokens': input_tokens, 'output_tokens': 5}}}
     return ''.join(f'event: response.{event}\ndata: {json.dumps(data)}\n\n'
                    for event, data in [*events, ('completed', complete)]).encode()
 
@@ -142,7 +138,7 @@ class Scenario:
     def verify(self, parent):
         require(parent['result'] == DONE and not parent['is_error'], parent)
         require(self.children == ['Text', 'Shape', 'Shape', 'Shape', 'Fault', 'Fault'], self.children)
-        require(parent['num_turns'] == 5 and parent['total_cost_usd'] == 10 * TURN_USD, parent)
+        require(parent['num_turns'] == 5, parent)
         require(parent['usage']['input_tokens'] == 10 * 12 and parent['usage']['output_tokens'] == 10 * 5, parent)
         outputs = {k: v.split('\n\n', 1)[-1] if v.startswith('[Could not start in the background') else v
                    for k, v in self.outputs.items()}
@@ -278,21 +274,18 @@ class Limited(Scenario):
         return text('unexpected extra child turn')
 
 
-def run_limit(binary, hc, flag, value, stop_reason):
+def run_limit(binary, hc):
     with isolated_core(binary, hc, 'herdr-core', Limited) as scenario:
-        proc = subprocess.run([binary, '-p', '--yolo', '--model', 'acmelua/acme-1', flag, value,
+        proc = subprocess.run([binary, '-p', '--yolo', '--model', 'acmelua/acme-1', '--max-turns', '1',
                                '--output-format', 'json', ROOT], env=scenario.env, cwd=scenario.cwd,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=90)
         require(not scenario.errors, scenario.errors)
         require(proc.stdout, proc.stderr)
         parent = json.loads(proc.stdout)
-        require(parent['stop_reason'] == stop_reason and parent['num_turns'] == 1, parent)
-        require(len(scenario.children) == 1 and parent['total_cost_usd'] == 2 * TURN_USD, parent)
+        require(parent['stop_reason'] == 'max_turns' and parent['num_turns'] == 1, parent)
+        require(len(scenario.children) == 1, parent)
         require(parent['usage']['input_tokens'] == 24 and parent['usage']['output_tokens'] == 10, parent)
-        if flag == '--max-budget-usd':
-            require('builtin task runner' in proc.stderr and not scenario.terminals(), proc.stderr)
-        else:
-            require(len(scenario.terminals()) == 1, scenario.terminals())
+        require(len(scenario.terminals()) == 1, scenario.terminals())
 
 
 if __name__ == '__main__':
@@ -303,8 +296,7 @@ if __name__ == '__main__':
     if not hc:
         parser.error('Unix herdr-core CLI (hc) required')
     binary = args.maki.resolve(strict=True)
-    run_limit(binary, hc, '--max-turns', '1', 'max_turns')
-    run_limit(binary, hc, '--max-budget-usd', '0.20', 'max_budget')
+    run_limit(binary, hc)
     builtin = run(binary, hc, 'builtin')
     core = run(binary, hc, 'herdr-core')
     require(builtin == core, (builtin, core))

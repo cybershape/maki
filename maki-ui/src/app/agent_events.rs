@@ -2,8 +2,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
-use maki_providers::{TokenUsage, add_cost};
-use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
@@ -78,21 +76,6 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
 }
 
 impl App {
-    fn bill(&mut self, chat_idx: usize, model: &str, usage: StoredTokenUsage) {
-        self.state.token_usage += TokenUsage::from(usage);
-        add_cost(&mut self.state.cost, usage.cost);
-        add_cost(&mut self.chats[chat_idx].cost, usage.cost);
-        add_cost(
-            &mut self.state.subsidised_list_cost,
-            usage.subsidised_list_cost,
-        );
-        add_cost(
-            &mut self.chats[chat_idx].list_cost,
-            usage.subsidised_list_cost,
-        );
-        self.state.session_mut().add_model_usage(model, usage);
-    }
-
     /// Run-scoped delivery for the tab's own agent: restore snapshots go to
     /// the chats that have the tool, stale runs are dropped, the rest goes to
     /// [`Self::deliver`].
@@ -345,27 +328,19 @@ impl App {
 
     fn account_usage(&mut self, chat_idx: usize, subagent_id: Option<&str>, event: &AgentEvent) {
         if let AgentEvent::TurnComplete(tc) = event {
-            self.bill(
-                chat_idx,
-                &tc.model,
-                tc.usage
-                    .billed_with_subsidised_list_cost(tc.cost, tc.subsidised_list_cost),
-            );
+            self.state.token_usage += tc.usage;
+            self.state
+                .session_mut()
+                .add_model_usage(&tc.model, tc.usage.into());
             let ctx_size = tc
                 .context_size
                 .unwrap_or_else(|| tc.usage.context_tokens().min(u32::MAX as u64) as u32);
             self.set_context_size(chat_idx, ctx_size);
-            let cost = self.ui_config.show_cost.then_some(tc.cost).flatten();
-            self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(cost));
+            let usage = tc.usage.format();
             if let Some(tool_id) = subagent_id {
-                let sum_cost = self
-                    .ui_config
-                    .show_cost
-                    .then_some(self.chats[chat_idx].cost)
-                    .flatten();
-                let formatted = tc.usage.format_sum_cost(sum_cost);
-                self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
+                self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, usage.clone());
             }
+            self.chats[chat_idx].set_pending_turn_usage(usage);
         }
 
         // Compaction is the one thing that lowers the context size with no turn

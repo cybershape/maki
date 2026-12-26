@@ -212,8 +212,8 @@ pub(crate) struct TaskState<'a> {
     pub(crate) plugin: Option<&'a Arc<str>>,
 }
 
-/// The wire shape of `maki.task.list()`. The main chat leaves `status`, the
-/// times and `cost` unset, a tool task `plugin`.
+/// The wire shape of `maki.task.list()`. The main chat omits status and times.
+/// Tool tasks omit `plugin`.
 #[derive(Serialize)]
 pub(crate) struct TaskInfo {
     id: Arc<str>,
@@ -244,8 +244,6 @@ pub(crate) struct TaskInfo {
     started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_at: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cost: Option<f64>,
 }
 
 /// The answers to the last Ctrl+B, or click on a call's hint, folded as they
@@ -714,11 +712,6 @@ impl App {
                 focused: idx == self.active_chat,
                 started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                 ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
-                cost: self
-                    .ui_config
-                    .show_cost
-                    .then(|| chat.task_id().and(chat.cost))
-                    .flatten(),
             })
             .collect()
     }

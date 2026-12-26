@@ -31,11 +31,11 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--verbose`, `--output-format` | no | yes | stream only |
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
 | `--session-id`, `--fork-session` | yes | yes | yes |
-| `--max-turns`, `--max-budget-usd` | error | yes | yes |
+| `--max-turns` | error | yes | yes |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
 
-`no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
+`no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--permission-mode` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
 
 ### Shared flags (detail)
 
@@ -61,7 +61,6 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--session-id <ID>` | Write this run under a chosen id. Errors if a session already exists under it, unless `-r` / `-c` is continuing that same session |
 | `--fork-session` | Copy the resumed session's history under a new id, leaving the original untouched. See [Sessions](/docs/headless/#sessions) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
-| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes; the next one does not start, and the SDK result is `error_max_budget_usd`. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
@@ -107,7 +106,7 @@ maki models
 maki models --refresh    # refetch the models.dev catalog
 ```
 
-One spec per line, warnings on stderr. Built-in and script providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model pricing and context windows. `--refresh` refetches it. When the refetch fails, the cached catalog stays in place, the list still prints, and the command exits non-zero.
+One spec per line, warnings on stderr. Built-in and script providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model capabilities and context windows. `--refresh` refetches it. When the refetch fails, the cached catalog stays in place, the list still prints, and the command exits non-zero.
 
 ### `maki session`
 
@@ -184,7 +183,7 @@ maki usage --since 2026-10-01  # only sessions started from October on
 maki usage --json              # machine-readable JSON
 ```
 
-Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
+Reports token usage per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
 
 | Flag | Effect |
 |------|--------|
@@ -193,15 +192,15 @@ Reports token usage and cost per model and provider, bucketed by day, week, mont
 | `--project <DIR>` | One specific project directory. Conflicts with `--global` |
 | `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
 | `--provider <PROVIDER>` | Keep models from this provider, the part before the first `/` |
-| `--since <DATE>` | Only rounds billed on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
-| `--before <DATE>` | Only rounds billed before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--since <DATE>` | Only rounds recorded on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--before <DATE>` | Only rounds recorded before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
 | `--json` | Print a JSON object instead of the table |
 
-The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. Models with no known price show `-` under COST. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
+The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
 
-Rounds are recorded in a ledger beside each session, so a round counts toward the period it was billed in and keeps the model it ran on. A session that crossed a month boundary splits across both months.
+Rounds are recorded in a ledger beside each session, so a round counts toward the period it ran in and keeps the model it ran on. A session that crossed a month boundary splits across both months.
 
-Sessions written before that ledger existed recorded no rounds. Those count entirely toward the period they began in, and a session with no per-model breakdown, like a headless run, prices its whole total against the model it recorded.
+Sessions written before that ledger existed recorded no rounds. Those count entirely toward the period they began in, and a session with no per-model breakdown, like a headless run, attributes all tokens to the model it recorded.
 
 ### `maki mcp`
 

@@ -90,10 +90,6 @@ pub struct Chat {
     /// The moved call `/tasks` lists this task under.
     pub(crate) parent: Option<TaskParent>,
     pub(crate) clock: Option<TaskClock>,
-    pub cost: Option<f64>,
-    /// This chat's slice of the session's list-price reference cost; mirrors
-    /// `cost`, but only ever set for subsidised models.
-    pub list_cost: Option<f64>,
     pub context_size: u32,
     pub model_id: Option<String>,
     /// A subagent's own settings; `None` on the main chat, which reads the
@@ -145,8 +141,6 @@ impl Chat {
             backs_moved_call: false,
             parent: None,
             clock: None,
-            cost: None,
-            list_cost: None,
             context_size: 0,
             model_id: None,
             opts: None,
@@ -1520,7 +1514,6 @@ mod tests {
             output: 725,
             cache_creation: 0,
             cache_read: 6_200,
-            ..Default::default()
         };
         let timing = TurnTiming {
             elapsed_ms: 10_800,
@@ -1552,8 +1545,6 @@ mod tests {
                     ..Default::default()
                 },
                 model: String::new(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
                 timing: TurnTiming {
@@ -1572,8 +1563,6 @@ mod tests {
                 output: 125,
                 ..Default::default()
             },
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 2,
@@ -1611,8 +1600,6 @@ mod tests {
                     ..Default::default()
                 },
                 model: String::new(),
-                cost: None,
-                subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
                 timing: TurnTiming {
@@ -1794,8 +1781,6 @@ mod tests {
                 ..Default::default()
             },
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: TurnTiming {
@@ -1811,8 +1796,6 @@ mod tests {
                 output: 100,
                 ..Default::default()
             },
-            cost: None,
-            list_cost: None,
             context_size: 0,
             context_window: 0,
             num_turns: 1,
@@ -1914,8 +1897,6 @@ mod tests {
             },
             usage: Default::default(),
             model: String::new(),
-            cost: None,
-            subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
             timing: Default::default(),
@@ -3061,7 +3042,7 @@ mod tests {
     }
 
     #[test_case(AgentEvent::Error { message: COMPACTION_ERROR.into(), auth: false, totals: RunTotals::default() } ; "error")]
-    #[test_case(AgentEvent::Done { usage: Default::default(), cost: None, list_cost: None, context_size: 0, context_window: 0, num_turns: 0, reason: DoneReason::Cancelled } ; "cancelled")]
+    #[test_case(AgentEvent::Done { usage: Default::default(), context_size: 0, context_window: 0, num_turns: 0, reason: DoneReason::Cancelled } ; "cancelled")]
     fn interrupted_compaction_has_no_success_notice(ending: AgentEvent) {
         let mut chat = chat();
         chat.handle_event(AgentEvent::CompactionStarted);

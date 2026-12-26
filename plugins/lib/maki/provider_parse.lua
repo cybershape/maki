@@ -8,9 +8,7 @@ local M = {}
 
 local U32_MAX = 4294967295
 local U64_MAX = 2 ^ 64
-local PER_MILLION = 1000000
 
-export type Pricing = { input: number, output: number, cache_write: number, cache_read: number }
 export type Row = { id: string }
 
 local function whole(value: unknown, max: number): number?
@@ -44,21 +42,6 @@ function M.as_bool(value: unknown): boolean?
     return nil
   end
   return value
-end
-
---- A model row's `pricing`, converted from per-token to per-million-token
---- dollars. Nil unless both `input` and `output` are given, so a partial price
---- never reads as free. A missing cache price is 0.
-function M.pricing(input: number?, output: number?, cache_write: number?, cache_read: number?): Pricing?
-  if input == nil or output == nil then
-    return nil
-  end
-  return {
-    input = input * PER_MILLION,
-    output = output * PER_MILLION,
-    cache_write = (cache_write or 0) * PER_MILLION,
-    cache_read = (cache_read or 0) * PER_MILLION,
-  }
 end
 
 --- Maps each `body.data` element through `parse_row`, drops nils, keeps the

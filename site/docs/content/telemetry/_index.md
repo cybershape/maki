@@ -31,7 +31,7 @@ names, so a dashboard you already built mostly works.
 
 Two signals:
 
-- **Metrics**: counters for sessions, tokens, cost, lines changed, permission
+- **Metrics**: counters for sessions, tokens, lines changed, permission
   decisions, commits, pull requests, and time spent working.
 - **Events**: one OTLP log record per prompt, API call, API error, tool result
   and permission decision.
@@ -233,15 +233,11 @@ point marked `otel.metric.overflow=true`.
 | --- | --- | --- |
 | `maki.session.count` | | `start_type` = `fresh`, `resume`, `continue` |
 | `maki.token.usage` | tokens | `type` = `input`, `output`, `cacheRead`, `cacheCreation`, plus `model` and `provider` |
-| `maki.cost.usage` | USD | `model`, `provider` |
 | `maki.lines_of_code.count` | | `type` = `added`, `removed` |
 | `maki.tool.decision` | | `tool_name`, `decision` = `accept`/`reject`, `source` |
 | `maki.commit.count` | | |
 | `maki.pull_request.count` | | |
 | `maki.active_time.total` | s | `type` = `cli` |
-
-`maki.cost.usage` is an estimate from the model's price table. A model with no
-published price contributes nothing.
 
 Claude Code counts decisions only for edit tools. Maki's permission model
 covers every tool, so `maki.tool.decision` carries a `tool_name` and a
@@ -266,7 +262,7 @@ attributes, and the body is empty.
 | Event | Attributes |
 | --- | --- |
 | `maki.user_prompt` | `prompt_length`, and `prompt` only with `log_user_prompts` |
-| `maki.api_request` | `model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cost_usd`, `duration_ms`, `stop_reason` |
+| `maki.api_request` | `model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `duration_ms`, `stop_reason` |
 | `maki.api_error` | `model`, `provider`, `error`, `status_code`, `attempt`, `duration_ms` |
 | `maki.tool_result` | `tool_name`, `tool_source`, `success`, `duration_ms`, `error_type`, and `tool_input` only with `log_tool_details` |
 | `maki.tool_decision` | `tool_name`, `decision`, `source` |

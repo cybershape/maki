@@ -690,11 +690,9 @@ fn active_background_tasks_note(
     Some(lines.join("\n"))
 }
 
-/// What lands, and what it paid for.
 struct Chosen {
     answer: CompactAnswer,
-    /// What the summary request read, `None` when none was paid for, so the
-    /// size reported before counts no other request.
+    /// Input size of the summary request, if one was made.
     input_tokens: Option<u32>,
 }
 
@@ -1022,7 +1020,7 @@ pub(super) struct Summarizer<'a> {
     pub event_tx: &'a EventSender,
     pub hooks: &'a AgentHooks<'a>,
     pub retry: RetryPolicy,
-    /// Bills every request, whether its summary lands or not.
+    /// Counts every response, even when its summary is discarded.
     pub ledger: &'a RunLedger,
 }
 
@@ -1065,13 +1063,9 @@ enum Resolution<'a> {
     Fail(AgentError),
 }
 
-/// The chain's answer wins. Without one, a served summary that failed fails
-/// the compaction, whether or not it covered the whole part: a retry over the
-/// whole part asks for more and would pay twice. One served over the whole
-/// part is used, paid once. A successful one over less than the whole, as a
-/// layer keeping recent turns asks for, never lands alone: the host writes it
-/// again over the whole part, as the layers last asked, since paying twice
-/// beats losing the turns it left out.
+/// Prefer the chain's answer. Otherwise propagate a failed summary or reuse
+/// a complete one. A partial summary would lose the omitted turns, so the
+/// host requests a new summary over the whole part.
 fn resolve<'a>(
     answer: Option<CompactAnswer>,
     door: Door<'a>,
@@ -1154,8 +1148,7 @@ enum Route<'a> {
         system: &'a str,
         /// A summary still cut after the shorter retry lands, unless it came
         /// from `/compact`, where the user sees the failure. Failing would keep
-        /// the history over the threshold, so every next prompt would pay for
-        /// the same cut summary again.
+        /// the history over the threshold, repeating the same summary request.
         lands_cut: bool,
     },
     /// The session's next turn on its live prefix, which a warm prompt cache
@@ -1278,9 +1271,8 @@ impl Summarizer<'_> {
         })
     }
 
-    /// The host's own summary, as a fork where [`Self::fork_prefix`] finds
-    /// one pays. A fork only saves cost, so any failure but a cancel
-    /// summarizes instead.
+    /// Try a fork on a reusable prefix. Fall back to the summary model on
+    /// any failure except cancellation.
     async fn summarize(
         &self,
         replaced: &Replaced<'_>,
@@ -1336,11 +1328,8 @@ impl Summarizer<'_> {
         self.host_summary(messages, &prompt, &route).await
     }
 
-    /// The live prefix a fork would read from the prompt cache, only while
-    /// the fork pays: the prefix did not just overflow, a request on this
-    /// frame for this model was answered since the last rewrite, `inputs`
-    /// extends exactly that request, its cache entry is still warm and
-    /// cheaper than fresh input, and the replay fits the window.
+    /// A fork extends a warm request sent on this frame since its last
+    /// rewrite. The full replay must still fit the window.
     fn fork_prefix<'h>(
         &self,
         replaced: &Replaced<'h>,
@@ -1367,9 +1356,6 @@ impl Summarizer<'_> {
             .is_some_and(|ttl| live.at.elapsed() < ttl);
         if !warm {
             return refused("the prompt cache is cold");
-        }
-        if !model.pricing.discounts_cached_input() {
-            return refused("cached input costs the full rate");
         }
         let replay = u64::from(estimate_prompt_tokens(messages, live.system, live.tools))
             + u64::from(live.output_budget);
@@ -1423,7 +1409,7 @@ impl Summarizer<'_> {
             let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
             let retries_cut = summary_route && can_retry && !retried_cut;
             let request = self.stream_request(route, &messages);
-            let (model, opts) = (request.model, request.opts);
+            let model = request.model;
             // Neither a rewrite of the transcript nor a fork is the session's
             // next prompt. Sizing this request as the session would trim the
             // summariser's budget by the weight of the messages it is deleting,
@@ -1433,24 +1419,15 @@ impl Summarizer<'_> {
             {
                 Ok(answered) => {
                     let usage = answered.response.usage;
-                    // Banked before the text is checked, because an unusable
-                    // summary was still paid for.
-                    let billed = model.billed_cost(&usage, opts.fast);
-                    self.ledger.record(
-                        &model.spec(),
-                        usage,
-                        billed,
-                        model.subsidised_list_cost(&usage, opts.fast),
-                    );
-                    self.ledger
-                        .add(usage, billed, model.list_cost(&usage, opts.fast));
+                    // An unusable summary still consumed tokens.
+                    self.ledger.record(&model.spec(), usage);
+                    self.ledger.add(usage);
                     if answered.response.message.has_tool_calls() {
                         called_tool_message = Some(answered.response.message.clone());
                     }
                     match finish_compact(
                         answered,
                         model,
-                        opts,
                         lands_cut && !retries_cut,
                         can_retry,
                         self.event_tx,
@@ -1540,10 +1517,8 @@ impl Summarizer<'_> {
         }
     }
 
-    /// A summary is never fast, so it costs the standard rate. A fork sends
-    /// what the session's last request did, as any other setting misses the
-    /// cache and the output budget sets the thinking budget, and fits by
-    /// [`Self::fork_prefix`].
+    /// Only a fork reuses the session's settings. The output budget sets
+    /// the thinking budget, so changing either would miss the cache.
     fn stream_request<'r>(
         &'r self,
         route: &'r Route<'r>,
@@ -1731,7 +1706,6 @@ fn rebuild_history(
 fn finish_compact(
     answered: StreamedResponse,
     model: &Model,
-    opts: RequestOptions,
     lands_cut: bool,
     can_retry: bool,
     event_tx: &EventSender,
@@ -1780,8 +1754,6 @@ fn finish_compact(
         message: response.message.clone(),
         usage: response.usage,
         model: model.id.clone(),
-        cost: model.billed_cost(&response.usage, opts.fast),
-        subsidised_list_cost: model.subsidised_list_cost(&response.usage, opts.fast),
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
         timing,
@@ -1799,7 +1771,7 @@ fn finish_compact(
 /// out under a fresh frame built from it, for the session's own model in
 /// `hooks`, so the gauge measures the prompt the next request really sends and
 /// the frame never goes missing between runs. `model` is the one writing the
-/// summary, billed to `ledger`, whose totals the `Done` reports.
+/// summary. `Done` reports the token totals from `ledger`.
 /// `session_provider` serves the session's model, for a fork.
 ///
 /// `trigger` says why and decides the policy. An idle compaction never
@@ -1813,8 +1785,7 @@ fn finish_compact(
 /// path for real failures. One that fired before the call counts too, so a
 /// driver that waited on something under the same token need not check.
 ///
-/// An empty history ends at once: summarizing nothing would pay for a summary
-/// the model made up.
+/// An empty history needs no summary.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact(
     provider: &dyn Provider,
@@ -1838,11 +1809,8 @@ pub async fn compact(
     // reports none.
     let end =
         |ending: DoneReason, landed: bool, context_size: u32| -> Result<DoneReason, AgentError> {
-            let totals = ledger.totals();
             event_tx.send(AgentEvent::Done {
-                usage: totals.usage,
-                cost: totals.cost,
-                list_cost: totals.list_cost,
+                usage: ledger.totals().usage,
                 context_size,
                 context_window: hooks.model.context_window,
                 num_turns: u32::from(landed),
@@ -2134,9 +2102,8 @@ mod tests {
     use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        ContentBlock, Effort, FastPricing, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
-        RequestOptions, Role, StopReason, StreamResponse, TaskEnd, TaskSettled, ThinkingConfig,
-        TokenUsage,
+        ContentBlock, Effort, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
+        StopReason, StreamResponse, TaskEnd, TaskSettled, ThinkingConfig, TokenUsage,
     };
     use maki_storage::id::{MakiId, SessionRef};
     use maki_storage::usage::{UsageLog, usage_scan};
@@ -2827,8 +2794,7 @@ mod tests {
         }
     }
 
-    /// Every attempt that came back is a paid request, so each reports its own
-    /// turn and the `Done` usage sums them all.
+    /// Each response reports a turn and `Done` sums their usage.
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
@@ -3609,7 +3575,7 @@ mod tests {
 
     #[test_case(
         || SummaryInputs { system: Some(LAYER_TEXT.into()), ..Default::default() },
-        |sent, _| assert_eq!(sent.len(), 1, "a whole summary is paid once"),
+        |sent, _| assert_eq!(sent.len(), 1, "a whole summary is requested once"),
         |systems| assert_eq!(systems, [LAYER_TEXT])
         ; "system"
     )]
@@ -3851,9 +3817,8 @@ mod tests {
         assert!(provider.dropped.load(Ordering::SeqCst));
     }
 
-    /// The size before is what the landed summary read. The narrowed summary
-    /// was paid for too, and a driver's ledger can open with spend that read
-    /// none of the transcript, but neither describes the session.
+    /// The size before is what the landed summary read. The ledger also
+    /// includes earlier usage and the discarded, narrower summary.
     #[tokio::test]
     async fn size_before_counts_only_the_landed_request() {
         let read = |input| {
@@ -3875,7 +3840,6 @@ mod tests {
                 input: CARRIED_INPUT,
                 ..Default::default()
             },
-            ..Default::default()
         };
         let registry = ToolRegistry::new();
         script_compact(
@@ -3915,7 +3879,7 @@ mod tests {
     enum Outcome {
         Use {
             plugin: Option<&'static str>,
-            paid: Option<u32>,
+            input_tokens: Option<u32>,
         },
         AwaitServing,
         Summarize {
@@ -3929,7 +3893,7 @@ mod tests {
         match resolution {
             Resolution::Use(chosen) => Outcome::Use {
                 plugin: chosen.answer.plugin.map(|_| LAYER_PLUGIN),
-                paid: chosen.input_tokens,
+                input_tokens: chosen.input_tokens,
             },
             Resolution::AwaitServing(_) => Outcome::AwaitServing,
             Resolution::Summarize(inputs) => Outcome::Summarize {
@@ -3958,12 +3922,12 @@ mod tests {
     }
 
     /// One case per row: an answer wins and drops what is in flight, a whole
-    /// summary is paid once, a failed one fails, and a partial one never
+    /// summary is reused, a failed one fails, and a partial one never
     /// replaces the whole part.
-    #[test_case(true, || serving(true), Outcome::Use { plugin: Some(LAYER_PLUGIN), paid: None } ; "answer_drops_the_summary_in_flight")]
-    #[test_case(true, || Door::Served { result: served(), whole: false }, Outcome::Use { plugin: Some(LAYER_PLUGIN), paid: Some(SERVED_INPUT) } ; "answer_over_a_served_summary")]
+    #[test_case(true, || serving(true), Outcome::Use { plugin: Some(LAYER_PLUGIN), input_tokens: None } ; "answer_drops_the_summary_in_flight")]
+    #[test_case(true, || Door::Served { result: served(), whole: false }, Outcome::Use { plugin: Some(LAYER_PLUGIN), input_tokens: Some(SERVED_INPUT) } ; "answer_over_a_served_summary")]
     #[test_case(false, || serving(true), Outcome::AwaitServing ; "whole_summary_in_flight")]
-    #[test_case(false, || Door::Served { result: served(), whole: true }, Outcome::Use { plugin: None, paid: Some(SERVED_INPUT) } ; "whole_summary_served")]
+    #[test_case(false, || Door::Served { result: served(), whole: true }, Outcome::Use { plugin: None, input_tokens: Some(SERVED_INPUT) } ; "whole_summary_served")]
     #[test_case(false, || Door::Served { result: Err(AgentError::EmptySummary), whole: true }, Outcome::Fail ; "summary_failed")]
     #[test_case(false, || serving(false), Outcome::Summarize { whole: true, system: Some(LAYER_TEXT.into()) } ; "partial_summary_in_flight")]
     #[test_case(false, || Door::Served { result: served(), whole: false }, Outcome::Summarize { whole: true, system: Some(LAYER_TEXT.into()) } ; "partial_summary_served")]
@@ -4186,8 +4150,7 @@ mod tests {
         );
     }
 
-    /// One way a fork can stop paying, set up on a session that would
-    /// otherwise fork.
+    /// A session eligible for a fork before the test changes one condition.
     struct ForkCase {
         model: Model,
         history: History,
@@ -4217,7 +4180,6 @@ mod tests {
     #[test_case(|case| case.cache_ttl = None, false ; "unknown_cache")]
     #[test_case(|case| case.reason = CompactReason::Overflow, false ; "overflow")]
     #[test_case(|case| case.model.context_window = LIVE_OUTPUT_BUDGET, false ; "budget_does_not_fit")]
-    #[test_case(|case| case.model.pricing = ModelPricing::per_million(3.0, 15.0, 0.0, 3.0), false ; "no_cache_discount")]
     #[test_case(|case| { case.history.strip_thinking(); }, false ; "rewritten_history")]
     #[test_case(|case| case.history = live_session(&Model::from_spec(OTHER_SPEC).unwrap(), Some(thinking_opts())), false ; "switched_model")]
     #[tokio::test]
@@ -4404,7 +4366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fork_bills_the_session_rate() {
+    async fn fork_preserves_fast_mode_and_records_usage() {
         const INPUT_TOKENS: u64 = 1_000;
         const OUTPUT_TOKENS: u64 = 100;
         let usage = TokenUsage {
@@ -4414,15 +4376,6 @@ mod tests {
         };
         let mut model = default_model();
         model.supports_fast_override = Some(FastSupport::Supported);
-        model.pricing = ModelPricing {
-            input: 1.0,
-            output: 2.0,
-            fast: Some(FastPricing {
-                input: 3.0,
-                output: 6.0,
-            }),
-            ..Default::default()
-        };
         let session = MockProvider::new(vec![Ok(StreamResponse {
             usage,
             ..text_response(StopReason::EndTurn)
@@ -4448,13 +4401,10 @@ mod tests {
         .unwrap();
 
         assert!(session.opts.lock().unwrap()[0].fast);
-        let totals = ledger.totals();
-        assert_eq!(totals.cost, model.billed_cost(&usage, true));
-        assert_eq!(totals.list_cost, model.list_cost(&usage, true));
+        assert_eq!(ledger.totals().usage, usage);
     }
 
-    /// A summary is billed to the session like any other round, so it reaches
-    /// the ledger under the model that wrote it.
+    /// The session log attributes the summary to the model that wrote it.
     #[tokio::test]
     async fn a_compaction_round_reaches_the_session_ledger() {
         const INPUT_TOKENS: u64 = 1_000;
@@ -4573,7 +4523,6 @@ mod tests {
             output,
             cache_read,
             cache_creation,
-            ..Default::default()
         };
         assert_eq!(
             is_overflow(usage.context_tokens(), &model, &AgentConfig::default()),

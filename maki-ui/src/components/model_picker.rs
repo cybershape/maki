@@ -25,10 +25,6 @@ const COMBO_SECTION: &str = "Combos";
 const FOLLOW_SESSION_LABEL: &str = "follow session";
 const COMBO_PENDING_NOTICE: &str = "combo: pick the subagent model, Enter to create (+ cancels)";
 const COMBO_SEPARATOR_LABEL: &str = " + ";
-const FREE_LABEL: &str = "Free";
-const FREE_PREFIX: &str = "Free · ";
-const PRICE_SEPARATOR: &str = " · ";
-const PRICE_WIDTH: usize = 7;
 const LOADING_NOTICE: &str = "loading models...";
 const NO_KEY_LABEL: &str = "no key";
 const OFFLINE_LABEL: &str = "offline";
@@ -80,7 +76,6 @@ fn provider_row(
         suffix: status.map(str::to_string),
         detail: format!("{count} {plural}"),
         highlighted: false,
-        free: false,
         is_provider: true,
         combo: None,
         prefer_model_name: false,
@@ -116,7 +111,6 @@ struct ModelEntry {
     detail: String,
     /// The compaction pick, which the row highlights.
     highlighted: bool,
-    free: bool,
     is_provider: bool,
     /// Set on a combo row: its two halves, for delete and effort cycling.
     combo: Option<(String, String)>,
@@ -155,7 +149,7 @@ impl PickerItem for ModelEntry {
     }
 
     fn detail(&self) -> Option<&str> {
-        Some(&self.detail)
+        (!self.detail.is_empty()).then_some(self.detail.as_str())
     }
 
     fn section(&self) -> Option<&str> {
@@ -213,7 +207,6 @@ pub struct ModelPicker {
     /// moved by user navigation.
     anchor: Option<(bool, String)>,
     prefer_model_name: bool,
-    show_cost: bool,
     /// The main half of a combo being built: `+` marked it, Enter on another
     /// model completes the pair.
     pending_main: Option<String>,
@@ -230,7 +223,6 @@ impl ModelPicker {
             needs_rebuild: false,
             anchor: None,
             prefer_model_name: true,
-            show_cost: true,
             pending_main: None,
         }
     }
@@ -242,11 +234,6 @@ impl ModelPicker {
 
     pub fn with_prefer_model_name(mut self, prefer: bool) -> Self {
         self.prefer_model_name = prefer;
-        self
-    }
-
-    pub fn with_show_cost(mut self, show: bool) -> Self {
-        self.show_cost = show;
         self
     }
 
@@ -329,21 +316,17 @@ impl ModelPicker {
         };
         let mut entries = Vec::new();
         for def in model_registry::combos() {
-            entries.push(combo_entry(&def, self.prefer_model_name, self.show_cost));
+            entries.push(combo_entry(&def, self.prefer_model_name));
         }
         for spec in self.memory.recents.load().iter() {
             if retired(spec) {
                 continue;
             }
-            if let Some(mut e) = parse_model_entry(spec, self.prefer_model_name, self.show_cost) {
+            if let Some(mut e) = parse_model_entry(spec, self.prefer_model_name) {
                 // The provider name takes the suffix slot here, so a fast
                 // mark moves into the detail column instead of vanishing.
                 if e.suffix.as_deref() == Some(FAST_MARK) {
-                    e.detail = if e.detail.is_empty() {
-                        FAST_MARK.to_string()
-                    } else {
-                        format!("{FAST_MARK}{PRICE_SEPARATOR}{}", e.detail)
-                    };
+                    e.detail = FAST_MARK.to_string();
                 }
                 e.suffix = Some(std::mem::take(&mut e.provider_display));
                 e.provider_display = RECENT_SECTION.to_string();
@@ -355,7 +338,7 @@ impl ModelPicker {
         for entry in list
             .iter()
             .flat_map(|l| &l.specs)
-            .filter_map(|spec| parse_model_entry(spec, self.prefer_model_name, self.show_cost))
+            .filter_map(|spec| parse_model_entry(spec, self.prefer_model_name))
         {
             let key = (entry.provider_display.clone(), entry.provider.clone());
             groups.entry(key).or_default().push(entry);
@@ -373,7 +356,7 @@ impl ModelPicker {
             let status = list.and_then(|l| l.providers.get(&slug));
             let hidden = !expanded.contains(&slug);
             entries.push(provider_row(slug, display, models.len(), status));
-            models.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
+            models.sort_by(|a, b| a.id.cmp(&b.id));
             entries.extend(
                 models
                     .into_iter()
@@ -604,17 +587,6 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn format_pricing(model: &Model) -> Option<String> {
-    let pricing = &model.pricing;
-    (model.subsidised_by.is_none() && !pricing.is_zero()).then(|| {
-        format!(
-            "{:>PRICE_WIDTH$}/{:<PRICE_WIDTH$}",
-            format!("${:.2}", pricing.input),
-            format!("${:.2}", pricing.output),
-        )
-    })
-}
-
 fn provider_display(slug: &str) -> Option<String> {
     if let Some(spec) = ProviderRegistry::get(slug) {
         Some(spec.display_name.to_string())
@@ -627,22 +599,7 @@ fn provider_display(slug: &str) -> Option<String> {
     }
 }
 
-/// The free label and price of a resolved model, the detail column's halves.
-fn model_detail(model: Option<&Model>, show_cost: bool) -> (String, bool) {
-    let Some(model) = model else {
-        return (String::new(), false);
-    };
-    let free = model.is_free();
-    let detail = match (show_cost.then(|| format_pricing(model)).flatten(), free) {
-        (Some(price), true) => format!("{FREE_PREFIX}{price}"),
-        (Some(price), false) => price,
-        (None, true) => FREE_LABEL.to_string(),
-        (None, false) => String::new(),
-    };
-    (detail, free)
-}
-
-fn parse_model_entry(spec: &str, prefer_model_name: bool, show_cost: bool) -> Option<ModelEntry> {
+fn parse_model_entry(spec: &str, prefer_model_name: bool) -> Option<ModelEntry> {
     if let Some(parts) = combo::split(spec) {
         return Some(combo_entry(
             &ComboDef {
@@ -651,15 +608,12 @@ fn parse_model_entry(spec: &str, prefer_model_name: bool, show_cost: bool) -> Op
                 effort: parts.effort,
             },
             prefer_model_name,
-            show_cost,
         ));
     }
     let (provider_str, model_id) = spec.split_once('/')?;
     let provider_display = provider_display(provider_str)?;
 
-    let model = Model::from_spec(spec).ok();
-    let (detail, free) = model_detail(model.as_ref(), show_cost);
-    let fast = model.as_ref().is_some_and(Model::supports_fast);
+    let fast = Model::from_spec(spec).is_ok_and(|model| model.supports_fast());
     let id = model_id.to_string();
     let name = model_registry::resolve_model_name(provider_str, model_id);
     Some(ModelEntry {
@@ -669,9 +623,8 @@ fn parse_model_entry(spec: &str, prefer_model_name: bool, show_cost: bool) -> Op
         provider: provider_str.to_string(),
         provider_display,
         suffix: fast.then(|| FAST_MARK.to_string()),
-        detail,
+        detail: String::new(),
         highlighted: model_registry::compaction().as_deref() == Some(spec),
-        free,
         is_provider: false,
         combo: None,
         prefer_model_name,
@@ -683,7 +636,7 @@ fn parse_model_entry(spec: &str, prefer_model_name: bool, show_cost: bool) -> Op
 /// A combo's row: the two names joined, the subagent half and its effort in
 /// the detail column. A half that no longer resolves still lists, named by
 /// its spec, so the user can delete the combo instead of losing it silently.
-fn combo_entry(def: &ComboDef, prefer_model_name: bool, show_cost: bool) -> ModelEntry {
+fn combo_entry(def: &ComboDef, prefer_model_name: bool) -> ModelEntry {
     let spec = def.spec();
     let main_name = model_registry::resolve_model_name_or(&def.main, &def.main);
     let sub_name = model_registry::resolve_model_name_or(&def.sub, &def.sub);
@@ -692,12 +645,7 @@ fn combo_entry(def: &ComboDef, prefer_model_name: bool, show_cost: bool) -> Mode
         .effort
         .map(|e| e.to_string())
         .unwrap_or_else(|| FOLLOW_SESSION_LABEL.to_string());
-    let model = Model::from_spec(&spec).ok();
-    let (price, free) = model_detail(model.as_ref(), show_cost);
-    let mut detail = format!("sub: {} @ {effort}", def.sub);
-    if !price.is_empty() {
-        detail = format!("{price}{PRICE_SEPARATOR}{detail}");
-    }
+    let detail = format!("sub: {} @ {effort}", def.sub);
     let provider = def
         .main
         .split_once('/')
@@ -712,7 +660,6 @@ fn combo_entry(def: &ComboDef, prefer_model_name: bool, show_cost: bool) -> Mode
         suffix: None,
         detail,
         highlighted: false,
-        free,
         is_provider: false,
         combo: Some((def.main.clone(), def.sub.clone())),
         prefer_model_name,
@@ -730,7 +677,6 @@ mod tests {
     use crate::components::{buffer_text, key};
     use crossterm::event::{KeyCode, KeyEvent};
     use maki_providers::ModelInfo;
-    use maki_providers::ModelPricing;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use test_case::test_case;
@@ -1044,23 +990,14 @@ mod tests {
 
     #[test]
     fn parse_model_entry_valid() {
-        let entry = parse_model_entry("responses/my-model", true, true).unwrap();
+        let entry = parse_model_entry("responses/my-model", true).unwrap();
         assert_eq!(entry.id, "my-model");
         assert_eq!(entry.provider_display, "Responses API");
     }
 
     #[test]
-    fn parse_model_entry_paid_model_not_marked_free() {
-        let entry = parse_model_entry("anthropic/claude-sonnet-4-20250514", true, true).unwrap();
-        assert!(
-            !entry.detail.starts_with(FREE_PREFIX),
-            "paid anthropic model must not be marked free"
-        );
-    }
-
-    #[test]
     fn parse_model_entry_no_slash() {
-        assert!(parse_model_entry("no-slash", true, true).is_none());
+        assert!(parse_model_entry("no-slash", true).is_none());
     }
 
     #[test_case(key(KeyCode::Char('$')) ; "dollar")]
@@ -1422,60 +1359,6 @@ mod tests {
         assert_eq!(entry.section(), Some("zai"));
     }
 
-    fn discovered(id: &str, pricing: ModelPricing) -> ModelInfo {
-        ModelInfo {
-            pricing: Some(pricing),
-            ..ModelInfo::id_only(id.into())
-        }
-    }
-
-    const OX_SPEC: &str = "responses/stealth/ox-alpha";
-    const PAID_ID: &str = "vendor/paid-model";
-    const PAID_PRICING: ModelPricing = ModelPricing::per_million(3.0, 15.0, 0.0, 0.0);
-    const PAID_PRICE_LABEL: &str = "  $3.00/$15.00 ";
-
-    fn register_discovered_models() {
-        model_registry::set_known_models(
-            "responses",
-            vec![
-                discovered("stealth/ox-alpha", ModelPricing::ZERO),
-                discovered(PAID_ID, PAID_PRICING),
-            ],
-        );
-    }
-
-    #[test]
-    fn zero_priced_discovery_marks_entry_free() {
-        register_discovered_models();
-        let entry = parse_model_entry(OX_SPEC, true, true).unwrap();
-        assert!(entry.free, "zero-priced discovery must mark the entry free");
-        assert_eq!(entry.detail, FREE_LABEL);
-    }
-
-    #[test]
-    fn paid_discovery_not_marked_free() {
-        register_discovered_models();
-        let entry = parse_model_entry(&format!("responses/{PAID_ID}"), true, true).unwrap();
-        assert!(
-            !entry.detail.starts_with(FREE_PREFIX),
-            "paid discovery must not mark the entry free"
-        );
-        assert_eq!(
-            entry.detail, PAID_PRICE_LABEL,
-            "paid discovery must show its price"
-        );
-    }
-
-    #[test]
-    fn paid_discovery_hides_price_when_show_cost_is_false() {
-        register_discovered_models();
-        let entry = parse_model_entry(&format!("responses/{PAID_ID}"), true, false).unwrap();
-        assert!(
-            !entry.detail.contains('$'),
-            "paid discovery must not show price when show_cost is false"
-        );
-    }
-
     const FAST_ID: &str = "vendor/fast-model";
 
     fn register_fast_model(supports_fast: Option<bool>) {
@@ -1483,7 +1366,7 @@ mod tests {
             "responses",
             vec![ModelInfo {
                 supports_fast,
-                ..discovered(FAST_ID, PAID_PRICING)
+                ..ModelInfo::id_only(FAST_ID.into())
             }],
         );
     }
@@ -1493,7 +1376,7 @@ mod tests {
     #[test_case(Some(false), None ; "explicit_no_has_no_mark")]
     fn fast_discovery_marks_the_entry(supports_fast: Option<bool>, expected: Option<&str>) {
         register_fast_model(supports_fast);
-        let entry = parse_model_entry(&format!("responses/{FAST_ID}"), true, true).unwrap();
+        let entry = parse_model_entry(&format!("responses/{FAST_ID}"), true).unwrap();
         assert_eq!(entry.suffix.as_deref(), expected);
     }
 
@@ -1518,12 +1401,11 @@ mod tests {
     }
 
     #[test]
-    fn free_models_sort_before_paid_within_a_provider() {
-        register_discovered_models();
+    fn models_sort_by_id_within_a_provider() {
         let models = Arc::new(ArcSwapOption::empty());
         models.store(Some(loaded(vec![
-            format!("responses/{PAID_ID}"),
-            OX_SPEC.into(),
+            "responses/vendor/model-b".into(),
+            "responses/vendor/model-a".into(),
         ])));
         let mut p = unfolded(models);
         p.open("");
@@ -1533,7 +1415,7 @@ mod tests {
             .filter(|e| !e.is_provider)
             .map(|e| e.id.as_str())
             .collect();
-        assert_eq!(ids, ["stealth/ox-alpha", PAID_ID]);
+        assert_eq!(ids, ["vendor/model-a", "vendor/model-b"]);
     }
 
     const COMBO_MAIN_SPEC: &str = "anthropic/claude-opus-4-6-20260101";
@@ -1655,7 +1537,6 @@ mod tests {
             suffix: None,
             detail: "".into(),
             highlighted: false,
-            free: false,
             is_provider: false,
             combo: None,
             prefer_model_name: true,
@@ -1683,7 +1564,6 @@ mod tests {
             suffix: None,
             detail: "".into(),
             highlighted: false,
-            free: false,
             is_provider: false,
             combo: None,
             prefer_model_name: true,

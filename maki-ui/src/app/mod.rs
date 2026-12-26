@@ -124,7 +124,7 @@ const EXIT_COMMAND: &str = "/exit";
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
 pub(crate) const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
-// Short, because the flash shares the status bar with the model and cost.
+// Short, because the flash shares the status bar with the model.
 const ESC_ONE_RUNNING: &str = "1 task in background";
 const ESC_MANY_RUNNING_SUFFIX: &str = " tasks in background";
 const QUIT_ONE_RUNNING: &str = "1 background task stops if you quit again";
@@ -159,7 +159,7 @@ const PLAN_FORM_ANSWER_WAIT: Duration =
 /// still beats it.
 const PLAN_ACTION_ANSWER_WAIT: Duration =
     Duration::from_secs(PLAN_ROW_HANDLER_DEADLINE.as_secs() + PLAN_FORM_QUEUE_SLACK_SECS);
-const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs a model with a fast service tier (discovered service_tiers or configured pricing_fast_*)";
+const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs a model with a fast service tier";
 const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
 const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_PENDING_MSG: &str = "Fast mode: pending model discovery";
@@ -818,8 +818,7 @@ impl App {
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models)
                 .sharing(picker_memory)
-                .with_prefer_model_name(ui_config.prefer_model_name)
-                .with_show_cost(ui_config.show_cost),
+                .with_prefer_model_name(ui_config.prefer_model_name),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             history_picker: HistoryPicker::new(),

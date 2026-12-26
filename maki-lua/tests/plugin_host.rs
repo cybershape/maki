@@ -73,7 +73,7 @@ end
 const NARGS_ERR: &str = r#"'nargs' must be 0, 1, "?", "*", or "+""#;
 const GLOBAL_PACK_ONLY_ERR: &str = "only available in the global init.lua";
 const USAGE_TOOL_NAME: &str = "usage_child";
-const USAGE_VALUE: &str = "12.3k↑ 456↓ $0.123";
+const USAGE_VALUE: &str = "12.3k↑ 456↓";
 const USAGE_OUTPUT: &str = "usage_done";
 const INSTRUCTION_CONTENT: &str = "sub rules";
 const FLOORED_PACKAGE: &str = "future_pack";
@@ -8519,10 +8519,9 @@ const BACKGROUND_PLUGIN: &str = "background_monitor";
 const OPTS_RECORDER: &str = "recorded the request options";
 const CANCELLED_MSG: &str = "cancelled";
 const STOPPED_BY_USER_ERR: &str = "stopped by user";
-const PAID_TOOL_USE_ID: &str = "toolu_paid";
-const PAID_TOOL_NAME: &str = "not_a_tool";
-const PAID_TURN_INPUT: u64 = 1234;
-const COST_DECIMALS: usize = 12;
+const FIRST_TOOL_USE_ID: &str = "toolu_first";
+const FIRST_TOOL_NAME: &str = "not_a_tool";
+const FIRST_TURN_INPUT: u64 = 1234;
 
 /// The spawned task outlives the tool call that started it, so only the chat
 /// session ending can take its session off the list.
@@ -8578,16 +8577,6 @@ maki.api.register_tool({{
     audiences = {{ "main" }},
     handler = function()
         return maki.agent.list({{ session = "{sid}" }})[1].description or "nil"
-    end,
-}})
-maki.api.register_tool({{
-    name = "background_cost",
-    description = "reports what the open background session has cost so far",
-    schema = {MINIMAL_SCHEMA},
-    audiences = {{ "main" }},
-    handler = function()
-        local cost = maki.agent.list({{ session = "{sid}" }})[1].cost
-        return cost and string.format("%.{COST_DECIMALS}f", cost) or "nil"
     end,
 }})
 local prompting, prompt_err, prompt_settled
@@ -8673,10 +8662,10 @@ fn call_on_thread(
     reply
 }
 
-/// Pays for one turn that calls a tool, then parks the next request forever
-/// and tells the test. So the prompt is cut mid-run with a paid turn behind it.
+/// Completes one tool call turn, then parks the next request so the test
+/// can cancel the prompt mid-run.
 struct TurnThenPark {
-    billed: AtomicBool,
+    responded: AtomicBool,
     parked: Sender<()>,
 }
 
@@ -8686,7 +8675,7 @@ impl TurnThenPark {
         seed.model_slot.store(Arc::new(ModelSlot {
             model: seed.model_slot.load().model.clone(),
             provider: Arc::new(Self {
-                billed: AtomicBool::new(false),
+                responded: AtomicBool::new(false),
                 parked,
             }),
         }));
@@ -8705,7 +8694,7 @@ impl Provider for TurnThenPark {
         _: RequestOptions,
         _: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        if self.billed.swap(true, Ordering::SeqCst) {
+        if self.responded.swap(true, Ordering::SeqCst) {
             let _ = self.parked.send(());
             return Box::pin(std::future::pending());
         }
@@ -8714,14 +8703,14 @@ impl Provider for TurnThenPark {
                 message: Message {
                     role: Role::Assistant,
                     content: vec![ContentBlock::tool_use(
-                        PAID_TOOL_USE_ID,
-                        PAID_TOOL_NAME,
+                        FIRST_TOOL_USE_ID,
+                        FIRST_TOOL_NAME,
                         json!({}),
                     )],
                     ..Default::default()
                 },
                 usage: TokenUsage {
-                    input: PAID_TURN_INPUT,
+                    input: FIRST_TURN_INPUT,
                     ..Default::default()
                 },
                 stop_reason: Some(StopReason::ToolUse),
@@ -8752,8 +8741,8 @@ fn task_events(
     })
 }
 
-/// The paid turns the tab was told about, in order.
-fn billed_turns(
+/// The completed turns the tab was told about, in order.
+fn completed_turns(
     ui: &mut UnboundedReceiver<maki_lua::UiAction>,
     session: MakiId,
 ) -> Vec<TurnCompleteEvent> {
@@ -8765,17 +8754,17 @@ fn billed_turns(
         .collect()
 }
 
-/// Waits for the relay to hand the tab a paid turn. The relay is its own task,
+/// Waits for the relay to hand the tab a completed turn. The relay is its own task,
 /// so the provider being asked for the next turn says nothing about whether
 /// the tab heard of the last one yet.
-fn await_billed_turn(
+fn await_completed_turn(
     ui: &mut UnboundedReceiver<maki_lua::UiAction>,
     session: MakiId,
 ) -> TurnCompleteEvent {
     let deadline = Instant::now() + CANCEL_TEST_TIMEOUT;
     loop {
         let action = wait_next(ui, deadline.saturating_duration_since(Instant::now()))
-            .expect("the paid turn must reach the tab while the prompt still runs");
+            .expect("the completed turn must reach the tab while the prompt still runs");
         match action {
             maki_lua::UiAction::PluginTaskEvent {
                 session: owner,
@@ -8811,12 +8800,12 @@ fn handed_over_history(
 
 /// One task opens the session and stays alive, another prompts it and gets
 /// cancelled. The cancel drops the prompt future mid-run, so nothing after its
-/// `await` runs, yet the entry must still go back to idle. The paid turn has to
+/// `await` runs, yet the entry must still go back to idle. The completed turn has to
 /// reach the tab before the cancel, because on quit the UI stops listening
 /// before anything gets cancelled. Sending it again on the cancel would count
 /// it twice.
 #[test]
-fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
+fn cancelled_background_prompt_goes_idle_and_reports_the_first_turn_once() {
     let reg = fresh_registry();
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let session = MakiId::generate();
@@ -8838,19 +8827,12 @@ fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
     parked
         .recv_timeout(CANCEL_TEST_TIMEOUT)
         .expect("the prompt must reach its second turn");
-    let turn = await_billed_turn(&mut ui, session);
+    let turn = await_completed_turn(&mut ui, session);
     assert!(
-        billed_turns(&mut ui, session).is_empty(),
-        "one paid turn must reach the tab once"
+        completed_turns(&mut ui, session).is_empty(),
+        "one completed turn must reach the tab once"
     );
-    assert_eq!(turn.usage.input, PAID_TURN_INPUT);
-    let billed_cost = turn.cost.expect("the paid turn must have a price");
-    let listed_cost = format!("{billed_cost:.COST_DECIMALS$}");
-    assert_eq!(
-        exec_tool(&reg, "background_cost", json!({})).unwrap(),
-        listed_cost,
-        "`/tasks` must show the paid turn while the prompt still runs"
-    );
+    assert_eq!(turn.usage.input, FIRST_TURN_INPUT);
 
     exec_tool(&reg, "cancel_prompt", json!({})).unwrap();
 
@@ -8858,13 +8840,9 @@ fn cancelled_background_prompt_goes_idle_and_bills_its_paid_turn() {
         exec_tool(&reg, "list_background", json!({})).unwrap(),
         format!("{BACKGROUND_PLUGIN}:{BACKGROUND_NAME}:idle:true")
     );
-    assert_eq!(
-        exec_tool(&reg, "background_cost", json!({})).unwrap(),
-        listed_cost
-    );
     assert!(
-        billed_turns(&mut ui, session).is_empty(),
-        "the cancel must not bill the turn again"
+        completed_turns(&mut ui, session).is_empty(),
+        "the cancel must not report the turn again"
     );
 }
 
@@ -8907,7 +8885,7 @@ fn stopping_a_plugin_task_from_the_tab_ends_its_prompt_as_stopped_by_user() {
         .expect("the stopped prompt must hand its transcript to the tab");
     assert!(
         history.iter().any(|m| matches!(m.role, Role::Assistant)),
-        "the paid turn must be in the transcript"
+        "the completed turn must be in the transcript"
     );
     assert_eq!(exec_tool(&reg, "list_background", json!({})).unwrap(), "");
     assert_eq!(

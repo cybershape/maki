@@ -15,6 +15,7 @@ use maki_storage::frame::ReasoningFrame;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::Effort;
 use maki_storage::{StateDir, joined};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -23,7 +24,6 @@ use tracing::{debug, warn};
 use url::{Host, Url};
 
 use crate::model::{Model, ModelEntry, ModelFamily, ModelInfo};
-use crate::pricing::PricingSchedule;
 use crate::provider::{BoxFuture, Provider};
 use crate::spec::{BASES, ProviderRegistry, ProviderSpec};
 use crate::types::ThinkingFallback;
@@ -215,9 +215,9 @@ pub struct ProviderDecl {
     )]
     pub max_output_tokens: Option<Option<u32>>,
     pub context_window: Option<u32>,
-    /// For a provider whose rates move with the clock. The model rows quote
-    /// the rates outside its windows.
-    pub pricing_schedule: Option<PricingSchedule>,
+    #[doc(hidden)]
+    #[serde(default, rename = "pricing_schedule", skip_serializing)]
+    pub legacy_schedule: IgnoredAny,
     pub aperture: Option<ApertureDecl>,
     pub default_model: Option<String>,
     pub login_url: Option<String>,
@@ -458,7 +458,7 @@ pub fn is_valid_slug(s: &str) -> bool {
 
 struct PluginEntry {
     decl: ProviderDecl,
-    /// `decl` as spec rows, so model lookup, pricing and login read a plugin
+    /// `decl` as spec rows, so model lookup and login read a plugin
     /// provider the way they read a compiled-in one.
     built: spec::Built,
     authority: DeclAuthority,
@@ -2873,6 +2873,39 @@ mod tests {
         assert_eq!(
             row.context_window,
             Some(row_context.unwrap_or(PROVIDER_CONTEXT))
+        );
+    }
+
+    #[test]
+    fn legacy_declaration_keeps_fast_support_after_registration() {
+        const SLUG: &str = "legacy-fast-plugin";
+        let mut reg = registration(SLUG);
+        reg.decl = serde_json::from_value(json!({
+            "slug": SLUG,
+            "display_name": DISPLAY_NAME,
+            "codec": "openai-responses",
+            "base_url": EXAMPLE_BASE_URL,
+            "pricing_schedule": {"windows": [[0, 24]], "multiplier": 2},
+            "models": [
+                {"prefixes": [MODEL_ID], "pricing": {"fast": {"input": 1, "output": 2}}},
+                {"prefixes": [MODEL_ALIAS], "pricing": {"input": 1, "output": 2}},
+            ],
+        }))
+        .unwrap();
+        reg.decl.net_hosts.push(EXAMPLE_HOST.to_string());
+        let saved = serde_json::to_value(&reg.decl).unwrap();
+        assert!(saved.get("pricing_schedule").is_none());
+        assert_eq!(saved["models"][0]["supports_fast"], true);
+        register_loaded(reg).unwrap();
+        assert!(
+            Model::from_spec(&format!("{SLUG}/{MODEL_ID}"))
+                .unwrap()
+                .supports_fast()
+        );
+        assert!(
+            !Model::from_spec(&format!("{SLUG}/{MODEL_ALIAS}"))
+                .unwrap()
+                .supports_fast()
         );
     }
 

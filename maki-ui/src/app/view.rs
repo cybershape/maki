@@ -471,21 +471,9 @@ impl App {
                 full,
                 &UsageModalContext {
                     total: &self.state.token_usage,
-                    total_cost: self
-                        .ui_config
-                        .show_cost
-                        .then_some(self.state.cost)
-                        .flatten(),
-                    total_list_cost: self
-                        .ui_config
-                        .show_cost
-                        .then_some(self.state.subsidised_list_cost)
-                        .flatten(),
                     by_model: self.state.session.usage_by_model(),
                     model: &self.state.model,
-                    fast: self.state.fast,
                     clock_format: self.ui_config.clock_format,
-                    show_cost: self.ui_config.show_cost,
                 },
             ),
             self.float_mgr.view(frame, full, caret),
@@ -572,17 +560,8 @@ impl App {
             mode_style,
             model_id: &model_str,
             stats: UsageStats {
-                global_cost: self
-                    .ui_config
-                    .show_cost
-                    .then_some(self.state.cost)
-                    .flatten(),
                 context_size: chat.context_size,
-                cost: self.ui_config.show_cost.then_some(chat.cost).flatten(),
-                list_cost: self.ui_config.show_cost.then_some(chat.list_cost).flatten(),
-                subsidy_source: self.state.model.subsidised_by.clone(),
                 context_window: self.state.model.context_window,
-                show_global: self.chats.len() > 1,
             },
             auto_scroll: chat.auto_scroll(),
             chat_name,

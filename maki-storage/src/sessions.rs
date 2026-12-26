@@ -363,18 +363,6 @@ pub struct StoredTokenUsage {
     pub cache_creation: u64,
     #[serde(default)]
     pub cache_read: u64,
-    /// What the turns billed, in USD. Prices move (some providers by the hour),
-    /// so re-pricing these counters later would be fiction. `None` on unpriced
-    /// models, and on entries written before we recorded it until the next load
-    /// settles an estimate into them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
-    /// What the same turn would have billed at the provider's published list
-    /// price, kept only for subsidised (flat-subscription) models. `None`
-    /// on every ordinary turn, and on entries written before this field
-    /// existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subsidised_list_cost: Option<f64>,
 }
 
 impl StoredTokenUsage {
@@ -395,17 +383,6 @@ impl std::ops::AddAssign for StoredTokenUsage {
         self.output = self.output.saturating_add(rhs.output);
         self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
-        add_cost(&mut self.cost, rhs.cost);
-        add_cost(&mut self.subsidised_list_cost, rhs.subsidised_list_cost);
-    }
-}
-
-/// The one way costs are summed, re-exported by `maki-providers` so every
-/// running total agrees: `None` until the first priced turn shows up, and from
-/// there it only grows.
-pub fn add_cost(total: &mut Option<f64>, addend: Option<f64>) {
-    if let Some(addend) = addend {
-        *total = Some(total.unwrap_or_default() + addend);
     }
 }
 
@@ -824,8 +801,6 @@ pub struct StoredSubagent {
     /// message names such a task, so only this ties it to the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
     /// Unix seconds. Absent on subagents written before they were recorded,
     /// and `ended_at` on one killed mid-run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2102,8 +2077,7 @@ fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
 /// a breakdownless session's usage has. `total` is the session's cumulative
 /// `token_usage`; it matches the sum of `usage_by_spec` whenever a breakdown is
 /// present, and is what a report falls back to for the sessions that have
-/// none. It carries tokens only - cost lives on the per-model entries, never
-/// here.
+/// none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsage {
     pub id: MakiId,
@@ -2115,8 +2089,7 @@ pub struct SessionUsage {
 }
 
 /// The `meta` record's `token_usage` field: the agent `TokenUsage` serde shape
-/// (`*_tokens`), distinct from [`StoredTokenUsage`]'s bare field names. Cost is
-/// not part of it, so this reads to a token-only [`StoredTokenUsage`].
+/// (`*_tokens`), distinct from [`StoredTokenUsage`]'s bare field names.
 #[derive(Debug, Default, Deserialize)]
 struct ScanTokenUsage {
     #[serde(default, rename = "input_tokens")]
@@ -2136,8 +2109,6 @@ impl From<ScanTokenUsage> for StoredTokenUsage {
             output: t.output,
             cache_creation: t.cache_creation,
             cache_read: t.cache_read,
-            cost: None,
-            subsidised_list_cost: None,
         }
     }
 }
@@ -2443,10 +2414,9 @@ where
     /// and the original keeps its own place in the index.
     ///
     /// Everything the transcript needs to render travels along, tool outputs
-    /// and subagent histories included. Spending does not: the fork is billed
-    /// for the turns it runs, and counting the original's again would bill them
-    /// twice. The epoch is minted fresh because no append cursor into the file
-    /// this was read from says anything about the new one.
+    /// and subagent histories included. Token counts start at zero so reports
+    /// count each turn once. The epoch is minted fresh because no append cursor
+    /// into the file this was read from says anything about the new one.
     ///
     /// The fork runs beside the original, so nothing the original still owns
     /// can be shared. Queued prompts stay behind, or both would run them. The
@@ -2728,8 +2698,6 @@ where
         &self.usage_by_model
     }
 
-    /// For settling costs on load; every other write goes through
-    /// [`Self::add_model_usage`].
     pub fn usage_by_model_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
         self.touch();
         &mut self.usage_by_model
@@ -3036,9 +3004,7 @@ where
                 warn!(error = %e, dir = kind, session_id = %id, "session files remain after delete");
             }
         }
-        // The usage ledger outlives the session on purpose. A report reads it
-        // as a spending record, so clearing out old chats must not make an
-        // earlier month look cheaper.
+        // Keep the usage log so clearing old chats preserves historical token counts.
         if !removed {
             return Err(StorageError::NotFound(id.to_string()).into());
         }
@@ -3085,8 +3051,6 @@ mod tests {
     type TestSession = Session<Value, Value, Value>;
 
     const LEGACY_HEX_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-    const SONNET_COST: f64 = 0.42;
-    const HAIKU_COST: f64 = 0.08;
     const TAMPERED_TITLE: &str = "tampered cached title";
     const LOCK_WHILE_HELD: &str = "a held claim is a lock file another process can see";
     const NO_ORPHAN_LOCK: &str = "an id with no transcript must not leave a lock behind";
@@ -3303,7 +3267,6 @@ mod tests {
                     fast: false,
                     plugin: None,
                     parent_call: parent_call.map(str::to_owned),
-                    cost: None,
                     started_at: None,
                     ended_at: None,
                 })
@@ -3385,10 +3348,7 @@ mod tests {
         assert_eq!(u.model, "anthropic/claude-sonnet-4");
         let spec = &u.usage_by_spec["anthropic/claude-sonnet-4"];
         assert_eq!(spec.input, 100);
-        assert_eq!(spec.cost, Some(0.5));
-        assert_eq!(u.total.input, 100);
-        // The session total carries tokens only; cost lives on the per-model rows.
-        assert_eq!(u.total.cost, None);
+        assert_eq!(*spec, u.total);
     }
 
     #[test]
@@ -3477,8 +3437,6 @@ mod tests {
                 output: 20,
                 cache_creation: 5,
                 cache_read: 40,
-                cost: Some(SONNET_COST),
-                ..Default::default()
             },
         );
         session.add_model_usage(
@@ -3486,7 +3444,6 @@ mod tests {
             super::StoredTokenUsage {
                 input: 30,
                 output: 10,
-                cost: Some(HAIKU_COST),
                 ..Default::default()
             },
         );
@@ -3498,12 +3455,7 @@ mod tests {
         assert_eq!(sonnet.output, 20);
         assert_eq!(sonnet.cache_read, 40);
         assert_eq!(sonnet.total_input(), 145);
-        assert_eq!(sonnet.cost, Some(SONNET_COST));
         assert_eq!(loaded.usage_by_model()["claude-haiku-4"].total(), 40);
-        assert_eq!(
-            loaded.usage_by_model()["claude-haiku-4"].cost,
-            Some(HAIKU_COST)
-        );
     }
 
     /// A per-model entry accumulates every turn for the life of the session.
@@ -3533,88 +3485,12 @@ mod tests {
         );
     }
 
-    /// A turn that reports no price must not erase what was already billed.
-    #[test_case(None, None, None ; "unpriced_stays_unpriced")]
-    #[test_case(None, Some(SONNET_COST), Some(SONNET_COST) ; "first_price_starts_the_total")]
-    #[test_case(Some(SONNET_COST), Some(HAIKU_COST), Some(SONNET_COST + HAIKU_COST) ; "priced_turns_accumulate")]
-    #[test_case(Some(SONNET_COST), None, Some(SONNET_COST) ; "unpriced_turn_keeps_the_total")]
-    fn add_cost_only_grows_a_total(
-        mut total: Option<f64>,
-        addend: Option<f64>,
-        expected: Option<f64>,
-    ) {
-        super::add_cost(&mut total, addend);
-        assert_eq!(total, expected);
-    }
-
-    fn usage(input: u64, cost: Option<f64>) -> super::StoredTokenUsage {
-        super::StoredTokenUsage {
-            input,
-            cost,
-            ..Default::default()
-        }
-    }
-
-    fn saved_usage_by_model(dir: &Path, id: MakiId) -> Value {
+    fn saved_meta(dir: &Path, id: MakiId) -> Value {
         let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
-        let meta = text
-            .lines()
+        text.lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|record| record["t"] == "meta")
-            .expect("saved session has a meta record");
-        meta["usage_by_model"].clone()
-    }
-
-    /// Session files predate `cost`, so an entry without the key loads unpriced
-    /// with its counters intact, and saving it back must not mint one: older
-    /// builds still read these files.
-    #[test]
-    fn legacy_usage_entry_loads_unpriced_and_stays_that_way_on_disk() {
-        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
-        let json = format!(
-            r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"m","cwd":"/","created_at":0}}
-{{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"m":{{"input":7,"output":3}}}}}}"#
-        );
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
-
-        let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
-        let entry = loaded.usage_by_model()["m"];
-        assert_eq!(entry.cost, None, "no key means unpriced, not free");
-        assert_eq!((entry.input, entry.output), (7, 3));
-
-        let dir = tmp.path().join("rewritten");
-        fs::create_dir(&dir).unwrap();
-        loaded.save_to(&claim_for(&dir, &loaded), &dir).unwrap();
-        assert!(
-            saved_usage_by_model(&dir, id)["m"].get("cost").is_none(),
-            "an unpriced entry writes no cost key"
-        );
-    }
-
-    /// What a turn billed is written verbatim, read back verbatim, and keeps
-    /// adding up after a reload. A later unpriced turn must not throw away what
-    /// the earlier ones paid.
-    #[test]
-    fn recorded_costs_survive_a_reload_and_keep_adding_up() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path();
-        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
-        session.add_model_usage("claude-sonnet-4", usage(100, Some(SONNET_COST)));
-        session.add_model_usage("claude-haiku-4", usage(30, None));
-        session.save_to(&claim_for(dir, &session), dir).unwrap();
-
-        let on_disk = saved_usage_by_model(dir, session.id);
-        assert_eq!(on_disk["claude-sonnet-4"]["cost"], Value::from(SONNET_COST));
-
-        let mut loaded = TestSession::load_from(session.id, dir).unwrap();
-        loaded.add_model_usage("claude-sonnet-4", usage(50, None));
-        loaded.add_model_usage("claude-haiku-4", usage(10, Some(HAIKU_COST)));
-
-        let sonnet = loaded.usage_by_model()["claude-sonnet-4"];
-        assert_eq!((sonnet.input, sonnet.cost), (150, Some(SONNET_COST)));
-        let haiku = loaded.usage_by_model()["claude-haiku-4"];
-        assert_eq!((haiku.input, haiku.cost), (40, Some(HAIKU_COST)));
+            .expect("saved session has a meta record")
     }
 
     #[test]
@@ -3639,8 +3515,8 @@ mod tests {
         let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
         let meta_line = concat!(
             r#"{"t":"meta","title":"t","token_usage":null,"updated_at":0,"fast":true,"#,
-            r#""subagents":[{"tool_use_id":"t1","name":"child"}],"#,
-            r#""usage_by_model":{"m":{"input":7,"output":3}}}"#,
+            r#""subagents":[{"tool_use_id":"t1","name":"child","cost":0.2}],"#,
+            r#""usage_by_model":{"m":{"input":7,"output":3,"cost":0.5,"subsidised_list_cost":1.0}}}"#,
         );
         let json = format!(
             r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"m","cwd":"/","created_at":0}}
@@ -3657,23 +3533,35 @@ mod tests {
         let dir = tmp.path().join("rewritten");
         fs::create_dir(&dir).unwrap();
         loaded.save_to(&claim_for(&dir, &loaded), &dir).unwrap();
+        let meta = saved_meta(&dir, id);
+        assert!(meta["subagents"][0].get("cost").is_none());
+        assert_eq!(
+            meta["usage_by_model"]["m"],
+            json!({
+                "input": 7, "output": 3, "cache_creation": 0, "cache_read": 0
+            })
+        );
         let reloaded = TestSession::load_from(id, &dir).unwrap();
         assert_same_session(&reloaded, &loaded);
         assert_eq!(reloaded.subagents(), loaded.subagents());
         assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
     }
 
-    /// A fork opens with the conversation it copied, in the directory that
-    /// asked for it, owing nothing for the turns it did not run.
     #[test]
-    fn fork_carries_the_transcript_and_none_of_the_spending() {
+    fn fork_carries_the_transcript_and_resets_token_usage() {
         const FORK_CWD: &str = "/project/fork";
         const TOOL_ID: &str = "tool-1";
         let mut session: TestSession = Session::new("m", "/project");
         session.push_message(user_message("first"));
         session.insert_tool_output(TOOL_ID.into(), Arc::new(Value::from("out")));
         session.token_usage = Value::from(1_000);
-        session.add_model_usage("m", usage(1_000, Some(SONNET_COST)));
+        session.add_model_usage(
+            "m",
+            super::StoredTokenUsage {
+                input: 1_000,
+                ..Default::default()
+            },
+        );
         let id = MakiId::generate();
         let tmp = TempDir::new().unwrap();
 

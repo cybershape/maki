@@ -273,13 +273,10 @@ fn make_ev_table(
 ///   that never ran, like a cancelled one, has neither.
 /// - `"TurnStart"`: `data.text`, the message that started the turn.
 /// - `"TurnEnd"`: `data.reason` (`"finished"`, `"max_tokens"`,
-///   `"max_turns"`, `"max_budget"`, `"cancelled"`, or `"dropped"` when an
+///   `"max_turns"`, `"cancelled"`, or `"dropped"` when an
 ///   `agent.user_message` layer refused the message), `data.usage` (four
-///   token fields, cache included), `data.cost`, `data.list_cost`, `data.context_size`,
-///   `data.context_window`, and `data.num_turns` (model round-trips the
-///   turn took). `list_cost` is the un-subsidised list price and `cost` is
-///   the real bill, so a budget plugin charges against whichever one it
-///   wants.
+///   token fields, cache included), `data.context_size`, `data.context_window`,
+///   and `data.num_turns` (model round-trips the turn took).
 /// - `"TurnComplete"`: `data.message` and `data.context_window`, plus
 ///   `data.context_size` when the host knows it. Fires after each model
 ///   response, before its tool calls run. `data.message` is that response,
@@ -290,7 +287,7 @@ fn make_ev_table(
 ///   with an `id` to watch only the main context. A compaction's summary
 ///   request fires it as well, with the summary as `data.message`. Nothing
 ///   marks it as a summary, and it fires even when the summary comes back
-///   empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
+///   empty and no `"CompactionDone"` follows.
 /// - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
 ///   trigger time.
 /// - `"CompactionDone"`: `data.context_size_before`,

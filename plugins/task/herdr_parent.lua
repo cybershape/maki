@@ -19,7 +19,7 @@ local function result(doc, call_id)
   return failure("invalid result status for task " .. call_id)
 end
 
-function Herdr.run(sess, prepared, input, ctx, run_builtin)
+function Herdr.run(sess, prepared, input, ctx)
   local core = maki.herdr
   if not core then
     return failure("this backend requires the bundled task plugin")
@@ -33,9 +33,6 @@ function Herdr.run(sess, prepared, input, ctx, run_builtin)
   local delegation, delegation_err = maki.agent.delegation(ctx, prepared.options)
   if not delegation then
     return failure(delegation_err)
-  end
-  if delegation.shared_budget then
-    return run_builtin(sess, prepared, ctx)
   end
   local cwd = maki.uv.cwd()
   if not cwd then

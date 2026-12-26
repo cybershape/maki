@@ -659,9 +659,6 @@ impl<'h> Agent<'h> {
             if self.turns_exhausted() {
                 return Ok(DoneReason::MaxTurns);
             }
-            if self.ledger.exhausted() {
-                return Ok(DoneReason::MaxBudget);
-            }
             self.follow_served_window().await?;
             self.try_auto_compact().await?;
             match self.turn().await? {
@@ -1025,7 +1022,7 @@ impl<'h> Agent<'h> {
             return Ok(TurnOutcome::Continue);
         }
         let reason = stop_reason.into();
-        // Asking again only buys the same refusal at full prompt price.
+        // Retrying sends the full prompt for the same refusal.
         if !refused && self.keep_going(reason).await? {
             return Ok(TurnOutcome::Continue);
         }
@@ -1262,33 +1259,13 @@ impl<'h> Agent<'h> {
         response: &StreamResponse,
         timing: TurnTiming,
     ) -> Result<(), AgentError> {
-        let cost = self.model.billed_cost(&response.usage, self.opts.fast);
-        let subsidised_list_cost = self
-            .model
-            .subsidised_list_cost(&response.usage, self.opts.fast);
-        // The ledger banks the un-subsidised list price for every model, not
-        // just subsidised ones, so `Done.list_cost` is a real total on a
-        // metered run instead of the auto-compaction turns alone. The two
-        // agree on a subsidised model, which is why the event can narrow to
-        // the reference figure the UI shows beside its `$0` bill.
-        self.ledger.add(
-            response.usage,
-            cost,
-            self.model.list_cost(&response.usage, self.opts.fast),
-        );
-        self.ledger.record(
-            &self.model.spec(),
-            response.usage,
-            cost,
-            subsidised_list_cost,
-        );
+        self.ledger.add(response.usage);
+        self.ledger.record(&self.model.spec(), response.usage);
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
                 usage: response.usage,
                 model: self.model.id.clone(),
-                cost,
-                subsidised_list_cost,
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
                 timing,
@@ -1306,8 +1283,6 @@ impl<'h> Agent<'h> {
         );
         self.event_tx.send(AgentEvent::Done {
             usage: totals.usage,
-            cost: totals.cost,
-            list_cost: totals.list_cost,
             context_size: self.gauge.size(),
             context_window: self.model.context_window,
             num_turns: self.num_turns,
@@ -1715,15 +1690,7 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn default_model() -> Model {
-        let mut m = Model::from_spec("responses/default").unwrap();
-        m.pricing = maki_providers::ModelPricing {
-            input: 3.0,
-            output: 15.0,
-            cache_read: 0.3,
-            cache_write: 3.75,
-            fast: None,
-        };
-        m
+        Model::from_spec("responses/default").unwrap()
     }
 
     pub(crate) fn text_response(stop_reason: StopReason) -> StreamResponse {
@@ -1772,10 +1739,10 @@ mod tests {
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::{Canned, isolated_home, serve};
     use maki_providers::{
-        CompactionMark, ContentBlock, Effort, FastPricing, ImageMediaType, Message, Model,
-        ModelPricing, ProviderEvent, RequestOptions, ResolvedAuth, ResponsesProvider, Role,
-        StopReason, StreamResponse, TaskAnswer, TaskEnd, TaskSettled, ThinkingConfig,
-        ThinkingSupport, Timeouts, TokenUsage, adapt_media_for_model,
+        CompactionMark, ContentBlock, Effort, ImageMediaType, Message, Model, ProviderEvent,
+        RequestOptions, ResolvedAuth, ResponsesProvider, Role, StopReason, StreamResponse,
+        TaskAnswer, TaskEnd, TaskSettled, ThinkingConfig, ThinkingSupport, Timeouts, TokenUsage,
+        adapt_media_for_model,
     };
     use maki_storage::StateDir;
     use maki_storage::frame::{FactsUpdate, PlanChange};
@@ -3392,34 +3359,6 @@ mod tests {
         assert_eq!(reason, expected_reason);
     }
 
-    /// `--max-budget-usd`: the turn that crosses the cap finishes, and the
-    /// continuation it would have earned never reaches the provider.
-    #[tokio::test]
-    async fn spent_budget_stops_before_the_next_request() {
-        let mut first = text_response(StopReason::MaxTokens);
-        first.usage = TokenUsage {
-            input: 1_000,
-            output: 400,
-            ..Default::default()
-        };
-        let provider = MockProvider::new(vec![first, text_response(StopReason::EndTurn)]);
-        let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
-        agent.ledger = Arc::new(RunLedger::capped(0.000_001));
-        let _ = agent.run(default_input()).await;
-        drop(agent);
-
-        let done = drain_events(&mut event_rx)
-            .into_iter()
-            .find_map(|e| match e.event {
-                AgentEvent::Done {
-                    num_turns, reason, ..
-                } => Some((num_turns, reason)),
-                _ => None,
-            });
-        assert_eq!(done, Some((1, DoneReason::MaxBudget)));
-    }
-
     #[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]
     #[test_case(Some(false), true,  true  ; "after_text_only_turn")]
     #[test_case(None,        false, false ; "channel_empty")]
@@ -4953,72 +4892,34 @@ mod tests {
             output: 400,
             cache_read: 250,
             cache_creation: 50,
-            ..Default::default()
         };
-        let expected = response.usage.total_input() as u32;
+        let usage = response.usage;
+        let expected = (usage.total_input() as u32, usage);
         let mut history = History::new(vec![Message::user("go".into())]);
         let (mut agent, mut event_rx) = make_agent(MockProvider::new(vec![response]), &mut history);
         agent.run(default_input()).await.unwrap();
         drop(agent);
 
         let events = drain_events(&mut event_rx);
-        let reported: Vec<u32> = events
+        let reported: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                AgentEvent::TurnComplete(tc) => tc.context_size,
-                AgentEvent::Done { context_size, .. } => Some(*context_size),
+                AgentEvent::TurnComplete(tc) => Some((tc.context_size?, tc.usage)),
+                AgentEvent::Done {
+                    context_size,
+                    usage,
+                    ..
+                } => Some((*context_size, *usage)),
                 _ => None,
             })
             .collect();
         assert_eq!(reported, vec![expected, expected], "{ONE_GAUGE_MSG}");
     }
 
-    /// The ledger banks the un-subsidised list price for metered models too,
-    /// so `Done.list_cost` is the whole run rather than whatever subset of
-    /// turns happened to be subsidised. `TurnComplete` stays narrow: it only
-    /// carries the reference figure shown beside a `$0` bill, and a metered
-    /// model has none.
-    #[tokio::test]
-    async fn ledger_banks_list_cost_on_a_metered_model() {
-        let mut response = text_response(StopReason::EndTurn);
-        response.usage = TokenUsage {
-            input: 1_000,
-            output: 400,
-            cache_read: 250,
-            cache_creation: 50,
-            ..Default::default()
-        };
-        let usage = response.usage;
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) = make_agent(MockProvider::new(vec![response]), &mut history);
-        agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        let expected = default_model()
-            .list_cost(&usage, false)
-            .expect("the curated table prices this model");
-        assert!(expected > 0.0);
-
-        let events = drain_events(&mut event_rx);
-        let turn_subsidised_list_cost = events.iter().find_map(|e| match &e.event {
-            AgentEvent::TurnComplete(tc) => Some(tc.subsidised_list_cost),
-            _ => None,
-        });
-        let done_list_cost = events.iter().find_map(|e| match &e.event {
-            AgentEvent::Done { list_cost, .. } => Some(*list_cost),
-            _ => None,
-        });
-        assert_eq!(turn_subsidised_list_cost, Some(None));
-        assert_eq!(done_list_cost, Some(Some(expected)));
-    }
-
-    /// The summary request never asks for fast mode, so a fast session must
-    /// not price it at fast rates, even when the summary turns out unusable
-    /// and its retry is paid for too.
     #[test_case(|| text_response(StopReason::EndTurn), 1 ; "usable_summary")]
     #[test_case(thinking_response, 2 ; "unusable_summary_and_its_retry")]
     #[tokio::test]
-    async fn fast_session_bills_compaction_at_standard_rates(
+    async fn compaction_counts_each_attempt_and_disables_fast_mode(
         response: fn() -> StreamResponse,
         attempts: u64,
     ) {
@@ -5040,15 +4941,6 @@ mod tests {
         let requests = Arc::clone(&provider.requests);
         let mut model = default_model();
         model.supports_fast_override = Some(FastSupport::Supported);
-        model.pricing = ModelPricing {
-            input: 1.0,
-            output: 2.0,
-            fast: Some(FastPricing {
-                input: 3.0,
-                output: 6.0,
-            }),
-            ..Default::default()
-        };
         let mut history = History::new(vec![Message::user(CARRIED.into())]);
         let (mut agent, _event_rx) = make_agent_with(Arc::new(provider), model, &mut history);
         agent.opts.fast = true;
@@ -5059,15 +4951,12 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), attempts as usize);
         assert!(requests.iter().all(|request| !request.opts.fast));
-        let billed = TokenUsage {
+        let expected = TokenUsage {
             input: INPUT_TOKENS * attempts,
             output: OUTPUT_TOKENS * attempts,
             ..Default::default()
         };
-        let totals = agent.ledger.totals();
-        assert_eq!(totals.usage, billed);
-        assert_eq!(totals.cost, agent.model.billed_cost(&billed, false));
-        assert_eq!(totals.list_cost, agent.model.list_cost(&billed, false));
+        assert_eq!(agent.ledger.totals().usage, expected);
     }
 
     #[test_case(true,  170_000, true  ; "enabled_and_over_threshold")]

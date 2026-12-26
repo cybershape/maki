@@ -1293,7 +1293,6 @@ impl LiveTask {
                     tool: Arc::clone(&self.tool),
                 },
                 started_at: now_epoch(),
-                cost: None,
             },
             session: chat,
             task: None,

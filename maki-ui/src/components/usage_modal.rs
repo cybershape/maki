@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maki_config::ClockFormat;
-use maki_providers::{Model, ModelUsageRow, ProviderUsage, TokenUsage, format_tokens, model_cost};
+use maki_providers::{Model, ModelUsageRow, ProviderUsage, TokenUsage, format_tokens};
 use maki_storage::sessions::StoredTokenUsage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -48,17 +48,9 @@ pub enum UsageFetchState {
 
 pub struct UsageModalContext<'a> {
     pub total: &'a TokenUsage,
-    /// What the session billed, from [`maki_providers::session_cost`]. `None`
-    /// means nothing here is priced, so the modal shows tokens only.
-    pub total_cost: Option<f64>,
-    /// What the session would have billed at the provider's published list
-    /// price, shown next to `total_cost` only when `model` is subsidised.
-    pub total_list_cost: Option<f64>,
     pub by_model: &'a HashMap<String, StoredTokenUsage>,
     pub model: &'a Model,
-    pub fast: bool,
     pub clock_format: ClockFormat,
-    pub show_cost: bool,
 }
 
 pub struct UsageModal {
@@ -171,14 +163,7 @@ fn build_lines(
         theme.keybind_section,
     )));
 
-    lines.push(Line::from(totals_row(
-        ctx.total,
-        ctx.total_cost,
-        ctx.total_list_cost,
-        ctx.model.subsidy_source(),
-        ctx.show_cost,
-        theme,
-    )));
+    lines.push(Line::from(totals_row(ctx.total, theme)));
 
     if let Some(state) = quota {
         lines.push(Line::default());
@@ -186,7 +171,7 @@ fn build_lines(
             format!("{PREFIX}{} quota", ctx.model.provider_display_name()),
             theme.keybind_section,
         )));
-        lines.extend(quota_lines(state, theme, ctx.clock_format, ctx.show_cost));
+        lines.extend(quota_lines(state, theme, ctx.clock_format));
         if let Some(ready) = provider_usage(state)
             && !ready.by_model_today.is_empty()
         {
@@ -196,18 +181,9 @@ fn build_lines(
                 format!("{PREFIX}By model (provider, today)"),
                 theme.keybind_section,
             )));
-            lines.push(Line::from(provider_by_model_header(
-                model_w,
-                ctx.show_cost,
-                theme,
-            )));
+            lines.push(Line::from(provider_by_model_header(model_w, theme)));
             for row in &ready.by_model_today {
-                lines.push(Line::from(provider_by_model_row(
-                    row,
-                    model_w,
-                    ctx.show_cost,
-                    fg,
-                )));
+                lines.push(Line::from(provider_by_model_row(row, model_w, fg)));
             }
         }
     }
@@ -226,19 +202,13 @@ fn build_lines(
         format!("{PREFIX}Per model"),
         theme.keybind_section,
     )));
-    lines.push(Line::from(header_row(model_w, ctx.show_cost, theme)));
+    lines.push(Line::from(header_row(model_w, theme)));
 
     for (id, usage) in entries {
-        let cost = ctx
-            .show_cost
-            .then(|| model_cost(id, usage, ctx.model, ctx.fast))
-            .flatten();
         lines.push(Line::from(model_row(
             id,
             usage,
-            cost,
             model_w,
-            ctx.show_cost,
             fg,
             theme.status_dim,
         )));
@@ -247,14 +217,7 @@ fn build_lines(
     lines
 }
 
-fn totals_row(
-    total: &TokenUsage,
-    cost: Option<f64>,
-    list_cost: Option<f64>,
-    subsidy_source: Option<&str>,
-    show_cost: bool,
-    theme: &crate::theme::Theme,
-) -> Vec<Span<'static>> {
+fn totals_row(total: &TokenUsage, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
     let mut spans = vec![
         Span::raw(PREFIX),
         Span::styled(
@@ -280,18 +243,6 @@ fn totals_row(
             theme.status_dim,
         )),
     }
-    if show_cost {
-        match (cost, list_cost, subsidy_source) {
-            (Some(c), Some(list), Some(source)) if list > 0.0 => {
-                spans.push(Span::styled(
-                    format!("  ${c:.3} (~${list:.3} {source})"),
-                    theme.accent,
-                ));
-            }
-            (Some(c), _, _) => spans.push(Span::styled(format!("  ${c:.3}"), theme.accent)),
-            (None, _, _) => {}
-        }
-    }
     spans
 }
 
@@ -304,9 +255,7 @@ fn model_col_width(names: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
         .max(MODEL_COL_MIN)
 }
 
-/// Share of input tokens served from cache. Cache writes count as misses:
-/// they cost more than uncached input, so counting them as hits would flatter
-/// the rate. `None` when nothing was spent on input yet.
+/// Share of input tokens served from cache. Cache writes count as misses.
 fn cache_hit_rate(input: u64, cache_creation: u64, cache_read: u64) -> Option<f64> {
     let total_input = input + cache_creation + cache_read;
     (total_input > 0).then_some(cache_read as f64 * PERCENT / total_input as f64)
@@ -316,10 +265,10 @@ fn hit_text(input: u64, cache_creation: u64, cache_read: u64) -> Option<String> 
     cache_hit_rate(input, cache_creation, cache_read).map(|rate| format!("{rate:.1}%"))
 }
 
-fn header_row(model_w: usize, show_cost: bool, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
+fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
     let h = |label: &str| Span::styled(format!("{label:>NUM_COL$}"), theme.status_dim);
     let gap = || Span::raw(" ".repeat(COL_GAP));
-    let mut spans = vec![
+    vec![
         Span::raw(PREFIX),
         Span::styled(
             format!("{:width$}", "model", width = model_w),
@@ -335,12 +284,7 @@ fn header_row(model_w: usize, show_cost: bool, theme: &crate::theme::Theme) -> V
         h(HIT_LABEL),
         gap(),
         h("total"),
-    ];
-    if show_cost {
-        spans.push(gap());
-        spans.push(Span::styled(format!("{:>6}", "cost"), theme.status_dim));
-    }
-    spans
+    ]
 }
 
 fn provider_usage(state: &UsageFetchState) -> Option<&ProviderUsage> {
@@ -351,14 +295,10 @@ fn provider_usage(state: &UsageFetchState) -> Option<&ProviderUsage> {
     }
 }
 
-fn provider_by_model_header(
-    model_w: usize,
-    show_cost: bool,
-    theme: &crate::theme::Theme,
-) -> Vec<Span<'static>> {
+fn provider_by_model_header(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
     let h = |label: &str| Span::styled(format!("{label:>NUM_COL$}"), theme.status_dim);
     let gap = || Span::raw(" ".repeat(COL_GAP));
-    let mut spans = vec![
+    vec![
         Span::raw(PREFIX),
         Span::styled(
             format!("{:width$}", "model", width = model_w),
@@ -370,23 +310,13 @@ fn provider_by_model_header(
         h("out"),
         gap(),
         h("total"),
-    ];
-    if show_cost {
-        spans.push(gap());
-        spans.push(Span::styled(format!("{:>7}", "spend"), theme.status_dim));
-    }
-    spans
+    ]
 }
 
-fn provider_by_model_row(
-    row: &ModelUsageRow,
-    model_w: usize,
-    show_cost: bool,
-    fg: Style,
-) -> Vec<Span<'static>> {
+fn provider_by_model_row(row: &ModelUsageRow, model_w: usize, fg: Style) -> Vec<Span<'static>> {
     let num = |v: u64| Span::styled(format!("{:>NUM_COL$}", format_tokens(v)), fg);
     let gap = || Span::raw(" ".repeat(COL_GAP));
-    let mut spans = vec![
+    vec![
         Span::raw(PREFIX),
         Span::styled(format!("{:<width$}", row.model, width = model_w), fg),
         gap(),
@@ -395,27 +325,19 @@ fn provider_by_model_row(
         num(row.output_tokens),
         gap(),
         num(row.total_tokens),
-    ];
-    if show_cost {
-        let dollars = row.spend_microdollars as f64 / 1_000_000.0;
-        spans.push(gap());
-        spans.push(Span::styled(format!("{dollars:>7.4}"), fg));
-    }
-    spans
+    ]
 }
 
 fn model_row(
     id: &str,
     usage: &StoredTokenUsage,
-    cost: Option<f64>,
     model_w: usize,
-    show_cost: bool,
     fg: Style,
     dim: Style,
 ) -> Vec<Span<'static>> {
     let num = |v: u64| Span::styled(format!("{:>NUM_COL$}", format_tokens(v)), fg);
     let gap = || Span::raw(" ".repeat(COL_GAP));
-    let mut spans = vec![
+    vec![
         Span::raw(PREFIX),
         Span::styled(format!("{id:<model_w$}"), fg),
         gap(),
@@ -431,15 +353,7 @@ fn model_row(
         },
         gap(),
         num(usage.total()),
-    ];
-    if show_cost {
-        spans.push(gap());
-        spans.push(match cost {
-            Some(c) => Span::styled(format!("{c:>6.3}"), fg),
-            None => Span::styled(format!("{:>6}", "-"), dim),
-        });
-    }
-    spans
+    ]
 }
 
 impl crate::components::Overlay for UsageModal {
@@ -460,7 +374,6 @@ fn quota_lines(
     state: &UsageFetchState,
     theme: &crate::theme::Theme,
     clock: ClockFormat,
-    show_cost: bool,
 ) -> Vec<Line<'static>> {
     let fg = Style::new().fg(theme.foreground);
     let dim = theme.status_dim;
@@ -490,12 +403,7 @@ fn quota_lines(
                 .map(|l| l.label.chars().count())
                 .max()
                 .unwrap_or(0);
-            // The share column is as wide as the widest share any row of the
-            // list renders, and rows without one pad across it: a quota line
-            // that only carries a detail (credits with no percentage, say)
-            // still reads its detail under the rows that share a percentage.
-            // The share number keeps its {pct:>3} padding so "used" stays a
-            // column of its own down the list, whatever the digit count.
+            // Pad rows without percentages so details and resets line up.
             let share_w = usage
                 .limits
                 .iter()
@@ -516,10 +424,7 @@ fn quota_lines(
                     spans.push(Span::styled(format!("{pct:>3}%"), theme.accent));
                     spans.push(Span::styled(" used", dim));
                 }
-                let detail = limit
-                    .detail
-                    .as_deref()
-                    .filter(|d| show_cost || !d.contains('$'));
+                let detail = limit.detail.as_deref().filter(|d| !d.contains('$'));
                 let share_pad = limit
                     .percentage
                     .map(|p| QUOTA_GAP + share_w - format!("{p:>3}% used").chars().count())
@@ -595,15 +500,11 @@ mod tests {
     use std::sync::Arc;
     use test_case::test_case;
 
-    const RECORDED_COST: f64 = 0.123;
-    const RECORDED_TEXT: &str = "0.123";
-    /// 1M input tokens at the test model's $3/1M: what the modal would print if
-    /// it re-priced the counters.
-    const REPRICED_TEXT: &str = "3.000";
+    const QUOTA_DETAIL: &str = "400 tokens used";
+    const REMAINING_DETAIL: &str = "600 tokens left";
     const ONE_MILLION: u64 = 1_000_000;
     const ONE_MILLION_TEXT: &str = "1.0m";
-    const UNKNOWN_MODEL: &str = "a-model-no-table-has-ever-heard-of";
-    const NO_COST_TEXT: &str = "-";
+    const LONG_MODEL: &str = "model-with-a-long-identifier";
     const CACHED_INPUT: u64 = 100;
     const CACHED_READ: u64 = 300;
     /// [`CACHED_READ`] of [`CACHED_INPUT`] + [`CACHED_READ`].
@@ -661,20 +562,15 @@ mod tests {
                     detail: None,
                 },
                 UsageLimit {
-                    label: "Usage credits".into(),
+                    label: "Daily tokens".into(),
                     percentage: Some(4),
                     reset_at: None,
-                    detail: Some("$2.33 spent".into()),
+                    detail: Some(QUOTA_DETAIL.into()),
                 },
             ],
             by_model_today: vec![],
         };
-        let lines = quota_lines(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-            true,
-        );
+        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
         assert_eq!(lines.len(), 3);
         assert!(
             lines[0]
@@ -694,14 +590,14 @@ mod tests {
             lines[2]
                 .spans
                 .iter()
-                .any(|s| s.content.contains("Usage credits"))
+                .any(|s| s.content.contains("Daily tokens"))
         );
         assert!(lines[2].spans.iter().any(|s| s.content.contains("4%")));
         assert!(
             lines[2]
                 .spans
                 .iter()
-                .any(|s| s.content.contains("$2.33 spent"))
+                .any(|s| s.content.contains(QUOTA_DETAIL))
         );
     }
 
@@ -720,13 +616,13 @@ mod tests {
                     label: "Monthly allowance".into(),
                     percentage: Some(63),
                     reset_at: None,
-                    detail: Some("$9.50 spent of $15.00".into()),
+                    detail: Some(QUOTA_DETAIL.into()),
                 },
                 UsageLimit {
-                    label: "Credit packs".into(),
+                    label: "Token quota".into(),
                     percentage: None,
                     reset_at: None,
-                    detail: Some("$0.00 spent this cycle, $10.50 left".into()),
+                    detail: Some(REMAINING_DETAIL.into()),
                 },
                 UsageLimit {
                     label: "Window".into(),
@@ -737,20 +633,15 @@ mod tests {
             ],
             by_model_today: vec![],
         };
-        let lines = quota_lines(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-            true,
-        );
+        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
         let rows = line_texts(&lines);
 
         assert!(
-            rows[1].starts_with(&format!("{PREFIX}Credit packs")),
+            rows[1].starts_with(&format!("{PREFIX}Token quota")),
             "{rows:?}"
         );
-        let detail_a = rows[0].find("$9.50 spent of $15.00").unwrap();
-        let detail_b = rows[1].find("$0.00 spent this cycle").unwrap();
+        let detail_a = rows[0].find(QUOTA_DETAIL).unwrap();
+        let detail_b = rows[1].find(REMAINING_DETAIL).unwrap();
         assert_eq!(detail_a, detail_b, "{rows:?}");
         // The share keeps its {pct:>3} padding, so the number reads one cell
         // into the column: a visible gap plus one before the digits.
@@ -759,13 +650,13 @@ mod tests {
             Some(PREFIX.len()),
             "{rows:?}"
         );
-        assert!(rows[1].ends_with("$10.50 left"), "{rows:?}");
+        assert!(rows[1].ends_with(REMAINING_DETAIL), "{rows:?}");
         assert!(rows[2].ends_with("100% used"), "{rows:?}");
     }
 
     /// A reset with nothing after the share sits in the detail column: the
     /// share pad already parked it there, so session-and-week style rows line
-    /// their Resets up with the credits row's detail instead of overshooting
+    /// their Resets up with the token row's detail instead of overshooting
     /// the whole column by a gap.
     #[test]
     fn quota_resets_of_detail_less_rows_own_the_detail_column() {
@@ -780,10 +671,10 @@ mod tests {
                     detail: None,
                 },
                 UsageLimit {
-                    label: "Usage credits".into(),
+                    label: "Daily tokens".into(),
                     percentage: Some(2),
                     reset_at: None,
-                    detail: Some("$2.33 spent".into()),
+                    detail: Some(QUOTA_DETAIL.into()),
                 },
             ],
             by_model_today: vec![],
@@ -792,42 +683,12 @@ mod tests {
             &UsageFetchState::Ready(usage),
             &theme,
             ClockFormat::Hour24,
-            true,
         ));
 
         assert_eq!(
             rows[0].find("Resets"),
-            rows[1].find("$2.33 spent"),
+            rows[1].find(QUOTA_DETAIL),
             "{rows:?}"
-        );
-    }
-
-    #[test]
-    fn quota_ready_lines_hide_cost_detail_when_show_cost_is_false() {
-        let theme = crate::theme::current();
-        let usage = ProviderUsage {
-            plan: Some("lite".into()),
-            limits: vec![UsageLimit {
-                label: "Usage credits".into(),
-                percentage: Some(4),
-                reset_at: None,
-                detail: Some("$2.33 spent".into()),
-            }],
-            by_model_today: vec![],
-        };
-        let lines = quota_lines(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-            false,
-        );
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].spans.iter().any(|s| s.content.contains("4%")));
-        assert!(
-            !lines[1]
-                .spans
-                .iter()
-                .any(|s| s.content.contains("$2.33 spent"))
         );
     }
 
@@ -836,10 +697,10 @@ mod tests {
         let theme = crate::theme::current();
         let clock = ClockFormat::Hour24;
         assert_eq!(
-            quota_lines(&UsageFetchState::Loading, &theme, clock, true).len(),
+            quota_lines(&UsageFetchState::Loading, &theme, clock).len(),
             1
         );
-        let unsupported = quota_lines(&UsageFetchState::Unsupported, &theme, clock, true);
+        let unsupported = quota_lines(&UsageFetchState::Unsupported, &theme, clock);
         assert_eq!(unsupported.len(), 1);
         assert!(
             unsupported[0]
@@ -847,94 +708,9 @@ mod tests {
                 .iter()
                 .any(|s| s.content.contains(NO_USAGE_ENDPOINT))
         );
-        let err = quota_lines(&UsageFetchState::Error("nope".into()), &theme, clock, true);
+        let err = quota_lines(&UsageFetchState::Error("nope".into()), &theme, clock);
         assert_eq!(err.len(), 1);
         assert!(err[0].spans.iter().any(|s| s.content.contains("nope")));
-    }
-
-    fn stored(cost: Option<f64>) -> StoredTokenUsage {
-        StoredTokenUsage {
-            input: ONE_MILLION,
-            cost,
-            ..Default::default()
-        }
-    }
-
-    fn modal_rows(
-        total: &TokenUsage,
-        total_cost: Option<f64>,
-        by_model: &HashMap<String, StoredTokenUsage>,
-        model: &Model,
-    ) -> Vec<String> {
-        let ctx = UsageModalContext {
-            total,
-            total_cost,
-            total_list_cost: None,
-            by_model,
-            model,
-            fast: false,
-            clock_format: ClockFormat::Hour24,
-            show_cost: true,
-        };
-        line_texts(&build_lines(&ctx, None, &crate::theme::current()))
-    }
-
-    /// A recorded cost is what the turn was billed, and re-pricing its tokens
-    /// restates the bill every time a provider moves its rates (DeepSeek moves
-    /// them twice a day). A model the tables cannot resolve shows nothing,
-    /// since charging it the selected model's rates invents a bill.
-    #[test]
-    fn model_rows_show_what_was_recorded_and_never_todays_price() {
-        let model = test_model();
-        let total = TokenUsage {
-            input: 2 * ONE_MILLION,
-            ..Default::default()
-        };
-        let by_model = HashMap::from([
-            (model.id.clone(), stored(Some(RECORDED_COST))),
-            (UNKNOWN_MODEL.to_string(), stored(None)),
-        ]);
-
-        let rows = modal_rows(&total, Some(RECORDED_COST), &by_model, &model);
-        let row = |id: &str| {
-            rows.iter()
-                .find(|t| t.contains(id))
-                .unwrap_or_else(|| panic!("no row for {id}: {rows:?}"))
-                .clone()
-        };
-
-        let recorded_row = row(&model.id);
-        assert!(recorded_row.contains(RECORDED_TEXT), "{recorded_row}");
-        assert!(!recorded_row.contains(REPRICED_TEXT), "{recorded_row}");
-
-        let unknown_row = row(UNKNOWN_MODEL);
-        assert!(unknown_row.contains(NO_COST_TEXT), "{unknown_row}");
-        assert!(!unknown_row.contains(REPRICED_TEXT), "{unknown_row}");
-    }
-
-    /// The session's bill arrives already computed, from the turns that paid it.
-    /// These counters would price to [`REPRICED_TEXT`] against the selected
-    /// model, so a modal doing its own arithmetic prints a different number,
-    /// and "$0.000" for a session nothing priced.
-    #[test_case(Some(RECORDED_COST) => Some(RECORDED_TEXT.to_string()) ; "prints_the_bill_it_was_handed")]
-    #[test_case(None                => None                            ; "unpriced_session_shows_tokens_only")]
-    fn totals_row_never_re_prices_the_counters(total_cost: Option<f64>) -> Option<String> {
-        let model = test_model();
-        assert!(!model.pricing.is_zero(), "the fallback must be tempting");
-        let total = TokenUsage {
-            input: ONE_MILLION,
-            ..Default::default()
-        };
-
-        let rows = modal_rows(&total, total_cost, &HashMap::new(), &model);
-        // With no breakdown, the totals row is the only one carrying counters.
-        let totals = rows
-            .iter()
-            .find(|t| t.contains(ONE_MILLION_TEXT))
-            .unwrap_or_else(|| panic!("no totals row: {rows:?}"));
-        totals
-            .split_once('$')
-            .map(|(_, cost)| cost.trim().to_string())
     }
 
     #[test_case(100, 300, 0, Some(75.0) ; "reads_are_hits")]
@@ -958,13 +734,14 @@ mod tests {
             cache_read: CACHED_READ,
             ..Default::default()
         };
-        let usage = StoredTokenUsage {
-            input: CACHED_INPUT,
-            cache_read: CACHED_READ,
-            ..Default::default()
+        let by_model = HashMap::from([(model.id.clone(), cached.into())]);
+        let ctx = UsageModalContext {
+            total: &cached,
+            by_model: &by_model,
+            model: &model,
+            clock_format: ClockFormat::Hour24,
         };
-        let by_model = HashMap::from([(model.id.clone(), usage)]);
-        let rows = modal_rows(&cached, None, &by_model, &model);
+        let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()));
 
         let totals = rows
             .iter()
@@ -981,33 +758,24 @@ mod tests {
             .unwrap_or_else(|| panic!("no model row: {rows:?}"));
         assert!(model_row.contains(CACHE_HIT_TEXT), "{model_row}");
     }
+
     #[test]
-    fn show_cost_false_hides_all_cost_and_spend_data() {
+    fn provider_rows_show_daily_tokens_by_model() {
         let model = test_model();
-        let total = TokenUsage {
-            input: ONE_MILLION,
-            ..Default::default()
-        };
-        let by_model = HashMap::from([(model.id.clone(), stored(Some(RECORDED_COST)))]);
         let ctx = UsageModalContext {
-            total: &total,
-            total_cost: Some(RECORDED_COST),
-            total_list_cost: None,
-            by_model: &by_model,
+            total: &TokenUsage::default(),
+            by_model: &HashMap::new(),
             model: &model,
-            fast: false,
             clock_format: ClockFormat::Hour24,
-            show_cost: false,
         };
         let provider_usage = UsageFetchState::Ready(ProviderUsage {
             plan: None,
             limits: vec![],
             by_model_today: vec![ModelUsageRow {
-                model: "test-model".into(),
+                model: model.id.clone(),
                 input_tokens: 100,
                 output_tokens: 200,
                 total_tokens: 300,
-                spend_microdollars: 50000,
             }],
         });
         let rows = line_texts(&build_lines(
@@ -1015,17 +783,12 @@ mod tests {
             Some(&provider_usage),
             &crate::theme::current(),
         ));
-        for row in &rows {
-            assert!(!row.contains('$'), "row should not contain '$': {row}");
-            assert!(
-                !row.contains("cost"),
-                "header should not contain 'cost': {row}"
-            );
-            assert!(
-                !row.contains("spend"),
-                "header should not contain 'spend': {row}"
-            );
-        }
+        let row = rows.iter().find(|row| row.contains(&model.id)).unwrap();
+        assert!(
+            row.split_whitespace()
+                .eq([model.id.as_str(), "100", "200", "300"]),
+            "{row}"
+        );
     }
 
     fn slot(state: UsageFetchState) -> ArcSwapOption<UsageFetchState> {
@@ -1042,13 +805,9 @@ mod tests {
         let model = test_model();
         let ctx = UsageModalContext {
             total: &TokenUsage::default(),
-            total_cost: None,
-            total_list_cost: None,
             by_model,
             model: &model,
-            fast: false,
             clock_format: ClockFormat::Hour24,
-            show_cost: true,
         };
         terminal
             .draw(|f| {
@@ -1058,18 +817,23 @@ mod tests {
         buffer_text(terminal.backend().buffer())
     }
 
-    /// The hit column made rows wider than the 70 inner columns a 60% popup
-    /// leaves on a 120-column terminal, so the last column was cut off. The
-    /// popup has to grow to the widest line instead of clipping it.
+    /// Long model names can push the total past the default popup width.
     #[test]
     fn a_wide_row_still_reaches_the_last_column() {
         let mut modal = UsageModal::new();
         modal.toggle();
-        let model = test_model();
-        let by_model = HashMap::from([(model.id.clone(), stored(Some(RECORDED_COST)))]);
+        let usage = StoredTokenUsage {
+            input: ONE_MILLION / 2,
+            output: ONE_MILLION / 2,
+            ..Default::default()
+        };
+        let by_model = HashMap::from([(LONG_MODEL.to_string(), usage)]);
 
         let text = render_rows(&mut modal, &by_model);
-        assert!(text.contains(RECORDED_TEXT), "cost column clipped: {text}");
+        assert!(
+            text.contains(ONE_MILLION_TEXT),
+            "total column clipped: {text}"
+        );
     }
 
     /// Nothing wakes the loop when the fetch stores its answer, so the modal

@@ -22,7 +22,6 @@ use crate::spec::{ProviderSpec, RESPONSES_SPEC};
 pub struct OpenAiWire {
     pub max_tokens_field: Option<String>,
     pub include_stream_usage: Option<bool>,
-    pub usage_cost: bool,
     pub thinking: Option<ThinkingWire>,
 }
 

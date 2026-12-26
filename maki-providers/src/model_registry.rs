@@ -1,7 +1,7 @@
 //! The user's model picks that outlive a session: the compaction model slot
 //! and model combos (a main model plus the subagent model it delegates to).
 //!
-//! Discovered metadata (context windows, pricing) from `/models` endpoints is
+//! Discovered metadata (such as context windows) from `/models` endpoints is
 //! stored in `known_models` and consulted by [`crate::model::Model::from_base`].
 //!
 //! The global lock never escapes this module: accessors lock internally and
@@ -501,12 +501,7 @@ mod tests {
             thinking_fields: None,
             use_developer_message: false,
             supports_vision: None,
-            pricing_input: None,
-            pricing_output: None,
-            pricing_cache_write: None,
-            pricing_cache_read: None,
-            pricing_fast_input: None,
-            pricing_fast_output: None,
+            supports_fast: false,
             like: None,
         });
         let mut config = maki_config::providers::ProvidersConfig::default();

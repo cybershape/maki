@@ -804,15 +804,10 @@ impl DisplayRole {
 }
 
 #[cfg(test)]
-use maki_providers::{FactSources, ModelPricing};
+use maki_providers::FactSources;
 
 #[cfg(test)]
 pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
-
-#[cfg(test)]
-pub(crate) fn test_pricing() -> ModelPricing {
-    ModelPricing::per_million(3.0, 15.0, 3.75, 0.30)
-}
 
 #[cfg(test)]
 pub(crate) fn test_model() -> maki_providers::Model {
@@ -828,9 +823,6 @@ pub(crate) fn test_model() -> maki_providers::Model {
         supports_vision_override: Some(true),
         supports_fast_override: None,
         supports_deferred_tools_override: None,
-        pricing: test_pricing(),
-        subsidised_by: None,
-        discovered_free: false,
         max_output_tokens: Some(8192),
         turn_output_tokens: None,
         sources: FactSources::default(),

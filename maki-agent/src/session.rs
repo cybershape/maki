@@ -162,15 +162,13 @@ impl Resumed {
 /// "built an agent and forgot to persist it" is not a mistake a driver can
 /// make.
 ///
-/// Work moved off a turn can keep spending after the last turn ended.
-/// Dropping the track writes that spend, so a driver drops it once the work
-/// is stopped.
+/// Dropping the track persists the final token counts, including work that
+/// continued after the last turn.
 pub struct SessionTrack {
     history: History,
     gauge: ContextGauge,
     store: SessionStore,
-    /// Every turn's ledger is its child, so a round lands here once, when it
-    /// is paid, even from work that moved off a turn that ended long ago.
+    /// Each round contributes once, including work moved off a past turn.
     spend: Arc<RunLedger>,
     /// What the session had spent before this process opened it.
     opened_usage: TokenUsage,
@@ -193,8 +191,7 @@ impl SessionTrack {
     /// `maki.session.messages`, `export` and `read` work under a headless
     /// driver too, before anything is saved.
     ///
-    /// Bills the session to `spend`, which the driver keeps to read what this
-    /// process spent once nothing can add to it.
+    /// The driver keeps `spend` to read this process's final token counts.
     pub fn open(
         resumed: Resumed,
         claim: SessionClaim,
@@ -230,9 +227,8 @@ impl SessionTrack {
     /// turn really runs under, so readers and the saved file never report a
     /// mode the driver switched away from.
     ///
-    /// The turn's ledger opens with what moved work spent that no turn
-    /// reported yet. Moved work sends no events a frontend sees, so this
-    /// turn's `Done` is where that spend shows up.
+    /// `Done` includes any previously unreported tokens from moved work,
+    /// since its events no longer reach the frontend.
     pub fn turn(&mut self, model_spec: String, input: &AgentInput) -> SessionTurn<'_> {
         let meta = &mut Arc::make_mut(&mut self.store.session).meta;
         meta.mode = Some(match input.mode {
@@ -305,8 +301,7 @@ pub struct SessionTurn<'a> {
 }
 
 impl SessionTurn<'_> {
-    /// What the turn's agent bills to. The session's spend holds all of it,
-    /// so the agent must be built with this one.
+    /// The agent records usage here so it also reaches the session.
     pub fn ledger(&self) -> Arc<RunLedger> {
         Arc::clone(&self.ledger)
     }
@@ -480,16 +475,14 @@ mod tests {
     const TURNS: u64 = 2;
     const SETTINGS_TRACKED: &str = "readers and the file must report what the last turn ran under";
     const USAGE_SUMMED: &str =
-        "every turn's bill must add up on the session, in memory and on disk";
+        "every turn's usage must add up on the session, in memory and on disk";
     const BACKGROUND_TASK_ID: &str = "toolu_bg";
     const BACKGROUND_RESULT: &str = "build finished";
     const UNSETTLED_STORED: &str = "a receipt the model still waits on must reach the meta";
     const SETTLED_CLEARED: &str = "a result a run read must leave the meta";
-    const TURN_COST: f64 = 0.25;
-    const LATE_COST: f64 = 0.5;
     const LATE_INPUT_TOKENS: u64 = 300;
     const LATE_REPORTED: &str = "the next turn must report what moved work spent after its turn";
-    const LATE_REPORTED_ONCE: &str = "late spend already reported must not be billed twice";
+    const LATE_REPORTED_ONCE: &str = "late usage must not be counted twice";
     const LATE_STORED: &str =
         "what moved work spent after the last turn must count once, with no turn to carry it";
 
@@ -803,7 +796,7 @@ mod tests {
     /// A hard link keeps the inode the first turn wrote, which a rename-based
     /// rewrite would leave behind.
     #[test_case(true ; "a turn that grew the transcript")]
-    #[test_case(false ; "a turn that only paid")]
+    #[test_case(false ; "a turn that only used tokens")]
     fn a_later_turn_appends_to_the_file_the_first_wrote(grows: bool) {
         let tmp = TempDir::new().unwrap();
         let mut track = track_on(&tmp);
@@ -813,7 +806,7 @@ mod tests {
         let first = std::fs::read(&linked).unwrap();
 
         let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
-        turn.ledger().add(tokens(TURN_INPUT_TOKENS), None, None);
+        turn.ledger().add(tokens(TURN_INPUT_TOKENS));
         if grows {
             run_params(&mut turn)
                 .history
@@ -1002,7 +995,7 @@ mod tests {
         };
         for _ in 0..TURNS {
             let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Plan(PLAN_PATH.into())));
-            turn.ledger().add(usage, None, None);
+            turn.ledger().add(usage);
             run_params(&mut turn)
                 .history
                 .push(Message::user(PROMPT.into()));
@@ -1023,14 +1016,14 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_pays_on_an_empty_history_still_reports_its_usage() {
+    fn a_turn_with_empty_history_still_reports_its_usage() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let claim = SessionClaim::acquire(id, &state_dir(&tmp)).expect("nothing else holds it");
         let mut track = open_track(Resumed::empty(SessionRef::from(id)), claim);
 
         let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
-        turn.ledger().add(tokens(TURN_INPUT_TOKENS), None, None);
+        turn.ledger().add(tokens(TURN_INPUT_TOKENS));
         drop(turn);
 
         assert_eq!(
@@ -1047,27 +1040,24 @@ mod tests {
         }
     }
 
-    /// A turn that pays its own round and moves work off, which keeps billing
-    /// the turn's ledger through the one returned.
+    /// Return the ledger of a subagent that continues after this turn.
     fn turn_leaving_moved_work(track: &mut SessionTrack) -> Arc<RunLedger> {
         let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
-        turn.ledger()
-            .add(tokens(TURN_INPUT_TOKENS), Some(TURN_COST), None);
+        turn.ledger().add(tokens(TURN_INPUT_TOKENS));
         run_params(&mut turn)
             .history
             .push(Message::user(PROMPT.into()));
         RunLedger::child(&turn.ledger())
     }
 
-    /// A moved subagent keeps billing the ledger of the turn it left after
-    /// that turn reported, and its events reach no frontend. The next turn
-    /// reports the late spend, once, and the session stores it.
+    /// A moved subagent keeps recording tokens after its turn ends. The next
+    /// turn reports this usage once and the session stores it.
     #[test]
     fn moved_work_spend_lands_on_the_next_turn_once() {
         let tmp = TempDir::new().unwrap();
         let mut track = track_on(&tmp);
         let moved = turn_leaving_moved_work(&mut track);
-        moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+        moved.add(tokens(LATE_INPUT_TOKENS));
 
         let reports: Vec<RunTotals> = (0..TURNS)
             .map(|_| {
@@ -1080,9 +1070,7 @@ mod tests {
             .collect();
 
         assert_eq!(reports[0].usage.input, LATE_INPUT_TOKENS, "{LATE_REPORTED}");
-        assert_eq!(reports[0].cost, Some(LATE_COST), "{LATE_REPORTED}");
         assert_eq!(reports[1].usage.input, 0, "{LATE_REPORTED_ONCE}");
-        assert_eq!(reports[1].cost, None, "{LATE_REPORTED_ONCE}");
         assert_eq!(
             SessionHeader::of(&load(&tmp)).usage.input,
             TURN_INPUT_TOKENS + LATE_INPUT_TOKENS,
@@ -1090,8 +1078,8 @@ mod tests {
         );
     }
 
-    /// Moved work can pay while a later turn runs. That turn's ledger is not
-    /// the one it bills, so the turn after reports it.
+    /// Usage arriving during a later turn belongs to the original ledger,
+    /// so the following turn reports it.
     #[test]
     fn spend_during_a_later_turn_is_reported_by_the_next() {
         let tmp = TempDir::new().unwrap();
@@ -1099,7 +1087,7 @@ mod tests {
         let moved = turn_leaving_moved_work(&mut track);
         let during = {
             let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
-            moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+            moved.add(tokens(LATE_INPUT_TOKENS));
             turn.ledger().totals()
         };
         let next = track
@@ -1111,10 +1099,8 @@ mod tests {
         assert_eq!(next.usage.input, LATE_INPUT_TOKENS, "{LATE_REPORTED}");
     }
 
-    /// Work moved off the last turn keeps paying until it is stopped, and no
-    /// turn may come to carry it: `-p` lapsing, a stopped task, a closed
-    /// session. Dropping the track stores it, and the driver's spend reads
-    /// it, each once, also when a later turn already carried part of it.
+    /// When the session stops, store all remaining usage once, including
+    /// work moved off the last turn.
     #[test_case(0 ; "no turn after the move")]
     #[test_case(1 ; "a turn carried part of it")]
     fn spend_after_the_last_turn_lands_when_the_track_drops(turns_after_move: u32) {
@@ -1125,10 +1111,10 @@ mod tests {
             SessionTrack::open(resumed(), claim(&tmp), mailbox, Arc::clone(&spend), CWD);
         let moved = turn_leaving_moved_work(&mut track);
         for _ in 0..turns_after_move {
-            moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+            moved.add(tokens(LATE_INPUT_TOKENS));
             push_prompt(&mut track, MODEL_SPEC, PROMPT);
         }
-        moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+        moved.add(tokens(LATE_INPUT_TOKENS));
         drop(track);
 
         let late_rounds = u64::from(turns_after_move) + 1;
@@ -1140,11 +1126,6 @@ mod tests {
         );
         let spent = spend.totals();
         assert_eq!(spent.usage.input, expected_input, "{LATE_STORED}");
-        assert_eq!(
-            spent.cost,
-            Some(TURN_COST + LATE_COST * late_rounds as f64),
-            "{LATE_STORED}"
-        );
     }
 
     /// `-p` lapsing with a moved call out: the driver's mailbox clones are
@@ -1168,7 +1149,7 @@ mod tests {
         let moved = turn_leaving_moved_work(&mut track);
         drop(mailbox);
 
-        moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
+        moved.add(tokens(LATE_INPUT_TOKENS));
         drop(track);
 
         let stored = StoredSession::load(id, &state_dir(&tmp)).unwrap();

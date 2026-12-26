@@ -80,7 +80,7 @@ Children get the same flags and log to the same stderr. They start without the v
 - `session/close` ends one session, cancels its prompt, and drops anything queued. Its `SessionEnd` hook can run while the last run is still winding down.
 - Loading a session that is already open reloads only that session.
 - End of input closes every session. SIGINT and SIGTERM do the same, then exit with 130 or 143.
-- A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its cost counts toward the session, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
+- A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its tokens count toward the session total, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
 
 Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for its cwd, plus any the editor sends. Two threads in the same project run two copies of each server.
 

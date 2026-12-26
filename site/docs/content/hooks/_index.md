@@ -554,7 +554,7 @@ writes its own. Esc cancels a compaction at any point. Outside the TUI, an SDK
 Set `req.mode = "fork"` to send the summary request as the session's next
 turn, with the live system prompt, tools, thinking blocks and request options.
 The prompt follows the transcript as one more user message. While the prompt
-cache is warm, most of the input is billed at the cache read rate:
+cache is warm, the provider can reuse most of the input.
 
 ```lua
 maki.api.set_slot("agent.compact", function(prev, req, ctx)
@@ -563,9 +563,7 @@ maki.api.set_slot("agent.compact", function(prev, req, ctx)
 end)
 ```
 
-A cold fork bills the whole transcript at the session model's input rate,
-which usually costs more than a regular summary on the compaction model. So
-maki forks only when all of these hold:
+Maki forks only when all of these hold.
 
 - The compaction is not an `overflow`.
 - The session sent a request since the last compaction or resume, and the
@@ -577,7 +575,6 @@ maki forks only when all of these hold:
 - The provider declares how long its cache lasts, and that request is
   younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes. Other
   providers never fork.
-- The session model bills cached input below fresh input, or has no price.
 - The fork, with the output limit of that request, fits the session model's
   window.
 
@@ -799,7 +796,7 @@ calls reach the prompt, so the layers never run.
 
 `ctx` is the agent ctx of the call. `ctx:session_id()` and `ctx:task_id()` say
 whose call it is, a subagent included, and `maki.agent.session(ctx, ...)` with
-no tools can ask a model, billed to that session.
+no tools can ask a model. The session totals include those tokens.
 
 When a layer allows a call, its tool row shows which plugin allowed it, since
 the user never saw a prompt. A call inside `batch` gets the mark on its own

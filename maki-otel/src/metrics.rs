@@ -5,7 +5,6 @@ use opentelemetry::metrics::{Counter, Meter};
 
 pub const UNIT_NONE: &str = "";
 pub const UNIT_TOKENS: &str = "tokens";
-pub const UNIT_USD: &str = "USD";
 pub const UNIT_SECONDS: &str = "s";
 
 pub struct MetricDef {
@@ -22,12 +21,7 @@ pub static SESSION_COUNT: MetricDef = MetricDef {
 pub static TOKEN_USAGE: MetricDef = MetricDef {
     name: "maki.token.usage",
     unit: UNIT_TOKENS,
-    description: "Tokens billed, split by kind",
-};
-pub static COST_USAGE: MetricDef = MetricDef {
-    name: "maki.cost.usage",
-    unit: UNIT_USD,
-    description: "Estimated cost of the session in USD",
+    description: "Tokens used, split by kind",
 };
 pub static LINES_OF_CODE: MetricDef = MetricDef {
     name: "maki.lines_of_code.count",
@@ -58,7 +52,6 @@ pub static ACTIVE_TIME: MetricDef = MetricDef {
 pub(crate) struct Instruments {
     pub(crate) session_count: Counter<u64>,
     pub(crate) token_usage: Counter<u64>,
-    pub(crate) cost_usage: Counter<f64>,
     pub(crate) lines_of_code: Counter<u64>,
     pub(crate) tool_decision: Counter<u64>,
     pub(crate) commit_count: Counter<u64>,
@@ -85,7 +78,6 @@ impl Instruments {
         Self {
             session_count: int(&SESSION_COUNT),
             token_usage: int(&TOKEN_USAGE),
-            cost_usage: float(&COST_USAGE),
             lines_of_code: int(&LINES_OF_CODE),
             tool_decision: int(&TOOL_DECISION),
             commit_count: int(&COMMIT_COUNT),

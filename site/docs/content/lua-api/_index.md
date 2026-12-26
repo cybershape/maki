@@ -953,13 +953,10 @@ name the session now running or focused. What each event adds:
   that never ran, like a cancelled one, has neither.
 - `"TurnStart"`: `data.text`, the message that started the turn.
 - `"TurnEnd"`: `data.reason` (`"finished"`, `"max_tokens"`,
-  `"max_turns"`, `"max_budget"`, `"cancelled"`, or `"dropped"` when an
+  `"max_turns"`, `"cancelled"`, or `"dropped"` when an
   `agent.user_message` layer refused the message), `data.usage` (four
-  token fields, cache included), `data.cost`, `data.list_cost`, `data.context_size`,
-  `data.context_window`, and `data.num_turns` (model round-trips the
-  turn took). `list_cost` is the un-subsidised list price and `cost` is
-  the real bill, so a budget plugin charges against whichever one it
-  wants.
+  token fields, cache included), `data.context_size`, `data.context_window`,
+  and `data.num_turns` (model round-trips the turn took).
 - `"TurnComplete"`: `data.message` and `data.context_window`, plus
   `data.context_size` when the host knows it. Fires after each model
   response, before its tool calls run. `data.message` is that response,
@@ -970,7 +967,7 @@ name the session now running or focused. What each event adds:
   with an `id` to watch only the main context. A compaction's summary
   request fires it as well, with the summary as `data.message`. Nothing
   marks it as a summary, and it fires even when the summary comes back
-  empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
+  empty and no `"CompactionDone"` follows.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
@@ -1782,7 +1779,7 @@ maki.agent.call_tool({ctx}, {name}, {input}, {opts?})
 Run a tool by name and wait for the result. This is how you call built-in
 tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 
-Live events (streaming output, annotations, cumulative usage) are delivered
+Live events (streaming output, annotations, token usage) are delivered
 through optional callbacks while the tool runs.
 
 **Parameters:**
@@ -1802,8 +1799,8 @@ through optional callbacks while the tool runs.
     annotation event. Must not yield. A call a `permission.prompt` layer
     allowed arrives as `"allowed by <plugin>"`. Without this callback that
     mark goes on your own tool's row instead.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
+  - `on_usage` (`function?`) called with a formatted token count for the
+    latest turn. Must not yield.
   - `on_movable` (`function?`) called with `true` when the child registers
     `ctx:on_background`, so the caller knows it may outlive the turn, and
     `false` if it loses that. Must not yield.
@@ -1889,7 +1886,7 @@ and prompts it from autocmd callbacks.
 Opened by chat session id, it shows up in that chat as a task owned by
 the plugin as soon as it opens: a transcript tab, a `plugin` field in
 `/tasks` and `maki.task.list()`, `"idle"` before and between prompts, and
-its spend in the chat's totals after each turn. Esc in its tab or Ctrl+S in
+its tokens in the chat's totals after each turn. Esc in its tab or Ctrl+S in
 `/tasks` closes it, and the pending `:prompt()` returns `"stopped by user"`
 rather than `"cancelled"`, so a loop can tell the user's stop from its own
 task ending and stop rather than reopen. Permission prompts stay denied even
@@ -1973,8 +1970,6 @@ Each entry has these fields:
 - `status` (`string`) `"working"` while a `:prompt()` runs a turn or waits
   on calls moved to the background, otherwise `"idle"`.
 - `started_at` (`integer`) Unix seconds.
-- `cost` (`number?`) Dollars billed so far, updated after each turn. nil until
-  a priced turn ends.
 
 **Parameters:**
 
@@ -4813,50 +4808,33 @@ if m then print(m.spec) end
 maki.model.info({spec})
 ```
 
-Resolve a model spec to everything maki knows about it: identity,
-limits, capabilities, and the price table the session would be billed by --
-including rates resolved from provider config or the bundled catalog
-(e.g. subsidised custom providers), which the provider's own /v1/models
-endpoint may never report. The provider's own adjustments apply, as they do
-for a session. Purely local -- no UI round-trip, no network -- so it also
-works from slash commands and headless embeddings.
+Resolve a model spec to its identity, limits and capabilities. The
+provider's adjustments apply as they do for a session. This local lookup
+also works from slash commands and headless embeddings.
 
 **Parameters:**
 
 - `{spec}` (`string`) `"provider/id"`, as listed by `available()`.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, provider_display,
-  family, subsidised_by?, context_window, max_output_tokens?, free?,
-  supports_thinking, supports_vision, supports_audio, pricing?, sources}`, or nil and an
-  error.
+  family, context_window, max_output_tokens?, supports_thinking,
+  supports_vision, supports_audio, supports_fast, sources}`, or nil and an error.
 
   `family` is `"generic"`, `"claude"`, `"gpt"`, `"gemini"`, `"glm"` or
   `"synthetic"`.
 
   `sources` names what decided each fact, as
-  `{context_window, max_output_tokens, pricing, thinking, vision}`. Each is
+  `{context_window, max_output_tokens, thinking, vision}`. Each is
   `"config"` (`providers.toml`), `"discovery"` (the provider's live model
   list), `"table"` (a curated or plugin model row), `"like"` (the row a
   `like` names), `"catalog"` (models.dev) or `"default"` (nothing described
   the model, so a provider or family default applies).
 
-  `free` has three states: `true` when the model is known to cost nothing,
-  `false` when it is metered, and nil when no source ever quoted a rate.
-  Check `~= nil` before trusting it.
-
-  `subsidised_by` names the subscription prepaying this provider (billed
-  cost is $0, the rates are the list-price reference). It sits at the top
-  level because it holds whether or not rates resolved.
-
-  `pricing` is present only when rates are known:
-  `{input, output, cache_write, cache_read}` in USD per million tokens,
-  plus optional `fast = {input, output}`.
-
 **Example:**
 
 ```lua
 local m, err = maki.model.info("anthropic/claude-opus-4-6")
-if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
+if m then print(m.context_window, m.supports_fast) end
 ```
 
 
@@ -5190,7 +5168,7 @@ Stop listening and remove the socket file. A pending `accept` returns
 Providers implemented in Lua.
 
 A registered provider works like a built-in one: its models show up in
-the picker, and its requests get the usual retries, pricing and usage
+the picker, and its requests get the usual retries and token usage
 accounting. The [Providers guide](/docs/providers/#plugin-providers)
 covers writing one.
 
@@ -5285,10 +5263,6 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   out and models without a row. `false` sends no cap.
 - `context_window` (`integer`) Context window for rows that leave it out
   and models without a row.
-- `pricing_schedule` (`table`) Peak-hour pricing, as
-  `{ windows = { { 1, 4 }, ... }, multiplier = 2,
-  weekdays_only = true }`. Windows are `{ start, end }` UTC
-  hours with `end` exclusive. Row `pricing` is the off-peak rate.
 - `aperture` (`table`) `{ path_prefix = "/v1" }` routes Aperture models
   of this slug through this provider.
 - `docs` (`table`) `{ features, discovery_note }` for the generated
@@ -5304,8 +5278,6 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
     Defaults to `max_tokens`.
   - `include_stream_usage` (`boolean`) Ask for usage on the stream.
     Defaults to `true`.
-  - `usage_cost` (`boolean`) Price turns from `usage.cost` on the stream
-    (in USD). Defaults to `false`.
   - `thinking` (`table`) How the API spells reasoning effort. Without it,
     each model's `thinking_fields` decides.
     - `dialect` (`string`) Required. One of `"standard"`, `"codex"`,
@@ -5338,8 +5310,8 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   it, and only a provider that takes plaintext reasoning back
   should set it. Defaults to `false`.
 - `models` (`table`) Static model rows, read once at registration. They
-  describe models and add to the runtime list. See
-  [model rows](/docs/providers/#model-rows).
+  describe models and add to the runtime list. Set `supports_fast`
+  to `true` for a fast service tier. See [model rows](/docs/providers/#model-rows).
 - `auth` (`function`) `function(ctx, purpose)` returning
   `{ base_url = ..., headers = { ... } }`. `purpose` is
   `"resolve"` before the first request, `"refresh"` after a 401
@@ -5352,7 +5324,7 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
 - `list_models` (`function`) `function(ctx)` returning model rows for a
   catalogue only known at runtime. Without it, the provider
   lists what its codec or base lists. Rows carry `id`,
-  `context_window`, `max_output_tokens`, `pricing`,
+  `context_window`, `max_output_tokens`,
   `supports_thinking` and `supports_vision`, plus three
   optional fields. `extra` is any JSON value, handed back to
   `build_body` as `opts.model_info`. `effort` replaces the
@@ -5370,9 +5342,9 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
 - `fetch_usage` (`function`) `function(ctx)` returning
   `{ plan = ..., limits = { { label = ..., percentage = ...,
   reset_at = ..., detail = ... } }, by_model_today = { { model = ...,
-  input_tokens = ..., output_tokens = ..., total_tokens = ...,
-  spend_microdollars = ... } } }` or nil. Only `label` is
-  required in a limit, and `by_model_today` is optional.
+  input_tokens = ..., output_tokens = ..., total_tokens = ... } } }`
+  or nil. Only `label` is required in a limit, and `by_model_today`
+  is optional.
 - `login` (`function`) `function(ctx)`. Defining it lists the provider in
   `maki auth login`. This `ctx` also has `ctx.print(text)`,
   `ctx.prompt({ label = ..., secret = ... })` and
@@ -5675,7 +5647,7 @@ local id = maki.session.current()
 maki.session.read({opts?})
 ```
 
-One-call snapshot of a session: queue, usage, context, cost, mode, and
+One-call snapshot of a session: queue, usage, context, mode, and
 status. Reads the focused session, or the one you name in `session`: a
 background tab, or a stored session nothing has open.
 
@@ -5693,7 +5665,6 @@ The returned table:
   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
   context_size,
   context_window,    -- nil for a stored session
-  cost,              -- nil for a stored session
   queue = { count }, -- nil under headless drivers and for a stored session
   title,             -- nil under headless drivers
 }
@@ -5702,10 +5673,8 @@ The returned table:
 `status` is `"stored"` for a session nothing here runs. Its `model` is the
 one it was saved with, resolved only when it opens.
 
-`usage` and `cost` include subagent spend. `context_size` is the main
-session's own, since a subagent runs its own window. There is no
-`list_cost` here: the un-subsidised total for a run arrives on the
-`TurnEnd` autocmd, and `maki.model.info` carries the rates behind it.
+`usage` includes subagent tokens. `context_size` is the main session's
+own, since a subagent runs its own window.
 
 **Parameters:**
 
@@ -6283,7 +6252,7 @@ tool spawned has its tool call's id, one a plugin opened with
 `plugin` field.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, session, name, description?, focused, status?,
-  plugin?, tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
+  plugin?, tool?, parent?, part?, wrapper?, started_at?, ended_at?}`, or nil and an error.
   `description` is the task's short description beside its codename, absent
   when the task had none.
   `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
@@ -6296,8 +6265,7 @@ tool spawned has its tool call's id, one a plugin opened with
   call that `/tasks` replaces with the tasks under it, so it gets no row and does
   not count as running. `started_at` and `ended_at` are Unix seconds: when the
   task started or moved, and when it finished. Tasks saved before they were
-  recorded lack them. `cost` is what a subagent billed so far, in dollars,
-  absent when `ui.show_cost` is false. The main chat has none of the three.
+  recorded lack them. The main chat has neither timestamp.
 
 **Example:**
 
@@ -10090,11 +10058,6 @@ function M.as_f64(value: unknown): number?
 
 --- A boolean, or nil.
 function M.as_bool(value: unknown): boolean?
-
---- A model row's `pricing`, converted from per-token to per-million-token
---- dollars. Nil unless both `input` and `output` are given, so a partial price
---- never reads as free. A missing cache price is 0.
-function M.pricing(input: number?, output: number?, cache_write: number?, cache_read: number?): Pricing?
 
 --- Maps each `body.data` element through `parse_row`, drops nils, keeps the
 --- first row per id, and sorts by id. Returns an empty list when `data` is

@@ -778,10 +778,6 @@ pub fn fetch_provider_usage<'a>(
 ///           out and models without a row. `false` sends no cap.
 ///   `context_window` (integer) Context window for rows that leave it out
 ///           and models without a row.
-///   `pricing_schedule` (table) Peak-hour pricing, as
-///           `{ windows = { { 1, 4 }, ... }, multiplier = 2,
-///           weekdays_only = true }`. Windows are `{ start, end }` UTC
-///           hours with `end` exclusive. Row `pricing` is the off-peak rate.
 ///   `aperture` (table) `{ path_prefix = "/v1" }` routes Aperture models
 ///           of this slug through this provider.
 ///   `docs` (table) `{ features, discovery_note }` for the generated
@@ -797,8 +793,6 @@ pub fn fetch_provider_usage<'a>(
 ///             Defaults to `max_tokens`.
 ///     `include_stream_usage` (boolean) Ask for usage on the stream.
 ///             Defaults to `true`.
-///     `usage_cost` (boolean) Price turns from `usage.cost` on the stream
-///             (in USD). Defaults to `false`.
 ///     `thinking` (table) How the API spells reasoning effort. Without it,
 ///             each model's `thinking_fields` decides.
 ///       `dialect` (string) Required. One of `"standard"`, `"codex"`,
@@ -831,8 +825,8 @@ pub fn fetch_provider_usage<'a>(
 ///           it, and only a provider that takes plaintext reasoning back
 ///           should set it. Defaults to `false`.
 ///   `models` (table) Static model rows, read once at registration. They
-///            describe models and add to the runtime list. See
-///            [model rows](/docs/providers/#model-rows).
+///            describe models and add to the runtime list. Set `supports_fast`
+///            to `true` for a fast service tier. See [model rows](/docs/providers/#model-rows).
 ///   `auth` (function) `function(ctx, purpose)` returning
 ///            `{ base_url = ..., headers = { ... } }`. `purpose` is
 ///            `"resolve"` before the first request, `"refresh"` after a 401
@@ -845,7 +839,7 @@ pub fn fetch_provider_usage<'a>(
 ///   `list_models` (function) `function(ctx)` returning model rows for a
 ///            catalogue only known at runtime. Without it, the provider
 ///            lists what its codec or base lists. Rows carry `id`,
-///            `context_window`, `max_output_tokens`, `pricing`,
+///            `context_window`, `max_output_tokens`,
 ///            `supports_thinking` and `supports_vision`, plus three
 ///            optional fields. `extra` is any JSON value, handed back to
 ///            `build_body` as `opts.model_info`. `effort` replaces the
@@ -863,9 +857,9 @@ pub fn fetch_provider_usage<'a>(
 ///   `fetch_usage` (function) `function(ctx)` returning
 ///            `{ plan = ..., limits = { { label = ..., percentage = ...,
 ///            reset_at = ..., detail = ... } }, by_model_today = { { model = ...,
-///            input_tokens = ..., output_tokens = ..., total_tokens = ...,
-///            spend_microdollars = ... } } }` or nil. Only `label` is
-///            required in a limit, and `by_model_today` is optional.
+///            input_tokens = ..., output_tokens = ..., total_tokens = ... } } }`
+///            or nil. Only `label` is required in a limit, and `by_model_today`
+///            is optional.
 ///   `login` (function) `function(ctx)`. Defining it lists the provider in
 ///            `maki auth login`. This `ctx` also has `ctx.print(text)`,
 ///            `ctx.prompt({ label = ..., secret = ... })` and
@@ -1155,7 +1149,7 @@ lua_table! {
     /// Providers implemented in Lua.
     ///
     /// A registered provider works like a built-in one: its models show up in
-    /// the picker, and its requests get the usual retries, pricing and usage
+    /// the picker, and its requests get the usual retries and token usage
     /// accounting. The [Providers guide](/docs/providers/#plugin-providers)
     /// covers writing one.
     ///
@@ -1274,7 +1268,6 @@ mod tests {
                 input_tokens: 100,
                 output_tokens: 50,
                 total_tokens: 150,
-                spend_microdollars: 250_000,
             }],
             limits: vec![maki_providers::UsageLimit {
                 label: "5-hour".into(),
@@ -1288,10 +1281,7 @@ mod tests {
         let json = lua_to_json(&lua, &value).unwrap();
         assert_eq!(json["plan"], json!("lite"));
         assert_eq!(json["by_model_today"][0]["model"], json!("glm-5"));
-        assert_eq!(
-            json["by_model_today"][0]["spend_microdollars"],
-            json!(250_000)
-        );
+        assert_eq!(json["by_model_today"][0]["total_tokens"], json!(150));
         assert_eq!(json["limits"][0]["label"], json!("5-hour"));
         assert_eq!(json["limits"][0]["percentage"], json!(42));
         assert_eq!(json["limits"][0]["reset_at"], json!(1_800_000_000_000u64));
@@ -1612,6 +1602,16 @@ mod tests {
             ))
             .eval()?;
         declaration(&lua, &spec)
+    }
+
+    #[test_case("supports_fast = true" ; "explicit_fast_support")]
+    #[test_case("pricing = { fast = { input = 1, output = 2 } }" ; "legacy_fast_support")]
+    fn static_model_preserves_fast_support(fields: &str) {
+        let (_, decl) = decode_spec(&format!(
+            r#"models = {{{{ prefixes = {{ "acme" }}, {fields} }}}}"#
+        ))
+        .unwrap();
+        assert!(decl.models[0].supports_fast);
     }
 
     #[test_case("openai" ; "openai")]

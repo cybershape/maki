@@ -39,7 +39,6 @@ const FAILED_RESPONSE_STATUS: u16 = 500;
 const CONTENT_FILTER_REASON: &str = "content_filter";
 const PREVIOUS_RESPONSE_ID: &str = "previous_response_id";
 const PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
-const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
 const SERVICE_TIER_FAST: &str = "fast";
 const GPT_6_2_FRAGMENT: &[u8] = b"gpt-6.2";
 const CONFIGURATION_UPDATE: &str = "configuration_update";
@@ -54,12 +53,6 @@ fn is_gpt_6_2(model_id: &str) -> bool {
         .as_bytes()
         .windows(GPT_6_2_FRAGMENT.len())
         .any(|fragment| fragment.eq_ignore_ascii_case(GPT_6_2_FRAGMENT))
-}
-
-fn copilot_usd(copilot_usage: &Value) -> Option<f64> {
-    copilot_usage["total_nano_aiu"]
-        .as_f64()
-        .map(|nano_aiu| nano_aiu / NANO_AIU_PER_USD)
 }
 
 fn tool_parameters(tool: &Value) -> Value {
@@ -571,63 +564,6 @@ pub struct ResponsesProvider {
     pub replay_reasoning: bool,
 }
 
-fn parse_price_value(val: &Value) -> Option<f64> {
-    if let Some(n) = val.as_f64() {
-        Some(n)
-    } else if let Some(s) = val.as_str() {
-        s.parse::<f64>().ok()
-    } else {
-        None
-    }
-}
-
-fn normalize_price(val: Option<f64>) -> f64 {
-    let p = val.unwrap_or(0.0);
-    if p > 0.0 && p < 0.01 {
-        let scaled = p * 1_000_000.0;
-        (scaled * 1_000_000.0).round() / 1_000_000.0
-    } else {
-        p
-    }
-}
-
-fn parse_pricing(pricing_val: &Value) -> Option<crate::model::ModelPricing> {
-    if !pricing_val.is_object() {
-        return None;
-    }
-    let input = normalize_price(
-        pricing_val
-            .get("prompt")
-            .or_else(|| pricing_val.get("input"))
-            .and_then(parse_price_value),
-    );
-    let output = normalize_price(
-        pricing_val
-            .get("completion")
-            .or_else(|| pricing_val.get("output"))
-            .and_then(parse_price_value),
-    );
-    let cache_read = normalize_price(
-        pricing_val
-            .get("input_cache_read")
-            .or_else(|| pricing_val.get("cache_read"))
-            .and_then(parse_price_value),
-    );
-    let cache_write = normalize_price(
-        pricing_val
-            .get("input_cache_write")
-            .or_else(|| pricing_val.get("cache_write"))
-            .and_then(parse_price_value),
-    );
-    Some(crate::model::ModelPricing {
-        input,
-        output,
-        cache_write,
-        cache_read,
-        fast: None,
-    })
-}
-
 fn parse_model_list(text: &str) -> Result<Vec<ModelInfo>, JsonError> {
     let value: Value = serde_json::from_str(text)?;
     let rows = value["data"]
@@ -665,7 +601,6 @@ fn parse_model_info(m: &Value) -> Option<ModelInfo> {
         .and_then(Value::as_array);
     let supports = |kind: &str| inputs.map(|types| types.iter().any(|value| value == kind));
 
-    let pricing = m.get("pricing").and_then(parse_pricing);
     let reasoning_flag = m.get("reasoning").and_then(Value::as_bool);
 
     let mut efforts = Vec::new();
@@ -712,17 +647,18 @@ fn parse_model_info(m: &Value) -> Option<ModelInfo> {
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let mut extra = m.clone();
+    extra.as_object_mut()?.remove("pricing");
     Some(ModelInfo {
         id: id.to_string(),
         name,
         context_window,
         max_output_tokens,
-        pricing,
         supports_thinking,
         supports_vision: supports("image"),
         supports_audio: supports("audio"),
         provider_info: None,
-        extra: Some(m.clone()),
+        extra: Some(extra),
         effort,
         supports_fast: ModelInfo::fast_tier_declared(m).then_some(true),
     })
@@ -1665,7 +1601,6 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
         output: output_tokens,
         cache_read: cached,
         cache_creation: 0,
-        cost: copilot_usd(&event["copilot_usage"]),
     })
 }
 
@@ -1772,28 +1707,14 @@ mod tests {
         assert_eq!(resp.unwrap().stop_reason, Some(StopReason::Refusal));
     }
 
-    const COPILOT_NANO_AIU: u64 = 375_000;
-    const COPILOT_USD: f64 = 0.00000375;
-
-    #[test_case("response.completed", "completed", StopReason::EndTurn, json!({"total_nano_aiu": COPILOT_NANO_AIU}), Some(COPILOT_USD) ; "completed")]
-    #[test_case("response.incomplete", "incomplete", StopReason::MaxTokens, json!({"total_nano_aiu": COPILOT_NANO_AIU}), Some(COPILOT_USD) ; "incomplete")]
-    #[test_case("response.completed", "completed", StopReason::EndTurn, json!({"token_details": []}), None ; "no_total")]
-    #[test_case("response.completed", "completed", StopReason::EndTurn, json!({"total_nano_aiu": COPILOT_NANO_AIU as f64}), Some(COPILOT_USD) ; "float_total")]
-    #[test_case("response.completed", "completed", StopReason::EndTurn, json!({"total_nano_aiu": "375000"}), None ; "string_total")]
-    #[test_case("response.completed", "completed", StopReason::EndTurn, json!("billed"), None ; "not_an_object")]
+    #[test_case("response.completed", "completed", StopReason::EndTurn ; "completed")]
+    #[test_case("response.incomplete", "incomplete", StopReason::MaxTokens ; "incomplete")]
     #[tokio::test]
-    async fn parse_sse_copilot_usage_prices_the_turn(
-        event: &str,
-        status: &str,
-        stop: StopReason,
-        copilot_usage: Value,
-        cost: Option<f64>,
-    ) {
+    async fn parse_sse_terminal_event_usage(event: &str, status: &str, stop: StopReason) {
         let sse = sse_event(
             event,
             &json!({
-                "copilot_usage": copilot_usage,
-                "response": {"status": status, "usage": {"input_tokens": 100, "output_tokens": 10}},
+                "response": {"status": status, "usage": {"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 40}}},
             }),
         );
 
@@ -1803,11 +1724,10 @@ mod tests {
         assert_eq!(
             resp.usage,
             TokenUsage {
-                input: 100,
+                input: 60,
                 output: 10,
                 cache_creation: 0,
-                cache_read: 0,
-                cost,
+                cache_read: 40,
             }
         );
         assert_eq!(resp.stop_reason, Some(stop));
@@ -3906,11 +3826,6 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             "max_input_tokens": 500000,
             "max_output_tokens": 500000,
             "modalities": {"input": ["text", "image"]},
-            "pricing": {
-                "completion": "0.000006",
-                "input_cache_read": "0.0000005",
-                "prompt": "0.000002"
-            },
             "reasoning": true,
             "reasoning_levels": ["low", "medium", "high", "xhigh"],
             "supported_reasoning_levels": [
@@ -3926,10 +3841,6 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         assert_eq!(info.max_output_tokens, Some(500000));
         assert_eq!(info.supports_vision, Some(true));
         assert_eq!(info.supports_thinking, Some(true));
-        let pricing = info.pricing.expect("has pricing");
-        assert_eq!(pricing.input, 2.0);
-        assert_eq!(pricing.output, 6.0);
-        assert_eq!(pricing.cache_read, 0.5);
         let effort = info.effort.expect("has effort");
         assert_eq!(
             effort.supported,
@@ -3956,26 +3867,17 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             "id": "codex/gpt-6.1-sol",
             "context_length": 400000,
             "max_output_tokens": 128000,
-            "pricing": {
-                "completion": "0.00001",
-                "input_cache_read": "0.0000001",
-                "input_cache_write": "0.0000025",
-                "prompt": "0.000002"
-            },
             "service_tiers": [
                 {"id": "priority", "name": "Fast"}
             ]
         });
         let info = parse_model_info(&codex).expect("parses codex");
-        let pricing = info.pricing.expect("has pricing");
-        assert_eq!(pricing.input, 2.0);
-        assert_eq!(pricing.output, 10.0);
-        assert_eq!(pricing.cache_read, 0.1);
-        assert_eq!(pricing.cache_write, 2.5);
         assert!(info.extra.is_some());
         assert_eq!(info.supports_fast, Some(true));
     }
 
+    #[test_case(r#"{"id":"m","supports_fast":true}"#, Some(true) ; "explicit_support")]
+    #[test_case(r#"{"id":"m","pricing":{"fast":{}}}"#, Some(true) ; "legacy_fast_tier")]
     #[test_case(r#"{"id":"m","service_tiers":[{"id":"fast"}]}"#, Some(true) ; "fast_tier")]
     #[test_case(r#"{"id":"m","service_tiers":[{"id":"priority"}]}"#, Some(true) ; "priority_tier")]
     #[test_case(r#"{"id":"m","service_tiers":[{"id":"default"}]}"#, None ; "other_tiers_only")]
@@ -3983,6 +3885,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
     fn parse_model_info_derives_fast_support(row: &str, expected: Option<bool>) {
         let info = parse_model_info(&serde_json::from_str(row).unwrap()).expect("parses row");
         assert_eq!(info.supports_fast, expected);
+        assert!(info.extra.unwrap().get("pricing").is_none());
     }
 
     #[test]

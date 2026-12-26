@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(Segment::default().elapsed_due(), None);
     }
 
-    const USAGE: &str = "10.6k↑ 148↓ $0.009";
+    const USAGE: &str = "10.6k↑ 148↓";
     const TIMESTAMP: &str = "12:41:53 AM";
     const GROWN: Duration = Duration::from_secs(94);
     const GROWN_MINUTES: &str = "1m";

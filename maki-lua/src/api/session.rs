@@ -189,7 +189,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
     serde_json::to_value(snapshot).map_err(|e| e.to_string())
 }
 
-/// One-call snapshot of a session: queue, usage, context, cost, mode, and
+/// One-call snapshot of a session: queue, usage, context, mode, and
 /// status. Reads the focused session, or the one you name in `session`: a
 /// background tab, or a stored session nothing has open.
 ///
@@ -207,7 +207,6 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 ///   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
 ///   context_size,
 ///   context_window,    -- nil for a stored session
-///   cost,              -- nil for a stored session
 ///   queue = { count }, -- nil under headless drivers and for a stored session
 ///   title,             -- nil under headless drivers
 /// }
@@ -216,10 +215,8 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 /// `status` is `"stored"` for a session nothing here runs. Its `model` is the
 /// one it was saved with, resolved only when it opens.
 ///
-/// `usage` and `cost` include subagent spend. `context_size` is the main
-/// session's own, since a subagent runs its own window. There is no
-/// `list_cost` here: the un-subsidised total for a run arrives on the
-/// `TurnEnd` autocmd, and `maki.model.info` carries the rates behind it.
+/// `usage` includes subagent tokens. `context_size` is the main session's
+/// own, since a subagent runs its own window.
 ///
 /// @param opts table? `session` (string?) Session id, live or stored. Defaults to the focused one.
 /// @return (table|nil, string|nil) Snapshot table, or nil and an error.
@@ -2060,7 +2057,6 @@ mod tests {
             fast: false,
             plugin: None,
             parent_call: None,
-            cost: None,
             started_at: None,
             ended_at: None,
         }

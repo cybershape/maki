@@ -1,4 +1,4 @@
-//! Turns a declaration into a spec row. Model lookup, pricing, Aperture
+//! Turns a declaration into a spec row. Model lookup, Aperture
 //! routing, login and the docs all take a `&'static ProviderSpec`, and this is
 //! what lets them treat a plugin provider like a compiled-in one.
 
@@ -100,7 +100,6 @@ fn spec_row(decl: &ProviderDecl, target: Target, models: &'static [ModelEntry]) 
         fallback_max_output: decl.max_output_tokens.unwrap_or(max_output),
         fallback_context_window: decl.context_window.unwrap_or(context_window),
         models_toml: NO_CURATED_MODELS,
-        pricing_schedule: decl.pricing_schedule.clone().map(leak),
         build: Build::Declared(models),
         aperture: decl.aperture.as_ref().map(|route| ApertureRoute {
             path_prefix: leak_str(&route.path_prefix),
@@ -128,11 +127,11 @@ fn spec_row(decl: &ProviderDecl, target: Target, models: &'static [ModelEntry]) 
 /// A limit the declaration states lands on every row that leaves its own out.
 /// A limit nobody stated stays unset, so a listed model resolves it like an
 /// unlisted one, through discovery, models.dev and only then the spec's
-/// fallback. Listing a model just to price it must never move its limits.
+/// fallback.
 ///
 /// The provider needs a default, so a table with nothing marked gets its
 /// first row. A `base` lends its table under the declared rows, so a model the
-/// author did not list keeps the base's price and limits. A codec lends nothing,
+/// author did not list keeps the base's limits. A codec lends nothing,
 /// because its native table lists another provider's models.
 fn declared_models(decl: &ProviderDecl, target: Target) -> Result<&'static [ModelEntry], String> {
     if let Target::Base(spec) = target

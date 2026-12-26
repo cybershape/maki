@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
-    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, SessionUpdate, StopReason,
+    Content, ContentBlock, ContentChunk, Diff, ImageContent, SessionUpdate, StopReason,
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
@@ -18,8 +18,6 @@ const LEGACY_IMAGE_TOOL: &str = "view_image";
 /// One task pumps every session update, so reading a giant file to render a
 /// diff nobody can read would stall the whole stream.
 const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
-/// Model pricing is quoted in US dollars, so that is the reported currency.
-const CURRENCY: &str = "USD";
 const NOTICE_ID_PREFIX: &str = "notice-";
 
 /// File-level tools report a location so the client can follow along. Directory
@@ -361,8 +359,6 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
         DoneReason::EndTurn => StopReason::EndTurn,
         DoneReason::MaxTokens => StopReason::MaxTokens,
         DoneReason::MaxTurns => StopReason::MaxTurnRequests,
-        // ACP has no budget stop; like a turn cap, a limit the caller set ran out.
-        DoneReason::MaxBudget => StopReason::MaxTurnRequests,
         DoneReason::Cancelled => StopReason::Cancelled,
         // Manual `/compact` isn't a turn boundary; ACP has no dedicated
         // stop reason for housekeeping, so surface it as EndTurn.
@@ -373,22 +369,18 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
     }
 }
 
-pub fn gauge_usage_update(used: u64, size: u64, cost_total: Option<f64>) -> SessionUpdate {
-    let mut update = UsageUpdate::new(used, size);
-    if let Some(cost) = cost_total {
-        update = update.cost(Cost::new(cost, CURRENCY));
-    }
-    SessionUpdate::UsageUpdate(update)
+pub fn gauge_usage_update(used: u64, size: u64) -> SessionUpdate {
+    SessionUpdate::UsageUpdate(UsageUpdate::new(used, size))
 }
 
-/// Per ACP "Session Usage Updates": the current context gauge plus the
-/// session's cumulative cost. Each turn's event only carries its own turn's
-/// share, so the caller tracks the running total across turns.
-pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
-    let used = event
+pub(crate) fn context_used(event: &TurnCompleteEvent) -> u64 {
+    event
         .context_size
-        .map_or_else(|| event.usage.context_tokens(), u64::from);
-    gauge_usage_update(used, u64::from(event.context_window), cost_total)
+        .map_or_else(|| event.usage.context_tokens(), u64::from)
+}
+
+pub fn usage_update(event: &TurnCompleteEvent) -> SessionUpdate {
+    gauge_usage_update(context_used(event), u64::from(event.context_window))
 }
 
 /// A replayed card is named by its observation's place in history, which
@@ -578,7 +570,6 @@ mod tests {
     /// model stopped" from "the agent ran out of turns" or "the prompt never
     /// ran".
     #[test_case(DoneReason::MaxTurns, StopReason::MaxTurnRequests ; "max_turns_maps_to_max_turn_requests")]
-    #[test_case(DoneReason::MaxBudget, StopReason::MaxTurnRequests ; "max_budget_maps_to_max_turn_requests")]
     #[test_case(DoneReason::Dropped, StopReason::Refusal ; "dropped_maps_to_refusal")]
     fn map_done_reason_renames(reason: DoneReason, expected: StopReason) {
         assert_eq!(map_done_reason(reason), expected);
@@ -990,23 +981,16 @@ mod tests {
         assert!(json[0].get("locations").is_none(), "{:?}", json[0]);
     }
 
-    fn turn_event(
-        context_size: Option<u32>,
-        context_window: u32,
-        cost: Option<f64>,
-    ) -> TurnCompleteEvent {
+    fn turn_event(context_size: Option<u32>, context_window: u32) -> TurnCompleteEvent {
         TurnCompleteEvent {
             message: Message::default(),
             usage: maki_providers::TokenUsage {
                 input: 1_000,
                 output: 200,
-                cache_creation: 0,
                 cache_read: 50_000,
                 ..Default::default()
             },
             model: "test-model".into(),
-            cost,
-            subsidised_list_cost: None,
             context_size,
             context_window,
             timing: Default::default(),
@@ -1014,44 +998,23 @@ mod tests {
     }
 
     #[test]
-    fn gauge_usage_update_with_and_without_cost() {
-        let json = serde_json::to_value(gauge_usage_update(0, 200_000, None)).unwrap();
-        assert_eq!(json["sessionUpdate"], "usage_update");
-        assert_eq!(json["used"], 0);
-        assert_eq!(json["size"], 200_000);
-        assert!(json.get("cost").is_none());
-
-        let json = serde_json::to_value(gauge_usage_update(5000, 200_000, Some(0.042))).unwrap();
-        assert_eq!(json["used"], 5000);
-        assert_eq!(json["cost"]["amount"], 0.042);
-        assert_eq!(json["cost"]["currency"], CURRENCY);
+    fn gauge_usage_update_reports_an_empty_context() {
+        let json = serde_json::to_value(gauge_usage_update(0, 200_000)).unwrap();
+        assert_eq!(
+            json,
+            json!({"sessionUpdate": "usage_update", "used": 0, "size": 200_000})
+        );
     }
 
-    #[test]
-    fn usage_update_reports_gauge_and_cumulative_cost() {
-        let event = turn_event(Some(60_000), 200_000, Some(0.05));
-        let json = serde_json::to_value(usage_update(&event, Some(0.125))).unwrap();
-        assert_eq!(json["sessionUpdate"], "usage_update");
-        assert_eq!(json["used"], 60_000);
-        assert_eq!(json["size"], 200_000);
-        assert_eq!(json["cost"]["amount"], 0.125);
-        assert_eq!(json["cost"]["currency"], CURRENCY);
-    }
-
-    #[test]
-    fn usage_update_without_cost_omits_cost() {
-        let event = turn_event(Some(60_000), 200_000, None);
-        let json = serde_json::to_value(usage_update(&event, None)).unwrap();
-        assert_eq!(json["used"], 60_000);
-        assert_eq!(json["size"], 200_000);
-        assert!(json.get("cost").is_none(), "{json}");
-    }
-
-    #[test]
-    fn usage_update_falls_back_to_usage_when_context_size_missing() {
-        let event = turn_event(None, 200_000, None);
-        let json = serde_json::to_value(usage_update(&event, None)).unwrap();
-        assert_eq!(json["used"], 51_200);
+    #[test_case(Some(60_000), 60_000 ; "reported_context_size")]
+    #[test_case(None, 51_200 ; "token_usage_fallback")]
+    fn usage_update_reports_context_usage(context_size: Option<u32>, expected: u64) {
+        let event = turn_event(context_size, 200_000);
+        let json = serde_json::to_value(usage_update(&event)).unwrap();
+        assert_eq!(
+            json,
+            json!({"sessionUpdate": "usage_update", "used": expected, "size": 200_000})
+        );
     }
 
     async fn permission_json(

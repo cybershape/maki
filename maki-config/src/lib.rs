@@ -13,7 +13,7 @@ use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::paths;
 use maki_storage::sessions::{SessionMeta, StoredThinking, ThinkingParseError};
-use serde::de::Error as DeError;
+use serde::de::{Error as DeError, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::{EnumString, VariantArray};
@@ -781,7 +781,8 @@ pub struct UiFileConfig {
     pub tool_output_lines: Option<ToolOutputLinesFile>,
     pub max_input_lines: Option<u32>,
     pub prefer_model_name: Option<bool>,
-    pub show_cost: Option<bool>,
+    #[serde(rename = "show_cost")]
+    legacy_cost_display: Option<IgnoredAny>,
     pub compact_tools: Option<bool>,
     pub compact_lines: Option<usize>,
     pub max_width: Option<MaxWidth>,
@@ -1585,12 +1586,6 @@ pub struct UiConfig {
     pub prefer_model_name: bool,
 
     #[config(
-        default = true,
-        desc = "Show cost and pricing amounts in the UI (status bar, messages, usage modal, model picker, and task list)"
-    )]
-    pub show_cost: bool,
-
-    #[config(
         default = false,
         desc = "Render tool calls and reasoning in a compact tree view"
     )]
@@ -1650,7 +1645,6 @@ impl UiConfig {
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
             prefer_model_name: f.prefer_model_name.unwrap_or(true),
-            show_cost: f.show_cost.unwrap_or(true),
             compact_tools: f.compact_tools.unwrap_or(false),
             compact_lines: f.compact_lines.unwrap_or(DEFAULT_COMPACT_LINES),
             max_width: f.max_width,
@@ -1806,12 +1800,6 @@ pub struct AgentConfig {
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
-    /// Dollar cap on a session's total spend, subagents and compaction
-    /// included. Checked before each request, so the request that crosses it
-    /// finishes and the next one never starts.
-    #[config(skip, default = "None")]
-    pub max_budget_usd: Option<f64>,
-
     #[config(skip, default = "Vec::new()")]
     pub allowed_tools: Vec<String>,
 
@@ -1848,7 +1836,6 @@ impl AgentConfig {
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             max_turns: None,
-            max_budget_usd: None,
             allowed_tools: Vec::new(),
             disabled_tools: Vec::new(),
             instructions: InstructionsConfig::default(),
@@ -5591,14 +5578,14 @@ mod tests {
         assert!(!cfg.prefer_model_name);
     }
 
-    #[test]
-    fn show_cost_defaults_to_true_and_can_be_disabled() {
-        let default_cfg = UiConfig::from_file(UiFileConfig::default());
-        assert!(default_cfg.show_cost);
-
-        let parsed: RawConfig = toml::from_str("[ui]\nshow_cost = false\n").unwrap();
-        let cfg = UiConfig::from_file(parsed.ui);
-        assert!(!cfg.show_cost);
+    #[test_case(true)]
+    #[test_case(false)]
+    fn legacy_cost_display_is_ignored(value: bool) {
+        let parsed: RawConfig = toml::from_str(&format!(
+            "[ui]\nshow_cost = {value}\ncompact_tools = true\n"
+        ))
+        .unwrap();
+        assert!(UiConfig::from_file(parsed.ui).compact_tools);
     }
 
     #[test]

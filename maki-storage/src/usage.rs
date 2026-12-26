@@ -1,9 +1,9 @@
-//! Per-round usage rows, one JSON line per billed LLM round in
+//! Per-round usage rows, one JSON line per LLM round in
 //! `sessions/usage/<id>.jsonl`.
 //!
 //! A session file keeps its own totals, so once a session moves to another
 //! model a report cannot tell which model or which day a round belonged to.
-//! These rows keep that per-round detail next to the session they bill for.
+//! These rows keep that per-round detail next to the session.
 //!
 //! The rows are a report's input, not the session's record: writing one never
 //! fails the turn it describes, and a scan drops what it cannot read.
@@ -28,12 +28,12 @@ pub const USAGE_DIR: &str = "usage";
 
 const LEDGER_EXT: &str = "jsonl";
 
-/// One billed round.
+/// Token usage for one round.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnUsage {
-    /// Epoch seconds the round was billed at.
+    /// Epoch seconds when the round was recorded.
     pub at: u64,
-    /// The project the round was billed in. A report scoped to a project reads
+    /// The project the round ran in. A report scoped to a project reads
     /// a deleted session's rounds from here, because its session file is gone.
     pub cwd: String,
     /// The model spec the round ran on, e.g. `anthropic/claude-sonnet-4`.
@@ -48,7 +48,7 @@ pub struct UsageLog {
     dir: PathBuf,
     id: MakiId,
     /// The project the session runs in. A `/cd` mid-session stores the new
-    /// directory here, so every round is stamped with where it was billed.
+    /// directory here, so every round is stamped with where it ran.
     cwd: Arc<ArcSwap<String>>,
 }
 
@@ -61,8 +61,7 @@ impl UsageLog {
         }
     }
 
-    /// Write one billed round. Every failure is logged and dropped: a round
-    /// the ledger missed is cheaper than a turn that failed over it.
+    /// Record a round, logging any failure without interrupting the turn.
     pub fn record(&self, model: &str, usage: StoredTokenUsage) {
         let row = TurnUsage {
             at: now_epoch(),
@@ -92,7 +91,7 @@ impl UsageLog {
     }
 }
 
-/// Every session's rows, keyed by session and ordered by when each was billed.
+/// Every session's rows, keyed by session and ordered by timestamp.
 /// A state dir that recorded no round has no rows, which is not an error.
 pub fn usage_scan(sessions_dir: &Path) -> Result<HashMap<MakiId, Vec<TurnUsage>>, StorageError> {
     let mut rows: HashMap<MakiId, Vec<TurnUsage>> = HashMap::new();
@@ -145,7 +144,7 @@ mod tests {
     use crate::now_epoch;
     use crate::sessions::StoredTokenUsage;
     use arc_swap::ArcSwap;
-    use serde_json::Value;
+    use serde_json::json;
     use std::fs;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -154,14 +153,12 @@ mod tests {
 
     const SONNET: &str = "anthropic/claude-sonnet-4";
     const GLM: &str = "zai/glm-4.6";
-    const ROW_COST: f64 = 0.42;
     const INPUT_TOKENS: u64 = 11;
     const ROWS_BEFORE_TEAR: usize = 2;
     const TORN_TAIL: &str = "{\"at\":7,\"model\":\"anthropic/cu";
     const NOT_A_SESSION: &str = "notes";
     const PROJECT: &str = "/home/dev/maki";
     const OTHER_PROJECT: &str = "/other/project";
-    const UNPRICED_ROW: &str = "a row with no price keeps cost out of the json";
     const EMPTY_SCAN: &str = "a state dir with no usage dir has no rows";
 
     fn tokens() -> StoredTokenUsage {
@@ -170,8 +167,6 @@ mod tests {
             output: 7,
             cache_creation: 5,
             cache_read: 3,
-            cost: Some(ROW_COST),
-            subsidised_list_cost: None,
         }
     }
 
@@ -221,21 +216,26 @@ mod tests {
     }
 
     #[test]
-    fn unpriced_row_keeps_cost_out_of_the_json() {
+    fn legacy_rows_keep_only_token_counts_when_rewritten() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
-        log_for(&tmp, id).record(
-            SONNET,
-            StoredTokenUsage {
-                cost: None,
-                ..tokens()
-            },
-        );
+        let row = json!({
+            "at": 7, "cwd": PROJECT, "model": SONNET,
+            "usage": {"input": INPUT_TOKENS, "output": 7, "cache_creation": 5, "cache_read": 3,
+                      "cost": 0.42, "subsidised_list_cost": 0.8}
+        });
+        fs::create_dir(tmp.path().join(USAGE_DIR)).unwrap();
+        fs::write(row_file(tmp.path(), id), row.to_string()).unwrap();
 
-        let raw = fs::read_to_string(row_file(tmp.path(), id)).unwrap();
-        let row: Value = serde_json::from_str(raw.trim()).unwrap();
-        assert!(row["usage"].get("cost").is_none(), "{UNPRICED_ROW}");
-        assert_eq!(row["usage"]["input"], INPUT_TOKENS);
+        let rows = usage_scan(tmp.path()).unwrap().remove(&id).unwrap();
+        assert_eq!(rows[0].usage, tokens());
+        let saved = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(
+            saved["usage"],
+            json!({
+                "input": INPUT_TOKENS, "output": 7, "cache_creation": 5, "cache_read": 3
+            })
+        );
     }
 
     #[test]
