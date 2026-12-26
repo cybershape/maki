@@ -12,6 +12,7 @@ local output_log = require("output_log")
 
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1
+local READ_PROBE = {}
 local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_INPUT_SLOTS = { "tool.list_dir.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
@@ -1384,7 +1385,7 @@ local function file_access(tools, schemas, ctx)
       if hooked(READ_INPUT_SLOTS) then
         return nil, OPEN_READ_HOOKED_ERR
       end
-      local _, err = tools.read({ path = path, offset = 1, limit = OPEN_READ_CHECK_LINES })
+      local _, err, annotate = tools.read({ path = path, offset = 1, limit = OPEN_READ_CHECK_LINES }, READ_PROBE)
       if err then
         return nil, err
       end
@@ -1394,7 +1395,12 @@ local function file_access(tools, schemas, ctx)
         local shell = shell_hint(tools, "bash", "powershell")
         return nil, string.format(SYNC_READ_TOO_LARGE_ERR, path, meta.size, MAX_SYNC_READ_MB, shell)
       end
-      return maki.fs.read(abs)
+      local text, read_err = maki.fs.read(abs)
+      if text and annotate then
+        local total = ctx:_line_count(text)
+        annotate(total > 1 and string.format("1 of %d lines", total) or string.format("%d lines", total))
+      end
+      return text, read_err
     end
   end
   if tools.write then
@@ -1582,7 +1588,7 @@ local function handler(input, ctx)
     if t.source == "mcp" or bind:match(JS_IDENTIFIER) then
       schemas[bind] = sandbox_schema(t) or {}
       local hidden = t.background_params
-      tools[bind] = function(tool_input)
+      tools[bind] = function(tool_input, probe)
         if hidden and type(tool_input) == "table" then
           for _, name in ipairs(hidden) do
             tool_input[name] = nil
@@ -1622,6 +1628,9 @@ local function handler(input, ctx)
             call_opts = { timeout = opts.tool_timeout_secs }
           end
         end
+        if probe == READ_PROBE then
+          call_opts._read_probe = true
+        end
         call_opts.annotation_marks_caller = true
         call_opts.on_annotation = annotate
         call_opts.on_usage = function(usage)
@@ -1640,6 +1649,9 @@ local function handler(input, ctx)
             grep_escape_error = true
           end
           call_err = call_err .. quote_hint
+        end
+        if probe == READ_PROBE and out == "" then
+          return out, call_err, annotate
         end
         return out, call_err
       end

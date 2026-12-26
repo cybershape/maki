@@ -185,11 +185,13 @@ pub struct History {
     /// has no time yet and is stamped when the log writes it.
     message_timestamps: Vec<Option<u64>>,
     sent: Option<SentRequest>,
+    accounted_len: usize,
 }
 
 impl History {
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
+            accounted_len: messages.len(),
             snapshot: HistorySnapshot::new(messages),
             mirror: None,
             unsaved: false,
@@ -384,6 +386,13 @@ impl History {
         timestamps.resize(messages.len(), None);
         sanitize_restored_tracked(&mut messages, &mut timestamps);
         let mut history = Self::new(messages);
+        if history
+            .as_slice()
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant)
+        {
+            history.accounted_len -= 1;
+        }
         history.message_timestamps = timestamps;
         history
     }
@@ -456,6 +465,12 @@ impl History {
         }
     }
 
+    pub(super) fn take_unaccounted(&mut self) -> &[Message] {
+        let len = self.len();
+        let start = mem::replace(&mut self.accounted_len, len);
+        &self.as_slice()[start..]
+    }
+
     pub fn len(&self) -> usize {
         self.snapshot.messages.len()
     }
@@ -491,6 +506,7 @@ impl History {
     }
 
     pub fn replace(&mut self, messages: Vec<Message>) {
+        self.accounted_len = messages.len();
         self.snapshot.messages = Arc::new(messages);
         self.message_timestamps.clear();
         self.rewritten();
@@ -498,6 +514,7 @@ impl History {
 
     pub fn truncate(&mut self, len: usize) {
         Arc::make_mut(&mut self.snapshot.messages).truncate(len);
+        self.accounted_len = self.accounted_len.min(len);
         self.message_timestamps.truncate(len);
         self.rewritten();
     }

@@ -18,8 +18,9 @@ use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
 use maki_agent::tools::{
-    Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools,
-    RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
+    Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, HookStage, LocalTool,
+    LocalTools, READ_TOOL_NAME, RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive,
+    ToolOutputMode,
 };
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
@@ -58,13 +59,14 @@ use crate::api::tool::{
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
-use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::ctx::{AgentContext, LuaCtx, READ_PROBE};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
 
 const INTERRUPT_OPT: &str = "interrupt";
+const CODE_EXECUTION_PLUGIN: &str = "code_execution";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
 const SCOPE_STOP_GRACE: Duration = Duration::from_millis(300);
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
@@ -1100,12 +1102,13 @@ async fn mcp_libraries(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pa
 #[lua_fn]
 async fn call_tool(
     lua: Lua,
+    #[ctx] plugin: Arc<str>,
     ctx: UserDataRef<LuaCtx>,
     name: String,
     input: LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<(Option<String>, Option<String>, Option<&'static str>)> {
-    let done = match dispatch_child(&lua, ctx, &name, &input, opts).await? {
+    let done = match dispatch_child(&lua, &plugin, ctx, &name, &input, opts).await? {
         Ok(done) => done,
         Err(e) => return Ok((None, Some(e), None)),
     };
@@ -1121,6 +1124,7 @@ async fn call_tool(
 
 async fn dispatch_child(
     lua: &Lua,
+    plugin: &str,
     ctx: UserDataRef<LuaCtx>,
     name: &str,
     input: &LuaValue,
@@ -1140,6 +1144,13 @@ async fn dispatch_child(
     let (mut on_buf, mut on_ann, mut on_usage, mut on_movable, mut on_task, mut on_done) =
         (None, None, None, None, None, None);
     let mut ann_marks_caller = false;
+    let read_probe = plugin == CODE_EXECUTION_PLUGIN
+        && name == READ_TOOL_NAME
+        && opts.as_ref().opt_bool("_read_probe") == Some(true)
+        && !tctx
+            .registry
+            .hook()
+            .is_some_and(|hook| hook.wraps(name, HookStage::Output));
     if let Some(o) = opts {
         if let Some(mode) = o.opt::<String>("output_mode")? {
             let Some(mode) = ToolOutputMode::parse(&mode) else {
@@ -1172,7 +1183,12 @@ async fn dispatch_child(
     if let Err(e) = tctx.deadline.check() {
         return Ok(Err(e.to_string()));
     }
-    let done = dispatch_racing_live(&tctx, name, &input_json, live_rx, &cbs).await;
+    let dispatch = dispatch_racing_live(&tctx, name, &input_json, live_rx, &cbs);
+    let done = if read_probe {
+        READ_PROBE.scope((), dispatch).await
+    } else {
+        dispatch.await
+    };
     // Same fallback the UI applies on tool completion, so a batch child's
     // header carries the annotation its standalone run would get.
     let annotation = done
@@ -1793,7 +1809,7 @@ lua_table! {
     /// })
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        resolve_model, system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool,
+        resolve_model, system_prompt, tools, delegation(perms), callable_tools, mcp_libraries, call_tool(plugin),
         session(plugin, perms), list, close_scope_tasks,
     ]
 }

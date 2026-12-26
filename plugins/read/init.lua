@@ -75,16 +75,7 @@ local function apply_highlights(view, lines, ext, prefix)
   view:flush()
 end
 
-local function read_window(path, offset, limit, max_line_bytes)
-  local page, err = maki.fs.read_lines(path, {
-    offset = offset,
-    context_before = HIGHLIGHT_CONTEXT_LINES,
-    limit = limit,
-    max_line_bytes = max_line_bytes,
-  })
-  if not page then
-    return nil, err
-  end
+local function read_window(page, offset)
   local start = math.max(offset < 0 and page.total + offset + 1 or offset, 1)
   local context_len = math.min(start - 1, HIGHLIGHT_CONTEXT_LINES)
   local lines = page.lines
@@ -270,14 +261,26 @@ local function read_file(path, offset, limit, ctx, meta)
     alone_gets_more = false
   end
 
-  local window, err = read_window(path, offset, max_lines, max_line_bytes)
-  if not window then
+  local probe = offset == 1 and limit == 1 and ctx:_read_probe()
+  local page, err = maki.fs.read_lines(path, {
+    offset = offset,
+    context_before = HIGHLIGHT_CONTEXT_LINES,
+    count = not probe,
+    limit = max_lines,
+    max_line_bytes = max_line_bytes,
+  })
+  if not page then
     return { llm_output = "read error: " .. tostring(err), is_error = true }
   end
-  local start, lines, total_lines = window.start, window.lines, window.total
 
   ctx:record_read(path)
+  if probe then
+    maybe_load_instructions(path, ctx)
+    return ""
+  end
 
+  local window = read_window(page, offset)
+  local start, lines, total_lines = window.start, window.lines, window.total
   local remaining_lines = total_lines - start + 1
   local header_fn = nil
 

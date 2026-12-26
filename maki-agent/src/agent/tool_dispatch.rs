@@ -3,6 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, pending};
 use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -151,7 +152,7 @@ const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
 const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
 
 pub(super) struct RecentCalls {
-    calls: VecDeque<(String, u64)>,
+    calls: VecDeque<u64>,
     /// The frame's tool array, so [`Self::hash_input`] can tell a reason we
     /// injected from a parameter a tool declared itself.
     tools: Vec<Value>,
@@ -171,54 +172,35 @@ impl RecentCalls {
         self.tools = tools.to_vec();
     }
 
-    /// Sorts keys and trims strings first, so key reordering and whitespace
-    /// churn around a value do not dodge the guard. Interior whitespace is
-    /// kept, it can matter inside a command or pattern.
-    ///
-    /// [`TOOLCALL_REASON_FIELD`] is dropped first. It is narration we asked
-    /// for, and two calls that differ only in how they were phrased are the
-    /// same call. A tool that declares the field itself is unaffected: its
-    /// value is an argument, and hashing it here would hide a real change.
+    /// Sort borrowed fields and hash values verbatim. Nested JSON objects
+    /// already hash independently of key order. Only a reason injected into
+    /// the top-level schema is narration rather than a tool argument.
     fn hash_input(name: &str, input: &Value, tools: &[Value]) -> u64 {
-        let mut input = input.clone();
-        if toolcall_reason_injected(tools, name)
-            && let Value::Object(map) = &mut input
-        {
-            map.remove(TOOLCALL_REASON_FIELD);
-        }
-        input.sort_all_objects();
-        trim_strings(&mut input);
         let mut h = DefaultHasher::new();
-        input.to_string().hash(&mut h);
+        name.hash(&mut h);
+        if let Value::Object(map) = input {
+            discriminant(input).hash(&mut h);
+            let ignore_reason =
+                map.contains_key(TOOLCALL_REASON_FIELD) && toolcall_reason_injected(tools, name);
+            let mut fields: Vec<_> = map
+                .iter()
+                .filter(|(key, _)| !ignore_reason || *key != TOOLCALL_REASON_FIELD)
+                .collect();
+            fields.sort_unstable_by_key(|(key, _)| *key);
+            fields.hash(&mut h);
+        } else {
+            input.hash(&mut h);
+        }
         h.finish()
     }
 
-    fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
+    fn record_and_check(&mut self, name: &str, input: &Value) -> bool {
         let hash = Self::hash_input(name, input, &self.tools);
-        self.calls.len() >= DOOM_LOOP_THRESHOLD - 1
-            && self
-                .calls
-                .iter()
-                .rev()
-                .take(DOOM_LOOP_THRESHOLD - 1)
-                .all(|(n, h)| n == name && *h == hash)
-    }
-
-    fn record(&mut self, name: String, input: &Value) {
-        let hash = Self::hash_input(&name, input, &self.tools);
-        self.calls.push_back((name, hash));
-        if self.calls.len() > DOOM_LOOP_THRESHOLD {
+        if self.calls.len() == DOOM_LOOP_THRESHOLD {
             self.calls.pop_front();
         }
-    }
-}
-
-fn trim_strings(value: &mut Value) {
-    match value {
-        Value::String(s) => *s = s.trim().to_owned(),
-        Value::Array(items) => items.iter_mut().for_each(trim_strings),
-        Value::Object(map) => map.values_mut().for_each(trim_strings),
-        _ => {}
+        self.calls.push_back(hash);
+        self.calls.len() == DOOM_LOOP_THRESHOLD && self.calls.iter().all(|&call| call == hash)
     }
 }
 
@@ -1530,9 +1512,9 @@ pub(super) async fn process_tool_calls(
     let mut runnable: Vec<(String, String, Value)> = Vec::new();
 
     for (id, name, input, input_error) in tool_uses {
-        if recent_calls.is_doom_loop(&name, &input) {
+        if recent_calls.record_and_check(&name, &input) {
             warn!(tool = %name, "doom loop detected, skipping execution");
-            immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
+            immediate_errors.push(ToolDoneEvent::error(id, DOOM_LOOP_MESSAGE));
         } else if let Some(error) = input_error {
             warn!(tool = %name, error = %error, "tool call arguments were not valid JSON");
             let text = format!(
@@ -1561,9 +1543,8 @@ pub(super) async fn process_tool_calls(
                 input_preview = %crate::tools::schema::preview(&input.to_string()),
                 "parsing tool call"
             );
-            runnable.push((id, name.clone(), input.clone()));
+            runnable.push((id, name, input));
         }
-        recent_calls.record(name, &input);
     }
 
     for err in &immediate_errors {
@@ -1808,30 +1789,31 @@ mod tests {
     const MOVED_PANIC: &str = "the moved work blew up";
     const PARSE_ERROR: &str = "expected value at line 1 column 12";
 
-    fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
-        let mut rc = RecentCalls::new(&[]);
-        for (n, v) in entries {
-            rc.record(n.to_string(), v);
-        }
-        rc
-    }
-
     #[test_case("read", &[("read", "/a"), ("read", "/a")], true  ; "triggers_at_threshold")]
     #[test_case("read", &[("read", "/a")],                 false ; "below_threshold")]
+    #[test_case("read", &[("read", "/b"), ("read", "/a"), ("read", "/a")], true ; "only_last_three_count")]
     #[test_case("read", &[("read", "/a"), ("read", "/b")], false ; "different_input_breaks_chain")]
     #[test_case("grep", &[("glob", "/a"), ("glob", "/a")], false ; "different_tool_name")]
     #[test_case("bash", &[("bash", "/a"), ("bash", "/b"), ("bash", "/a")], false ; "interrupted_chain")]
-    #[test_case("bash", &[("bash", "/a"), ("bash", "/a ")], true  ; "near_duplicate_whitespace_triggers")]
+    #[test_case("read", &[("read", "/a"), ("read", "/a ")], false ; "trailing_space_breaks_chain")]
     fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
-        let entries: Vec<_> = history
-            .iter()
-            .map(|(n, p)| (*n, serde_json::json!({"path": p})))
-            .collect();
-        let input = serde_json::json!({"path": "/a"});
-        assert_eq!(recent_calls(&entries).is_doom_loop(name, &input), expected);
+        let mut calls = RecentCalls::new(&[]);
+        for (tool, path) in history {
+            calls.record_and_check(tool, &json!({"path": path}));
+        }
+        assert_eq!(
+            calls.record_and_check(name, &json!({"path": "/a"})),
+            expected
+        );
     }
 
-    #[test_case(json!({"path": "/a "}), json!({"path": "\n/a"}), true ; "trimmed_whitespace")]
+    #[test_case(json!({"path": "/a "}), json!({"path": "/a"}), false ; "trailing_path_space")]
+    #[test_case(json!({"pattern": " foo"}), json!({"pattern": "foo"}), false ; "leading_regex_space")]
+    #[test_case(json!({"pattern": "foo "}), json!({"pattern": "foo"}), false ; "trailing_regex_space")]
+    #[test_case(json!({"old_string": "    x"}), json!({"old_string": "x"}), false ; "edit_indentation")]
+    #[test_case(json!({"new_string": "x\n"}), json!({"new_string": "x"}), false ; "edit_final_newline")]
+    #[test_case(json!({"args": [{"text": "\t"}]}), json!({"args": [{"text": ""}]}), false ; "nested_whitespace")]
+    #[test_case(json!({"args": [{"a": 1, "b": 2}]}), json!({"args": [{"b": 2, "a": 1}]}), true ; "nested_reordered_keys")]
     #[test_case(json!({"path": "/a", "offset": 1}), json!({"offset": 1, "path": "/a"}), true ; "reordered_keys")]
     #[test_case(json!({"command": "grep \"a  b\""}), json!({"command": "grep \"a b\""}), false ; "interior_whitespace_kept")]
     #[test_case(json!({"path": "/a", "offset": 1}), json!({"path": "/a", "offset": 201}), false ; "paginated_read")]
@@ -4003,7 +3985,7 @@ mod tests {
         let mut recent_calls = RecentCalls::new(&[]);
         let mut history = History::new(Vec::new());
 
-        for attempt in 1..=DOOM_LOOP_THRESHOLD {
+        for attempt in 1..=DOOM_LOOP_THRESHOLD + 1 {
             process_tool_calls(
                 malformed_response(),
                 &mut recent_calls,
@@ -4019,7 +4001,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("a tool result");
-            if attempt == DOOM_LOOP_THRESHOLD {
+            if attempt >= DOOM_LOOP_THRESHOLD {
                 assert_eq!(text, DOOM_LOOP_MESSAGE);
             } else {
                 assert!(text.starts_with(INVALID_ARGUMENTS_PREFIX), "got: {text}");

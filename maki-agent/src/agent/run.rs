@@ -1,6 +1,5 @@
 use std::mem;
 use std::path::Path;
-use std::slice::from_ref;
 use std::sync::Arc;
 #[cfg(feature = "otel")]
 use std::time::Instant;
@@ -498,14 +497,6 @@ impl<'h> Agent<'h> {
     }
 
     async fn drive(&mut self) -> Result<DoneReason, AgentError> {
-        if self.gauge.size() == 0
-            && let Some((system, tools)) = self.history.request_prefix()
-        {
-            let messages = self.history.as_slice();
-            let compiled = SpineState::for_model(messages).model_view(messages);
-            self.gauge.reset(&compiled, system, tools);
-        }
-
         // Every frontend enters here, so busy time is measured here; a turn
         // that failed was still busy.
         #[cfg(feature = "otel")]
@@ -665,7 +656,6 @@ impl<'h> Agent<'h> {
                 return Ok(DoneReason::MaxTurns);
             }
             self.follow_served_window().await?;
-            self.try_auto_compact().await?;
             match self.turn().await? {
                 TurnOutcome::Continue => {}
                 TurnOutcome::Done(reason) => return Ok(reason),
@@ -846,6 +836,16 @@ impl<'h> Agent<'h> {
         if !continues_answer {
             self.tell_changes();
         }
+        if self.gauge.size() == 0
+            && let Some((system, tools)) = self.history.request_prefix()
+        {
+            let messages = self.history.as_slice();
+            let compiled = SpineState::for_model(messages).model_view(messages);
+            self.gauge.reset(&compiled, system, tools);
+            self.history.take_unaccounted();
+        } else {
+            self.gauge.append(self.history.take_unaccounted());
+        }
         Ok(())
     }
 
@@ -854,6 +854,9 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.prepare_request().await?;
+        if self.try_auto_compact().await? {
+            self.prepare_request().await?;
+        }
         let mut chain = self.history.take_response_chain(&self.model);
         let spine = SpineState::for_model(self.history.as_slice());
         let compiled = spine.model_view(self.history.as_slice());
@@ -958,7 +961,6 @@ impl<'h> Agent<'h> {
         self.emit_turn_complete(&response, timing)?;
 
         if has_tools {
-            let history_len_before = self.history.len();
             let round = self.process_tool_calls(response, &spine).await?;
             self.moved_last_round = round.backgrounded;
             if round.closed_scope
@@ -967,13 +969,13 @@ impl<'h> Agent<'h> {
                 let messages = self.history.as_slice();
                 let compiled = SpineState::for_model(messages).model_view(messages);
                 self.gauge.recount(&compiled, system, tools);
+                self.history.take_unaccounted();
                 if !compaction::is_overflow(u64::from(self.gauge.size()), &self.model, &self.config)
                 {
                     self.gauge.clear_defer();
                 }
             } else {
-                self.gauge
-                    .append(&self.history.as_slice()[history_len_before..]);
+                self.gauge.append(self.history.take_unaccounted());
             }
         } else {
             if refused {
@@ -1426,21 +1428,20 @@ impl<'h> Agent<'h> {
     /// The threshold gate, and the landing spot of a plugin's compaction
     /// request. A landing compaction leaves the continuation message the
     /// model answers next.
-    async fn try_auto_compact(&mut self) -> Result<(), AgentError> {
+    async fn try_auto_compact(&mut self) -> Result<bool, AgentError> {
         if let Some(request) = self.mailbox.as_ref().and_then(SessionMailbox::take_compact)
             && self.compact_now(CompactTrigger::Requested(request)).await?
         {
-            return Ok(());
+            return Ok(true);
         }
         let context_size = self.gauge.size();
         if !self.auto_compact
             || !compaction::is_overflow(u64::from(context_size), &self.model, &self.config)
         {
-            return Ok(());
+            return Ok(false);
         }
         info!(context_size, "auto-compacting");
-        self.compact_now(CompactTrigger::Auto).await?;
-        Ok(())
+        self.compact_now(CompactTrigger::Auto).await
     }
 
     /// True when a compaction or a defer's nudge landed. A layer may skip any
@@ -1468,9 +1469,8 @@ impl<'h> Agent<'h> {
             CompactionPlan::Deferred(text) => {
                 self.defer_pins = self.carry_from < self.history.len();
                 self.defer_nudges.push(self.history.len());
-                let nudge = Message::synthetic(text.clone());
-                self.gauge.append(from_ref(&nudge));
-                self.history.push(nudge);
+                self.history.push(Message::synthetic(text.clone()));
+                self.gauge.append(self.history.take_unaccounted());
                 trigger.defer(self.gauge, requeue);
                 self.steer(SteerKind::CompactDeferred, text)?;
             }
@@ -2780,6 +2780,10 @@ mod tests {
         input.preamble = vec![Message::observation("preamble".into())];
 
         agent.run(input).await.unwrap();
+        let (system, tools) = agent.history.request_prefix().unwrap();
+        let mut expected = ContextGauge::default();
+        expected.reset(&agent.history.as_slice()[..3], system, tools);
+        assert_eq!(agent.gauge.size(), expected.size());
         drop(agent);
 
         assert_eq!(history.as_slice()[0].user_text(), Some("preamble"));
@@ -4606,10 +4610,14 @@ mod tests {
             agent.history.as_slice().last().unwrap().role,
             Role::Assistant
         ));
+        let before = agent.history.len();
+        let mut expected = ContextGauge::restored(agent.gauge.size());
         agent.history.push(Message::user(PENDING_PROMPT.into()));
         agent.prepare_request().await.unwrap();
         assert!(agent.history.as_slice().last().unwrap().is_context_update());
+        expected.append(&agent.history.as_slice()[before..]);
         agent.prepare_request().await.unwrap();
+        assert_eq!(agent.gauge.size(), expected.size());
         assert_eq!(
             appended_updates(agent.history, 0),
             [FactsUpdate {
@@ -5013,6 +5021,82 @@ mod tests {
         if !expected {
             assert!(compaction_events(&events).is_empty());
         }
+    }
+
+    #[test_case(true, false ; "user_input")]
+    #[test_case(false, false ; "observation")]
+    #[test_case(false, true ; "restored_answer")]
+    #[tokio::test]
+    async fn pending_context_crosses_the_threshold_before_sending(user: bool, restored: bool) {
+        let large = OVERFLOW_CHUNK.repeat(OVERFLOW_CHUNKS as usize);
+        let mut prior = vec![Message::user(NEXT_PROMPT.into())];
+        let mut input = default_input();
+        if user {
+            input.message = large.clone();
+        } else if restored {
+            prior.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: large.clone(),
+                }]
+                .into(),
+                ..Default::default()
+            });
+        } else {
+            input.preamble.push(Message::observation(large.clone()));
+        }
+        let mut history = History::restored(prior);
+        let provider =
+            MockProvider::new(vec![summary_response(), text_response(StopReason::EndTurn)]);
+        let (mut agent, mut events) = make_agent(provider, &mut history);
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        agent.auto_compact = true;
+        let threshold = compaction::usable(&agent.model, &agent.config);
+        agent.gauge.record(threshold - TINY_CONTEXT_WINDOW);
+        agent.run(input).await.unwrap();
+        assert!(has_event(&drain_events(&mut events), |e| matches!(e,
+            AgentEvent::AutoCompacting { context_size, .. } if *context_size >= threshold
+        )));
+        assert_eq!(
+            agent
+                .history
+                .as_slice()
+                .iter()
+                .any(|msg| msg.first_text_content() == Some(&large)),
+            !restored
+        );
+    }
+
+    #[test_case(StopReason::EndTurn ; "next_user_turn")]
+    #[test_case(StopReason::MaxTokens ; "continuation")]
+    #[tokio::test]
+    async fn pending_context_counts_the_answer_on_the_next_request(stop: StopReason) {
+        let mut history = History::new(vec![Message::user(NEXT_PROMPT.into())]);
+        let model = small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT);
+        let threshold = compaction::usable(&model, &AgentConfig::default());
+        let measured = threshold - TINY_CONTEXT_WINDOW;
+        let mut answer = text_response(stop);
+        answer.usage.input = u64::from(measured);
+        answer.message.content = vec![ContentBlock::Text {
+            text: OVERFLOW_CHUNK.repeat(OVERFLOW_CHUNKS as usize),
+        }]
+        .into();
+        let provider = MockProvider::new(vec![
+            answer,
+            summary_response(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let (mut agent, mut events) = make_agent(provider, &mut history);
+        agent.model = Arc::new(model);
+        agent.auto_compact = true;
+        agent.run(default_input()).await.unwrap();
+        if stop == StopReason::EndTurn {
+            assert_eq!(agent.gauge.size(), measured);
+            agent.run(default_input()).await.unwrap();
+        }
+        assert!(has_event(&drain_events(&mut events), |e| matches!(e,
+            AgentEvent::AutoCompacting { context_size, .. } if *context_size >= threshold
+        )));
     }
 
     const OVERFLOW_CHUNK: &str = "restored transcript chunk ";
@@ -6389,6 +6473,9 @@ mod tests {
 
         agent.compact_now(CompactTrigger::Auto).await.unwrap();
         assert!(agent.gauge.defer_used(), "the one defer is spent");
+        let after_nudge = agent.gauge.size();
+        agent.prepare_request().await.unwrap();
+        assert_eq!(agent.gauge.size(), after_nudge);
         assert_eq!(
             nudges(agent.history.as_slice()),
             1,
@@ -7680,6 +7767,7 @@ mod tests {
         } else {
             expected.append(&messages[before..]);
         }
+        agent.prepare_request().await.unwrap();
         assert_eq!(agent.gauge.size(), expected.size());
     }
 

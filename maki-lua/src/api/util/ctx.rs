@@ -11,8 +11,9 @@ use maki_agent::tools::{
 use maki_agent::{AgentEvent, AgentSeed, TaskLabel, ToolPart};
 use maki_config::{AgentConfig, ToolOutputLines};
 use maki_storage::id::{MakiId, SessionRef};
+use memchr::memchr_iter;
 use mlua::{
-    AnyUserData, Function, LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods,
+    AnyUserData, Function, LuaSerdeExt, LuaString, MultiValue, Table, UserData, UserDataMethods,
     Value as LuaValue,
 };
 use tokio::sync::oneshot;
@@ -48,6 +49,10 @@ const NO_PART_NOW_MSG: &str =
     "report_part: the call stopped or replied, or nothing waits on it any more";
 const EXPIRE_BACKGROUND: &str = "background";
 const EXPIRE_TIMEOUT: &str = "timeout";
+
+tokio::task_local! {
+    pub(crate) static READ_PROBE: ();
+}
 
 /// What `ctx:set_deadline` does when the deadline passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +184,7 @@ pub(crate) struct LuaCtx {
     /// True when another tool dispatched this call, like grep inside a
     /// code_execution script. A direct model call is false.
     nested: bool,
+    read_probe: bool,
     pub(crate) finish_tx: Mutex<Option<oneshot::Sender<ToolCallReply>>>,
 }
 
@@ -221,6 +227,7 @@ impl LuaCtx {
             task_id: ctx.task_id.clone(),
             task_name: ctx.task_name.clone(),
             nested: false,
+            read_probe: READ_PROBE.try_with(|_| ()).is_ok(),
             finish_tx: Mutex::default(),
         }
     }
@@ -262,6 +269,7 @@ impl LuaCtx {
             task_id: ctx.task_id,
             task_name: None,
             nested: false,
+            read_probe: false,
             finish_tx: Mutex::default(),
         }
     }
@@ -407,6 +415,12 @@ impl UserData for LuaCtx {
         });
 
         methods.add_method("nested", |_, this, ()| Ok(this.nested));
+        methods.add_method("_read_probe", |_, this, ()| Ok(this.read_probe));
+        methods.add_method("_line_count", |_, _, text: LuaString| {
+            let bytes = text.as_bytes();
+            Ok(memchr_iter(b'\n', &bytes).count()
+                + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")))
+        });
 
         methods.add_method("supports_vision", |_, this, ()| {
             let Some(agent) = this.agent() else {

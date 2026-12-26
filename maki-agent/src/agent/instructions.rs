@@ -167,18 +167,13 @@ pub fn build_system_prompt(
         .0
 }
 
-fn read_unseen(path: &Path, loaded: &LoadedInstructions) -> Option<(PathBuf, String)> {
+/// Root files go straight into the system prompt, so reading one is seeing it.
+fn read_instruction(path: &Path, loaded: &LoadedInstructions) -> Option<(PathBuf, String)> {
     let canonical = path.canonicalize().ok()?;
     if loaded.contains(&canonical) {
         return None;
     }
     let content = fs::read_to_string(&canonical).ok()?;
-    Some((canonical, content))
-}
-
-/// Root files go straight into the system prompt, so reading one is seeing it.
-fn read_instruction(path: &Path, loaded: &LoadedInstructions) -> Option<(PathBuf, String)> {
-    let (canonical, content) = read_unseen(path, loaded)?;
     loaded.contains_or_insert(canonical.clone());
     Some((canonical, content))
 }
@@ -325,14 +320,20 @@ pub fn find_subdirectory_instructions(
     let mut current = dir.as_path();
     while current != cwd {
         for filename in files {
-            if let Some((canonical, content)) = read_unseen(&current.join(filename), loaded) {
-                let content = cap_instruction_content(&canonical, content);
-                results.push(InstructionBlock {
-                    path: canonical.display().to_string(),
-                    content,
-                });
+            let Ok(canonical) = current.join(filename).canonicalize() else {
+                continue;
+            };
+            if loaded.contains(&canonical) {
                 break;
             }
+            let Ok(content) = fs::read_to_string(&canonical) else {
+                continue;
+            };
+            results.push(InstructionBlock {
+                path: canonical.display().to_string(),
+                content: cap_instruction_content(&canonical, content),
+            });
+            break;
         }
         current = match current.parent() {
             Some(p) => p,
@@ -765,6 +766,31 @@ mod tests {
             &file_list(&["AGENTS.md"]),
         );
         assert!(from_root.is_empty(), "should skip root-level directory");
+    }
+
+    #[test_case(b"agents", "AGENTS.md" ; "first_candidate")]
+    #[test_case(b"\xff", "CLAUDE.md" ; "invalid_utf8_falls_back")]
+    fn delivered_candidate_ends_only_its_directory_search(agents: &[u8], expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("src");
+        let sub = parent.join("api");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("AGENTS.md"), agents).unwrap();
+        fs::write(sub.join("CLAUDE.md"), "claude").unwrap();
+        fs::write(sub.join("COPILOT.md"), "copilot").unwrap();
+
+        let loaded = LoadedInstructions::new();
+        let files = file_list(&["AGENTS.md", "CLAUDE.md", "COPILOT.md"]);
+        let find = || find_subdirectory_instructions(&sub, dir.path(), &loaded, &files);
+        let first = find();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].path.ends_with(expected));
+        loaded.contains_or_insert(PathBuf::from(&first[0].path));
+
+        fs::write(parent.join("AGENTS.md"), "parent").unwrap();
+        let second = find();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].content, "parent");
     }
 
     #[test]

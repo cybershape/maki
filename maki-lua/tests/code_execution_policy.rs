@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::iter;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -18,7 +19,8 @@ use maki_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
-    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, local_tool,
+    DescriptionContext, FileKey, READ_TOOL_NAME, ToolAudience, ToolContext, ToolFilter,
+    ToolRegistry, local_tool,
 };
 use maki_config::{
     Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig, ProjectConfig,
@@ -28,6 +30,7 @@ use maki_lua::PluginHost;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
+const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
 const LIBRARY_HELP_SRC: &str = include_str!("../../plugins/library_help/init.lua");
 
 const ECHO_PREFIX: &str = "echo:";
@@ -65,6 +68,11 @@ const EDITED_A: &str = "aaa";
 const EDITED_B: &str = "bbb";
 const OPEN_TARGET: &str = "notes.txt";
 const OPEN_ORIGINAL: &str = "hello\n";
+const MULTILINE: &str = "hello\r\nworld\nend";
+const READ_FOOTER: &str = "Truncated lines: 2-3. Use offset=2 to read further.";
+const READ_DENIED: &str = "read denied by output hook";
+const READ_INSTRUCTION: &str = "local instructions";
+const STALE_READ_MSG: &str = "file changed since last read";
 const PLAN_FILE: &str = "plan.md";
 const WRITE_REFUSED: &str = "not permitted in this sandbox";
 const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
@@ -2087,6 +2095,104 @@ fn mcp_output_schema_module_returns_object() {
     .expect("library_help should render the JS output schema");
     assert!(help.contains("Promise<object>"), "got: {help}");
     assert!(help.contains(RETURNS_SECTION), "got: {help}");
+}
+
+#[test]
+fn sync_read_skips_the_line_count_only_for_the_internal_probe() {
+    let (reg, host) = setup();
+    let observed_read = format!(
+        r#"
+local read_lines = maki.fs.read_lines
+local first = true
+maki.fs.read_lines = function(path, opts)
+    assert((opts.count == false) == first, "only the first call is a probe")
+    first = false
+    return read_lines(path, opts)
+end
+{READ_SRC}"#
+    );
+    host.load_source(READ_TOOL_NAME, &observed_read).unwrap();
+    let ctx = shaped_ctx(&reg, |_| {});
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = dir.path().join(OPEN_TARGET);
+    fs::write(&path, MULTILINE).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+    fs::write(dir.path().join("AGENTS.md"), READ_INSTRUCTION).unwrap();
+
+    let input = serde_json::json!({
+        "vars": { "path": path, "expected": MULTILINE },
+        "code": "console.log(fs.readFileSync(vars.path) === vars.expected)",
+    });
+    let inv = reg.get(CODE_EXECUTION).unwrap().tool.parse(&input).unwrap();
+    let output = runtime().block_on(inv.execute(&ctx)).output.unwrap();
+    assert_eq!(
+        output.state().unwrap()["calls"][0]["annotation"],
+        "1 of 3 lines"
+    );
+    assert_eq!(output.as_text().trim(), "true");
+    assert_eq!(ctx.call_instructions.take()[0].content, READ_INSTRUCTION);
+    fs::write(&path, OPEN_ORIGINAL).unwrap();
+    let stale = ctx
+        .file_access
+        .check_before_edit(&FileKey::new(&path))
+        .unwrap_err();
+    assert!(stale.contains(STALE_READ_MSG), "{stale}");
+
+    fs::write(&path, MULTILINE).unwrap();
+    let forged = serde_json::json!({"path": path, "offset": 1, "limit": 1, "_read_probe": true});
+    let script = run_tool(
+        &reg,
+        &ctx,
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": forged,
+            "code": "console.log(await read(vars))",
+        }),
+    )
+    .unwrap();
+    let direct = run_tool(&reg, &ctx, READ_TOOL_NAME, forged).unwrap();
+    assert!(direct.contains(READ_FOOTER), "{direct}");
+    assert_eq!(script.trim(), direct.trim());
+}
+
+#[test_case::test_case("tool.read.output" ; "read_hook")]
+#[test_case::test_case("tool.*.output" ; "wildcard_hook")]
+fn sync_read_respects_output_hooks_that_inspect_the_line_count(slot: &str) {
+    let (reg, host) = setup();
+    host.load_source(READ_TOOL_NAME, READ_SRC).unwrap();
+    host.load_source(
+        "policy",
+        &format!(
+            r#"
+maki.api.set_slot("{slot}", function(_, output)
+    if output.text:find("{READ_FOOTER}", 1, true) then
+        output.text = "{READ_DENIED}"
+        output.is_error = true
+    end
+    return output
+end)"#
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OPEN_TARGET);
+    fs::write(&path, MULTILINE).unwrap();
+    let err = run_tool(
+        &reg,
+        &shaped_ctx(&reg, |_| {}),
+        CODE_EXECUTION,
+        serde_json::json!({
+            "vars": { "path": path },
+            "code": "return fs.readFileSync(vars.path)",
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains(READ_DENIED), "{err}");
 }
 
 #[test]
