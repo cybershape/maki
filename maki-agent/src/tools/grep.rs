@@ -1,6 +1,10 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use crate::{GrepFileEntry, GrepLine, GrepMatchGroup};
 use grep_regex::RegexMatcher;
@@ -100,12 +104,11 @@ pub struct GrepFileCount {
     pub matches: usize,
 }
 
-/// Runs `search_file` on every file the walk finds and keeps what it returns.
-/// The hits come back newest file first, with paths relative to the base.
-fn search_files<T: Send>(
+fn search_files<T>(
     params: &GrepParams,
     search_file: impl Fn(&mut Searcher, &RegexMatcher, Option<&Regex>, &Path) -> Option<T> + Sync,
-) -> Result<(PathBuf, Vec<(String, T)>), String> {
+    collect: impl FnMut(SystemTime, String, T) + Send,
+) -> Result<PathBuf, String> {
     let search_path = resolve_search_path(params.path.as_deref())?;
     validate_pattern(&params.pattern)?;
     if let Some(exclude) = params.exclude.as_deref() {
@@ -159,10 +162,10 @@ fn search_files<T: Send>(
     } else {
         search
     };
-    let hits = Mutex::new(Vec::new());
+    let collect = Mutex::new(collect);
 
     walker.build_parallel().run({
-        let (hits, matcher, search_file) = (&hits, &matcher, &search_file);
+        let (collect, matcher, search_file) = (&collect, &matcher, &search_file);
         let exclude = exclude.as_ref();
         move || {
             let mut searcher = builder.build();
@@ -181,80 +184,125 @@ fn search_files<T: Send>(
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .into_owned();
-                    hits.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((rel, hit));
+                    let modified = mtime(&base.join(&rel));
+                    let mut collect = collect.lock().unwrap_or_else(PoisonError::into_inner);
+                    collect(modified, rel, hit);
                 }
                 WalkState::Continue
             })
         }
     });
 
-    let mut hits = hits.into_inner().unwrap_or_else(PoisonError::into_inner);
-    hits.sort_by_cached_key(|(path, _)| (std::cmp::Reverse(mtime(&base.join(path))), path.clone()));
-    Ok((base.to_path_buf(), hits))
+    Ok(base.to_path_buf())
 }
 
 /// Counts the matching lines of each file instead of collecting them.
 /// Blocking — caller must run on a thread pool.
 pub fn grep_count(params: &GrepParams) -> Result<Vec<GrepFileCount>, String> {
-    let (base, hits) = search_files(params, |searcher, matcher, exclude, path| {
-        let mut sink = CountSink { count: 0, exclude };
-        let _ = searcher.search_path(matcher, path, &mut sink);
-        (sink.count > 0).then_some(sink.count)
-    })?;
+    let mut hits = Vec::new();
+    let base = search_files(
+        params,
+        |searcher, matcher, exclude, path| {
+            let mut sink = CountSink { count: 0, exclude };
+            let _ = searcher.search_path(matcher, path, &mut sink);
+            (sink.count > 0).then_some(sink.count)
+        },
+        |modified, path, count| hits.push(((Reverse(modified), path), count)),
+    )?;
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(hits
         .into_iter()
-        .map(|(path, matches)| GrepFileCount {
+        .map(|((_, path), matches)| GrepFileCount {
             path: base.join(path),
             matches,
         })
         .collect())
 }
 
+#[derive(Default)]
+struct FileHits {
+    groups: Vec<GrepMatchGroup>,
+    total: usize,
+}
+
+#[derive(Default)]
+struct RankedHits {
+    files: BTreeMap<(Reverse<SystemTime>, String, usize), FileHits>,
+    kept: usize,
+    total: usize,
+    matching_files: usize,
+}
+
+impl RankedHits {
+    fn insert(&mut self, modified: SystemTime, path: String, hits: FileHits, limit: usize) {
+        self.matching_files += 1;
+        self.total += hits.total;
+        let key = (Reverse(modified), path, self.matching_files);
+        if limit == 0
+            || (self.kept == limit
+                && self
+                    .files
+                    .last_key_value()
+                    .is_some_and(|(last, _)| *last < key))
+        {
+            return;
+        }
+        self.kept += hits.groups.len();
+        self.files.insert(key, hits);
+        while self.kept > limit {
+            let Some(mut last) = self.files.last_entry() else {
+                break;
+            };
+            let groups = &mut last.get_mut().groups;
+            let remove = (self.kept - limit).min(groups.len());
+            self.kept -= remove;
+            if remove == groups.len() {
+                last.remove();
+            } else {
+                groups.truncate(groups.len() - remove);
+            }
+        }
+    }
+
+    fn finish(self, base: PathBuf) -> GrepResults {
+        let mut omitted = Omitted {
+            groups: self.total - self.kept,
+            files: self.matching_files - self.files.len(),
+        };
+        let entries = self
+            .files
+            .into_iter()
+            .map(|((_, path, _), hits)| {
+                if hits.groups.len() < hits.total {
+                    omitted.files += 1;
+                }
+                GrepFileEntry {
+                    path,
+                    groups: hits.groups,
+                }
+            })
+            .collect();
+        GrepResults {
+            base,
+            entries,
+            omitted: (omitted.groups > 0).then_some(omitted),
+        }
+    }
+}
+
 /// Core grep logic. Blocking — caller must run on a thread pool.
 pub fn grep_search(params: GrepParams) -> Result<GrepResults, String> {
-    let (context_before, context_after) = (params.context_before, params.context_after);
-    let max_line_bytes = params.max_line_bytes;
-    let (base, hits) = search_files(&params, |searcher, matcher, exclude, path| {
-        let mut groups = Vec::new();
-        let mut sink = GrepSink {
-            groups: &mut groups,
-            current_group: Vec::new(),
-            max_line_bytes,
-            context_before,
-            context_after,
-            exclude,
-        };
-        let _ = searcher.search_path(matcher, path, &mut sink);
-        (!groups.is_empty()).then_some(groups)
-    })?;
-    let mut entries: Vec<_> = hits
-        .into_iter()
-        .map(|(path, groups)| GrepFileEntry { path, groups })
-        .collect();
-
-    let mut kept = 0;
-    let mut omitted = Omitted {
-        groups: 0,
-        files: 0,
-    };
-    for entry in &mut entries {
-        let keep = entry.groups.len().min(params.limit.saturating_sub(kept));
-        if keep < entry.groups.len() {
-            omitted.groups += entry.groups.len() - keep;
-            omitted.files += 1;
-        }
-        entry.groups.truncate(keep);
-        kept += keep;
-    }
-    entries.retain(|e| !e.groups.is_empty());
-
-    Ok(GrepResults {
-        base,
-        entries,
-        omitted: (omitted.groups > 0).then_some(omitted),
-    })
+    let mut hits = RankedHits::default();
+    let base = search_files(
+        &params,
+        |searcher, matcher, exclude, path| {
+            let mut sink = GrepSink::new(&params, exclude);
+            let _ = searcher.search_path(matcher, path, &mut sink);
+            (sink.hits.total > 0).then_some(sink.hits)
+        },
+        |modified, path, file| hits.insert(modified, path, file, params.limit),
+    )?;
+    Ok(hits.finish(base))
 }
 
 fn is_excluded(exclude: Option<&Regex>, bytes: &[u8]) -> bool {
@@ -280,74 +328,96 @@ impl Sink for CountSink<'_> {
 }
 
 struct GrepSink<'a> {
-    groups: &'a mut Vec<GrepMatchGroup>,
-    current_group: Vec<GrepLine>,
-    max_line_bytes: usize,
-    context_before: usize,
-    context_after: usize,
+    params: &'a GrepParams,
     exclude: Option<&'a Regex>,
+    hits: FileHits,
+    current_group: Vec<GrepLine>,
+    before: VecDeque<GrepLine>,
+    last_match: Option<usize>,
 }
 
-impl GrepSink<'_> {
-    fn has_context(&self) -> bool {
-        self.context_before > 0 || self.context_after > 0
+impl<'a> GrepSink<'a> {
+    fn new(params: &'a GrepParams, exclude: Option<&'a Regex>) -> Self {
+        Self {
+            params,
+            exclude,
+            hits: FileHits::default(),
+            current_group: Vec::new(),
+            before: VecDeque::new(),
+            last_match: None,
+        }
     }
 
-    /// The searcher gives an excluded match its context too, so only the
-    /// lines within reach of a match that stays are kept.
-    fn flush(&mut self) {
-        let lines = std::mem::take(&mut self.current_group);
-        if self.exclude.is_none() {
-            if !lines.is_empty() {
-                self.groups.push(GrepMatchGroup { lines });
-            }
-            return;
-        }
-        let matches: Vec<usize> = lines
-            .iter()
-            .filter(|line| line.is_match)
-            .map(|line| line.line_nr)
-            .collect();
-        let mut upcoming = 0;
-        let mut group = Vec::new();
-        for line in lines {
-            while matches
-                .get(upcoming)
-                .is_some_and(|&nr| nr + self.context_after < line.line_nr)
-            {
-                upcoming += 1;
-            }
-            let in_reach = matches
-                .get(upcoming)
-                .is_some_and(|&nr| line.line_nr + self.context_before >= nr);
-            if in_reach {
-                group.push(line);
-            } else if !group.is_empty() {
-                self.groups.push(GrepMatchGroup {
-                    lines: std::mem::take(&mut group),
+    fn end_group(&mut self) {
+        if self.last_match.take().is_some() {
+            self.hits.total += 1;
+            if !self.current_group.is_empty() {
+                self.hits.groups.push(GrepMatchGroup {
+                    lines: mem::take(&mut self.current_group),
                 });
             }
         }
-        if !group.is_empty() {
-            self.groups.push(GrepMatchGroup { lines: group });
-        }
     }
 
-    fn push_line(&mut self, bytes: &[u8], line_nr: u64, is_match: bool) {
+    fn flush(&mut self) {
+        self.end_group();
+        self.before.clear();
+    }
+
+    fn line(&self, bytes: &[u8], line_nr: usize, is_match: bool) -> GrepLine {
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_suffix('\n').unwrap_or(&text);
         let text = text.strip_suffix('\r').unwrap_or(text);
-        let cut = self.max_line_bytes != 0 && text.len() > self.max_line_bytes;
-        self.current_group.push(GrepLine {
-            line_nr: line_nr as usize,
+        let max = self.params.max_line_bytes;
+        let cut = max != 0 && text.len() > max;
+        GrepLine {
+            line_nr,
             text: if cut {
-                truncate_bytes(text, self.max_line_bytes)
+                truncate_bytes(text, max)
             } else {
                 text.to_owned()
             },
             is_match,
             cut,
-        });
+        }
+    }
+
+    fn push_line(&mut self, bytes: &[u8], line_nr: usize, is_match: bool) {
+        if self.exclude.is_none() {
+            self.last_match = Some(line_nr);
+            if self.hits.total < self.params.limit {
+                self.current_group.push(self.line(bytes, line_nr, is_match));
+            }
+            return;
+        }
+        let before = self.params.context_before;
+        let after = self.params.context_after;
+        if is_match {
+            if self.last_match.is_some_and(|last| {
+                line_nr.saturating_sub(before) > last.saturating_add(after).saturating_add(1)
+            }) {
+                self.end_group();
+            }
+            self.last_match = Some(line_nr);
+        }
+        if self.hits.total >= self.params.limit {
+            return;
+        }
+        if is_match {
+            self.current_group.extend(self.before.drain(..));
+        } else if self
+            .last_match
+            .is_none_or(|last| line_nr > last.saturating_add(after))
+        {
+            if before > 0 {
+                if self.before.len() == before {
+                    self.before.pop_front();
+                }
+                self.before.push_back(self.line(bytes, line_nr, false));
+            }
+            return;
+        }
+        self.current_group.push(self.line(bytes, line_nr, is_match));
     }
 }
 
@@ -355,16 +425,20 @@ impl Sink for GrepSink<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        let start_line = mat.line_number().unwrap_or(1) as usize;
         let is_match = !is_excluded(self.exclude, mat.bytes());
-        if !self.has_context() {
-            self.flush();
-            if !is_match {
+        if self.params.context_before == 0 && self.params.context_after == 0 {
+            self.end_group();
+            if !is_match || mat.bytes().is_empty() {
+                return Ok(true);
+            }
+            if self.hits.total >= self.params.limit {
+                self.last_match = Some(start_line);
                 return Ok(true);
             }
         }
-        let start_line = mat.line_number().unwrap_or(1);
         for (i, line) in mat.lines().enumerate() {
-            self.push_line(line, start_line + i as u64, is_match);
+            self.push_line(line, start_line + i, is_match);
         }
         Ok(true)
     }
@@ -374,7 +448,7 @@ impl Sink for GrepSink<'_> {
         _searcher: &Searcher,
         context: &SinkContext<'_>,
     ) -> Result<bool, io::Error> {
-        let line_nr = context.line_number().unwrap_or(1);
+        let line_nr = context.line_number().unwrap_or(1) as usize;
         self.push_line(context.bytes(), line_nr, false);
         Ok(true)
     }
@@ -392,6 +466,9 @@ impl Sink for GrepSink<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
+    use std::time::Duration;
+
     use test_case::test_case;
 
     use super::*;
@@ -410,20 +487,18 @@ mod tests {
     #[test_case(0, "match é tail", false ; "unlimited")]
     #[test_case(7, "match ...", true ; "bounded_utf8")]
     fn sink_line_byte_limit(max_line_bytes: usize, expected: &str, cut: bool) {
-        let mut groups = Vec::new();
-        let mut sink = GrepSink {
-            groups: &mut groups,
-            current_group: Vec::new(),
+        let params = GrepParams {
             max_line_bytes,
             context_before: 1,
             context_after: 1,
-            exclude: None,
+            ..GrepParams::new(NEEDLE.into())
         };
+        let mut sink = GrepSink::new(&params, None);
         sink.push_line(TEST_LINE, 2, true);
         sink.push_line(TEST_LINE, 3, false);
         sink.flush();
 
-        let lines = &groups[0].lines;
+        let lines = &sink.hits.groups[0].lines;
         assert_eq!(lines[0].text, expected);
         assert_eq!(lines[1].text, expected);
         assert_eq!(lines[0].cut, cut);
@@ -497,6 +572,126 @@ mod tests {
             })
             .collect();
         assert_eq!(groups, expected);
+    }
+
+    #[test_case(0 ; "count_only")]
+    #[test_case(2 ; "bounded_prefix")]
+    fn search_limits_retained_groups_during_collection(limit: usize) {
+        const FILES: usize = 8;
+        const GROUPS: usize = 32;
+        let params = GrepParams {
+            limit,
+            ..GrepParams::new(NEEDLE.into())
+        };
+        let matcher = RegexMatcher::new_line_matcher(NEEDLE).unwrap();
+        let mut searcher = SearcherBuilder::new().line_number(true).build();
+        let input = "needle\n".repeat(GROUPS);
+        let mut hits = RankedHits::default();
+        for i in (0..FILES).rev() {
+            let mut sink = GrepSink::new(&params, None);
+            searcher
+                .search_slice(&matcher, input.as_bytes(), &mut sink)
+                .unwrap();
+            assert_eq!(sink.hits.groups.len(), limit);
+            assert_eq!(sink.hits.total, GROUPS);
+            hits.insert(SystemTime::UNIX_EPOCH, i.to_string(), sink.hits, limit);
+            assert_eq!(
+                hits.files
+                    .values()
+                    .map(|file| file.groups.len())
+                    .sum::<usize>(),
+                limit
+            );
+        }
+        let result = hits.finish(PathBuf::new());
+        assert_eq!(
+            result.omitted,
+            Some(Omitted {
+                groups: FILES * GROUPS - limit,
+                files: FILES
+            })
+        );
+    }
+
+    #[test_case(0, &[], 9, 3 ; "zero_limit")]
+    #[test_case(1, &[("new", 1)], 8, 3 ; "first_file_partial")]
+    #[test_case(2, &[("new", 2)], 7, 2 ; "exact_file_boundary")]
+    #[test_case(4, &[("new", 2), ("a", 2)], 5, 2 ; "tie_break_and_partial_file")]
+    #[test_case(9, &[("new", 2), ("a", 3), ("b", 4)], 0, 0 ; "exact_limit")]
+    fn limited_results_keep_newest_files_and_count_all_omissions(
+        limit: usize,
+        expected: &[(&str, usize)],
+        groups: usize,
+        files: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, count, seconds) in [("b", 4, 10), ("a", 3, 10), ("new", 2, 20)] {
+            let path = dir.path().join(name);
+            fs::write(&path, "needle\n".repeat(count)).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        let result = grep_search(GrepParams {
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            limit,
+            ..GrepParams::new(NEEDLE.into())
+        })
+        .unwrap();
+        let actual: Vec<_> = result
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.groups.len()))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            result.omitted,
+            (groups > 0).then_some(Omitted { groups, files })
+        );
+    }
+
+    #[test_case("(?m)^$", "a\n\nb\n\nc\nd\n", None, 1, 0, &[1, 2, 3, 4], 1 ; "zero_width_context_at_eof")]
+    #[test_case(r"needle\nnext", "needle\nnext\ngap\nneedle\nnext\n", None, 0, 0, &[1, 2], 1 ; "multiline_counts_one_group")]
+    #[test_case(NEEDLE, "needle\n// needle\ngap\n// needle\nneedle\n", Some("//"), 1, 1, &[1, 2], 1 ; "excluded_matches_split_groups")]
+    #[test_case(NEEDLE, "needle\n// needle\n// needle\nneedle\n", Some("//"), 1, 1, &[1, 2, 3, 4], 0 ; "touching_context_stays_together")]
+    fn limited_search_keeps_whole_groups(
+        pattern: &str,
+        content: &str,
+        exclude: Option<&str>,
+        context_before: usize,
+        context_after: usize,
+        lines: &[usize],
+        omitted: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        fs::write(&path, content).unwrap();
+        let result = grep_search(GrepParams {
+            path: Some(path.to_string_lossy().into_owned()),
+            limit: 1,
+            context_before,
+            context_after,
+            exclude: exclude.map(str::to_owned),
+            ..GrepParams::new(pattern.into())
+        })
+        .unwrap();
+        let [group] = result.entries[0].groups.as_slice() else {
+            panic!("expected one group")
+        };
+        assert_eq!(
+            group.lines.iter().map(|l| l.line_nr).collect::<Vec<_>>(),
+            lines
+        );
+        assert_eq!(
+            result.omitted,
+            (omitted > 0).then_some(Omitted {
+                groups: omitted,
+                files: 1
+            })
+        );
     }
 
     #[test_case("(" ; "unclosed_group")]
