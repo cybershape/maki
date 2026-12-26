@@ -2318,6 +2318,7 @@ mod tests {
                         summary: COMPACTION_SUMMARY.into(),
                         duration_ms: 0,
                         plugin: None,
+                        has_open_scope: false,
                     },
                 ],
             );

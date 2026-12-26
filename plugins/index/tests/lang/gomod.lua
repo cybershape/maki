@@ -129,9 +129,10 @@ require (
 end)
 
 case("gomod_comments_and_empty", function()
+  local indexer = require("indexer")
   local src = "// A comment only\n// Another comment\n"
   local out = idx(src, "gomod")
-  assert(out == "", "expected empty output, got: " .. out)
+  th.eq(out, indexer.NO_ENTRIES_NOTE .. "\n")
 end)
 
 case("gomod_filename_and_ext_mapping", function()

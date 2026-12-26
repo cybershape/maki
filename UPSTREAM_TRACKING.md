@@ -10,16 +10,59 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `cb1510fac00252bbd6b51fbf27d96403080fe7b0`
-  - **Commit date**: `Fri Dec 25 00:26:54 2026 +0200`
+  - **Commit SHA**: `7fa6d0353e565dd2aa469bcc51d71e11a16571a6`
+  - **Commit date**: `Sat Dec 26 23:14:21 2026 +0200`
   - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `fix(providers): pass replay_reasoning in the size refusal test`
+  - **Commit message**: `update to 0.8.3`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `cb1510fa`:
+> `upstream/main` has been synchronized through commit `7fa6d035` (`v0.8.3`):
+>
+> Forty-eight of the 66 commits after `cb1510fa` were cherry-picked (`533258a4`, `186bbf00`, `ca669bd1`, `a9059747`, `e95310d1`, `d7df8a84`, `fb05fd6e`, `8053fd48`, `7bbd842d`, `d2812a33`, `5c7b061c`, `0f26d286`, `7da2d6c6`, `402e56d9`, `51264640`, `93bda0fe`, `59f663f1`, `6557a30d`, `5005b2d4`, `f7c0e356`, `62412576`, `09d0eec0`, `8e9f832b`, `4568d741`, `fffa1792`, `758dfe5e`, `e7f06a64`, `cd416cf7`, `af11e6e5`, `e03bc629`, `ece8d8b5`, `859dc757`, `f7ce4cf5`, `c3f15fde`, `a77e8c43`, `2f339ecd`, `ded3c393`, `dd5d4600`, `96928a90`, `1606bb93`, `55f1f067`, `cff7415a`, `40d61e64`, `a74c0c98`, `8c1f358c`, `0f60a657`, `d04472e0`, `41695119`), and `7fa6d035` (`update to 0.8.3`) was applied to `Cargo.toml` and `Cargo.lock`, followed by fork-compatibility fixes:
+>
+> - **Skipped (17)**:
+>   - `33ea4964`: targets deleted `maki-lua/src/api/card.rs`, `plugins/task/runner.lua`, and removed `Model::subagent_label` (this fork keeps codename `plugins/task/` and `plugins/batch/` and full model row annotations).
+>   - `9376bc8f`: duplicates `origin/main`'s `TurnTiming` / `timing` field on `TurnCompleteEvent` and re-references `cost` (removed in `70d72ed1`).
+>   - `2df14844`, `59833edb`, `c4e596fc`, `e3163880`: live chat `fork = id` subagent feature and its fork-only follow-ups (conflicts heavily with `origin/main`'s `History`/`frame.rs` changes, `ToolDeferral` removal, and Herdr/codename customizations in `maki-lua/src/api/agent.rs`).
+>   - `cbdab9b0`: updates deleted `plugins/synthetic/` and goldens.
+>   - `9758cffd`, `3e179e9a`: targets deleted `maki-providers/src/providers/openai_compat.rs` and custom chat-completions effort retry (this fork keeps Responses-only provider consolidation).
+>   - `e08482b6`: depends on skipped `0908b729` (`provider.models` / `maki_config::model_entry` / `provider_entry`).
+>   - `bbc5f0c6`: Gemini recitation handling in deleted `maki-providers/src/providers/google.rs`.
+>   - `c5fa4d0c`: OpenCode Console BYOK models in deleted `catalog.rs` and `opencode.rs`.
+>   - `330089eb`: requires `offset` on `read` (contradicts fork's `read` behavior where `offset` defaults to `1` and large files without slice ranges are elided via `index`/head preview).
+>   - `38a40d9f`: folded bash child header in `plugins/batch/init.lua` (this fork keeps its own `plugins/batch/init.lua` without child folding).
+>   - `cfca57d7`: updates deleted `plugins/openrouter/` and goldens.
+>   - `df1a27f1`: ignores output limit of 0 in deleted `maki-providers/src/providers/openai_compat.rs`.
+>   - `561b199b`: broad upstream 0.8.2→0.8.3 docs rewrite referencing deleted providers, removed features (`/workflow`, tiers, `provider.models`), and `read` requiring `offset`.
+> - **Conflict & fork-compatibility resolutions**:
+>   - `533258a4`: updated `gomod_comments_and_empty` in `plugins/index/tests/lang/gomod.lua` to expect `indexer.NO_ENTRIES_NOTE .. "\n"`.
+>   - `186bbf00`: kept `history_picker` in `scroll_surface_at` (`maki-ui/src/app/mod.rs`), `compact_detail` and `ScrollOwner` drag handling in `maki-ui/src/app/mouse.rs`, and `top.saturating_add(u32::from(self.scroll.row))` in `maki-ui/src/components/messages/mod.rs`; added `ScrollOwner::HistoryPicker` and `ScrollOwner::CompactDetail` in `maki-ui/src/components/scrollbar.rs` and wired `scroll_to` in `maki-ui/src/components/history_picker.rs`, `maki-ui/src/components/compact_detail.rs`, and `maki-ui/src/app/mouse.rs`; passed `ScrollOwner::FilePicker` in `maki-ui/src/components/list_picker.rs` test; updated `refresh_keeps_the_model_a_scrollbar_drag_landed_on` in `maki-ui/src/components/model_picker.rs` to press `$` (fork compaction shortcut).
+>   - `fb05fd6e`: kept `terminal_image::init(...)` alongside `terminal::detect_ctrl_h()` in `maki-ui/src/lib.rs`, and imported `KeyCode`/`KeyModifiers` in `maki-ui/src/event_loop.rs`.
+>   - `8053fd48`: kept `json5`, `jsonschema = "0.60"`, and `jiff = "0.2"` while dropping `jsonrepair` from `Cargo.toml`, `maki-agent/Cargo.toml`, and `Cargo.lock`.
+>   - `7bbd842d`: preserved `origin/main`'s `token_continuations` (from `dde42157`) and removed `self.ledger.exhausted()` (from `70d72ed1`) while adopting `CONTINUE_PROMPT` / `is_continue_prompt` and `final_answer` (omitting upstream `unsettled_receipts`, `requests_carry_the_configured_thinking_display`, and `spent_budget_stops_before_the_next_request`). Kept `max_continuation_turns` description aligned with `token_continuations` in `maki-config/src/lib.rs` and `site/docs/content/configuration/_index.md`.
+>   - `5c7b061c` & `758dfe5e`: dropped deleted `oauth_loopback.rs`, `openai/auth.rs`, and `xai/auth.rs`; kept `maki-agent/src/mcp/oauth/` and `maki-providers/src/browser.rs`.
+>   - `0f26d286`: threaded `Option<StdinWriter>` through `JobStore::start_local` in `maki-lua/src/jobs.rs`, keeping `stdin: None` for Herdr jobs.
+>   - `7da2d6c6`: kept `target_file` checking `project_config.is_trusted()` in `maki-config/src/lib.rs` so delegated trusted projects can still save explicit permission answers to `.maki/permissions.toml`, and dropped unused `MutexGuard` import.
+>   - `93bda0fe`: kept `DEFAULT_QUESTION_TITLE` alongside `OTHER_SUFFIX`/`OTHER_TITLE` and all test assertions in `maki-acp/src/elicitation.rs`.
+>   - `59f663f1`: kept `[features] otel` alongside `[target.'cfg(unix)'.dev-dependencies] tui-test-rs` in `Cargo.toml` (regenerated `Cargo.lock` minimally), and updated `tests/tui.rs` to route `/v1/models` and `/v1/responses` against `responses/test-model`.
+>   - `6557a30d` & `2f339ecd`: preserved zero-arg `check = ||` closure style in `maki-agent/src/permissions.rs` with `&deny_refs`, and added `deny_scopes: Vec::new()` in the `permissions.rs` test struct literal.
+>   - `5005b2d4`: kept `#[cfg(not(windows))]` on keyboard enhancement flag imports in `maki-ui/src/terminal.rs`.
+>   - `f7c0e356`: kept `index_normalizes_relative_and_tilde_paths_via_abspath` in `maki-lua/tests/plugin_host.rs`.
+>   - `09d0eec0`: applied the headless double-counting fix in `src/cmd/usage.rs` without `cost`/`past_paid` fields or cost tests (removed in `70d72ed1`), summing `total_claimed` directly for `unclaimed`.
+>   - `e7f06a64`: kept fork's `START_FRESH`/`START_RESUME`/`START_CONTINUE` constants in `src/resume.rs` and updated `src/snapshots/maki__cli__tests__maki.snap` and `maki__cli__tests__maki_usage.snap` for fork's `usage --by task` wording.
+>   - `cd416cf7`: kept `program_state_of` and `program_state_cases` alongside `select_program_resume` in `maki-ui/src/event_loop.rs`, and kept `TaskEnd` and `clear_status_on_drop` alongside `AgentConfig` and `PROGRAM_RESUME_TOKEN` in `maki-ui/src/terminal.rs`.
+>   - `af11e6e5`: kept fork's `compact_keeps_recent_rules_once_and_releases_evicted_paths` and `Scope` imports alongside `StoredSession` in `maki-agent/src/agent/compaction.rs`.
+>   - `ece8d8b5`: preserved fork's `Audio` duration token estimate (`AUDIO_MS_PER_TOKEN`), `recount` (using `self.ratio()`), `clear_defer`, and `ReasoningEffort` (omitting skipped `EncryptedReasoning`) in `maki-providers/src/tokens.rs`; kept `warm_catalog`/`refresh_catalog` in `maki-providers/src/lib.rs`; kept `#[cfg(feature = "otel")] emit_api_request` and `TurnTiming` in `maki-agent/src/agent/streaming.rs`; updated `gauge.record(..., 0, 0)` in `run.rs` and `tool_round_recounts_only_after_folding` to match the learned ratio; updated `ContentBlock::Thinking` / `MessageContent` test literals in `maki-providers/src/tokens.rs`.
+>   - `859dc757`: kept `accounted_len` alongside `prompt_start` in `maki-agent/src/agent/history.rs`; kept `drop_carried` filtering via `is_dropped_carried` inside `rebuilt_start` and updated all `rebuild_history` calls in `maki-agent/src/agent/compaction.rs`.
+>   - `c3f15fde`: kept `self.scrollbar_drag = None;` ahead of `compact_detail` handling in `maki-ui/src/app/mouse.rs`.
+>   - `1606bb93`: kept `SCROLL_TO_BOTTOM_CHAR` alongside `FILL_CHARS` in `maki-ui/src/components/messages/mod.rs`, and used `SegmentFrame::Inset.inner_width(WIDE - 1)` in `a_row_painted_wide_takes_one_row_when_narrow` (`maki-ui/src/components/messages/tests.rs`).
+>   - `cff7415a`: preserved `RunTotals { usage: *usage }` (no cost fields) and `TurnCompleteEvent { timing: Default::default(), .. }` in `src/sdk_mode.rs`, and added `has_open_scope: false` to `AgentEvent::CompactionDone`.
+>   - `a74c0c98`: kept fork's `spine`/`tool_retry_prompt` exports alongside `asks_to_go_on` in `maki-agent/src/agent/mod.rs`, `maki-agent/src/lib.rs`, and `maki-lua/src/api/agent.rs`, and converted `Vec<ContentBlock>` with `.into()` in the `agent.rs` test helper.
+>
+> Previously, `upstream/main` was synchronized through commit `cb1510fa`:
 >
 > Twenty-nine of the 40 commits after `8b8c60ed` were cherry-picked (`8a3c6937`, `163e840c`, `13e781b9`, `3a135e53`, `ac23fd3b`, `81c484dc`, `f3025328`, `22e6332b`, `1c88ea42`, `9fb10c97`, `cb2c0cdf`, `755c3e5b`, `d4ecc11f`, `337cfac7`, `3460aea5`, `b8cf3e1f`, `c836ed0d`, `d18a32a1`, `b190ad38`, `888f483b`, `b9944ebd`, `2b383cc7`, `616e4a25`, `ac10d5f6`, `fa22bcfb`, `12dbf025`, `3e344d35`, `492fb137`, `b4e02399`) and two (`d300b637`, `7a8beecc`) were selectively applied for fork-compatible changes, followed by fork-compatibility fixes:
 >

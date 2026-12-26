@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
 
 use crossterm::event::KeyEvent;
@@ -56,7 +57,7 @@ pub struct HistoryPicker {
 impl HistoryPicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new().with_footer(FOOTER),
+            picker: ListPicker::new(ScrollOwner::HistoryPicker).with_footer(FOOTER),
         }
     }
 
@@ -94,6 +95,10 @@ impl HistoryPicker {
 
     pub fn scroll(&mut self, delta: i32) {
         self.picker.scroll(delta);
+    }
+
+    pub fn scroll_to(&mut self, position: u32) {
+        self.picker.scroll_to(position);
     }
 
     pub fn handle_paste(&mut self, text: &str) {

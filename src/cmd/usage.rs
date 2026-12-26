@@ -248,10 +248,12 @@ fn attribute_rounds(
 /// the rounds billed on others. So the shares only get what the rounds left over.
 fn leftover(session: &SessionUsage, rows: &[TurnUsage]) -> HashMap<String, StoredTokenUsage> {
     let mut claimed: HashMap<String, StoredTokenUsage> = HashMap::new();
+    let mut total_claimed = StoredTokenUsage::default();
     for row in rows {
         *claimed.entry(row.model.clone()).or_default() += row.usage;
+        total_claimed += row.usage;
     }
-    let mut unclaimed = breakdown_gap(&session.total, &claimed);
+    let mut unclaimed = past(&session.total, &total_claimed);
     let mut left: HashMap<String, StoredTokenUsage> = HashMap::new();
     // When the shares do not all fit, the last ones are cut. Sorting makes that
     // the same ones on every run.

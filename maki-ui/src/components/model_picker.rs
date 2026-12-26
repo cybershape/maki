@@ -1052,7 +1052,7 @@ mod tests {
         let dragged_to = p.picker.selected_item().unwrap().spec.clone();
         assert_ne!(dragged_to, current);
 
-        p.handle_key(key(KeyCode::Char('!')));
+        p.handle_key(key(KeyCode::Char('$')));
         assert_eq!(p.refresh(), Dirty::YES);
         assert_eq!(p.picker.selected_item().unwrap().spec, dragged_to);
     }

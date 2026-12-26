@@ -2,16 +2,16 @@
 source: src/cli.rs
 expression: command.render_long_help()
 ---
-Token usage per model and provider by day, week, month or year
+Token usage per model and provider by period or subagent task
 
 Usage: maki usage [OPTIONS]
 
 Options:
       --by <BY>
-          Bucket size: day, week, month (default) or year
+          Group by day, week, month (default), year or subagent task
           
           [default: month]
-          [possible values: month, day, week, year]
+          [possible values: month, day, week, year, task]
 
   -g, --global
           Include sessions from all projects, not just the current one

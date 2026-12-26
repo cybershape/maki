@@ -2200,8 +2200,8 @@ mod tests {
         assert!(roots.for_history(&history).contains(Path::new(OLD)));
         let summary = || text_response(StopReason::EndTurn).message;
         let budget = estimate_message_tokens(&history[1..2]);
-        let (rebuilt, count, _) =
-            rebuild_history(vec![summary()], &history, 3, 0, None, budget, None, &[]);
+        let (rebuilt, count) =
+            rebuild_history(vec![summary()], &history, 3, None, budget, None, &[]);
         assert_eq!(rebuilt.len() - count, 1);
         assert_eq!(
             rebuilt[count - 1].first_text_content(),
@@ -2388,8 +2388,15 @@ mod tests {
             },
         ];
 
-        let (rebuilt, lead, carry_from) =
-            rebuild_history(result, &history, 1, carry_len, None, 0, None, drop_carried);
+        let (rebuilt, lead) = rebuild_history(result, &history, 1, None, 0, None, drop_carried);
+        let unanswered_from = history.len().saturating_sub(carry_len);
+        let carry_from = rebuilt_start(
+            &history[unanswered_from..],
+            unanswered_from,
+            drop_carried,
+            &rebuilt,
+            lead,
+        );
 
         assert_eq!(lead, 2);
         assert_eq!(rebuilt.len() - lead, expected_tail_len);

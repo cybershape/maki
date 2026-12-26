@@ -22,7 +22,8 @@ use color_eyre::eyre::{Context, eyre};
 
 use crate::app::tasks::TaskStatus;
 use crossterm::event::{
-    Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
+    MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, select_all};
 use maki_agent::agent::SessionExport;

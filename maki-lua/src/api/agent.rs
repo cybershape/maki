@@ -4504,7 +4504,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: text.into() }],
+                content: vec![ContentBlock::Text { text: text.into() }].into(),
                 ..Default::default()
             },
             stop_reason: Some(stop_reason),

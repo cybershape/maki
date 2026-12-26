@@ -935,8 +935,6 @@ impl<'h> Agent<'h> {
         self.note_input_transformations(&response.input_transformations);
 
         let stop_reason = response.stop_reason;
-        let cut = stop_reason == Some(StopReason::MaxTokens);
-        self.cut_turns = if cut { self.cut_turns + 1 } else { 0 };
         let refused = stop_reason == Some(StopReason::Refusal);
         if refused {
             // What came before the refusal is void, and a tool call in it
@@ -1772,7 +1770,7 @@ mod tests {
         CompactionMark, ContentBlock, Effort, ImageMediaType, Message, Model, ProviderEvent,
         RequestOptions, ResolvedAuth, ResponsesProvider, Role, StopReason, StreamResponse,
         TaskAnswer, TaskEnd, TaskSettled, ThinkingConfig, ThinkingSupport, Timeouts, TokenUsage,
-        adapt_media_for_model,
+        adapt_media_for_model, prompt_observation,
     };
     use maki_storage::StateDir;
     use maki_storage::frame::{FactsUpdate, PlanChange};
@@ -5156,7 +5154,7 @@ mod tests {
         agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
         agent.auto_compact = true;
         let threshold = compaction::usable(&agent.model, &agent.config);
-        agent.gauge.record(threshold - TINY_CONTEXT_WINDOW);
+        agent.gauge.record(threshold - TINY_CONTEXT_WINDOW, 0, 0);
         agent.run(input).await.unwrap();
         assert!(has_event(&drain_events(&mut events), |e| matches!(e,
             AgentEvent::AutoCompacting { context_size, .. } if *context_size >= threshold
@@ -7865,9 +7863,13 @@ mod tests {
         let messages = agent.history.as_slice();
         let spine = SpineState::from_messages(messages);
         assert_eq!(!spine.closed.is_empty(), folded);
-        let mut expected = ContextGauge::restored(DEFER_GAUGE);
+        let (system, tools) = agent.history.request_prefix().unwrap();
+        let view_before =
+            SpineState::from_messages(&messages[..before]).model_view(&messages[..before]);
+        let (text_bytes, images) = prompt_observation(&view_before, system, tools);
+        let mut expected = ContextGauge::restored(0);
+        expected.record(DEFER_GAUGE, text_bytes, images);
         if folded {
-            let (system, tools) = agent.history.request_prefix().unwrap();
             expected.reset(&spine.model_view(messages), system, tools);
         } else {
             expected.append(&messages[before..]);

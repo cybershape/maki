@@ -3121,9 +3121,13 @@ fn target_file(target: &PermissionTarget, global: Option<PathBuf>) -> Result<Pat
         PermissionTarget::Global => global
             .map(|dir| dir.join(PERMISSIONS_FILE))
             .ok_or_else(|| "cannot determine config directory".to_string()),
-        PermissionTarget::Project(project_config) => project_config
-            .gated_path(GatedFile::Permissions)
-            .ok_or_else(|| UNTRUSTED_PROJECT_WRITE.to_string()),
+        PermissionTarget::Project(project_config) => {
+            if project_config.is_trusted() {
+                Ok(project_config.project_file(GatedFile::Permissions))
+            } else {
+                Err(UNTRUSTED_PROJECT_WRITE.to_string())
+            }
+        }
     }
 }
 
@@ -3304,7 +3308,6 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
     use test_case::test_case;
 

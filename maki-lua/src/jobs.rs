@@ -587,8 +587,7 @@ impl JobStore {
             (pid, stdin, None)
         };
         #[cfg(not(unix))]
-        let (pid, stdin) =
-            Self::start_local(id, command, sender, max_line_bytes, reaped.clone())?;
+        let (pid, stdin) = Self::start_local(id, command, sender, max_line_bytes, reaped.clone())?;
         self.next_id += 1;
 
         self.jobs.insert(

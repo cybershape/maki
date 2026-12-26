@@ -168,6 +168,8 @@ impl App {
             ScrollOwner::ModelPicker => self.model_picker.scroll_to(position),
             ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
             ScrollOwner::McpPicker => self.mcp_picker.scroll_to(position),
+            ScrollOwner::HistoryPicker => self.history_picker.scroll_to(position),
+            ScrollOwner::CompactDetail => self.compact_detail.scroll_to(position as u16),
             ScrollOwner::Permissions => self.permissions_picker.scroll_to(position),
         }
     }

@@ -1095,7 +1095,7 @@ mod tests {
 
     #[test]
     fn fuzzy_search_matches_multiple_search_keys() {
-        let mut p = ListPicker::new();
+        let mut p = ListPicker::new(ScrollOwner::FilePicker);
         p.open(
             vec![
                 MultiKeyEntry {

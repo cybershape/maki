@@ -307,7 +307,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Image {
                 source: ImageSource::new(ImageMediaType::Png, "".into()),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -571,7 +572,7 @@ mod tests {
                 thinking: "y".repeat(THINKING_BYTES),
                 signature: None,
                 reasoning_id: None,
-                progress_update: false,
+                duration_ms: None,
             });
         }
         for _ in 0..images {
@@ -581,7 +582,7 @@ mod tests {
         }
         let messages = [Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         }];
 

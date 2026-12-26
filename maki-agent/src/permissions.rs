@@ -1546,6 +1546,7 @@ mod tests {
         let tool = ToolKey::native(BASH_TOOL);
         let scopes = PermissionScopes {
             scopes: vec![cargo.to_owned(), git.to_owned()],
+            deny_scopes: Vec::new(),
             force_prompt: false,
         };
         let cancel = CancelToken::none();

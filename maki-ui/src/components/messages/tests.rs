@@ -3416,7 +3416,7 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
 #[test_case("", "x", "" => false ; "long_text_still_wraps")]
 fn a_row_painted_wide_takes_one_row_when_narrow(head: &str, fill: &str, slot: &str) -> bool {
     const ID: &str = "t1";
-    let cols = usize::from(body_width(WIDE - 1));
+    let cols = usize::from(body_width(SegmentFrame::Inset.inner_width(WIDE - 1)));
     let fill = fill.repeat(cols - head.len() - slot.len());
     let spans = [head, &fill, slot].map(|text| SnapshotSpan {
         text: text.into(),

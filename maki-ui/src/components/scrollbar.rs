@@ -54,6 +54,8 @@ pub enum ScrollOwner {
     ModelPicker,
     LoginPicker,
     McpPicker,
+    HistoryPicker,
+    CompactDetail,
     Permissions,
 }
 

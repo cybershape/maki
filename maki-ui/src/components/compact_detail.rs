@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::keybindings::key;
 use super::modal::Modal;
-use super::scrollbar::render_vertical_scrollbar;
+use super::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use super::tool_display::resolve_span_style;
 use super::tool_group::{BATCH_TOOL, extract_batch_child_output};
 use super::{
@@ -193,6 +193,10 @@ impl CompactDetailModal {
         self.scroll.scroll(delta);
     }
 
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll.scroll_to(offset);
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent, messages: &[DisplayMessage]) -> bool {
         if key_event.code == KeyCode::Esc
             || key_event.code == KeyCode::Enter
@@ -295,6 +299,7 @@ impl CompactDetailModal {
             render_vertical_scrollbar(
                 frame,
                 inner,
+                ScrollOwner::CompactDetail,
                 u32::from(total),
                 u32::from(self.scroll.offset()),
             );
