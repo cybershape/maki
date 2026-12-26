@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::{slice, vec};
 
 use jiff::Timestamp;
@@ -791,6 +791,10 @@ pub enum TaskAnswer {
 pub struct MessageContent(Arc<Vec<ContentBlock>>);
 
 impl MessageContent {
+    pub(crate) fn downgrade(&self) -> Weak<Vec<ContentBlock>> {
+        Arc::downgrade(&self.0)
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&ContentBlock) -> bool) {
         if let Some(blocks) = Arc::get_mut(&mut self.0) {
             blocks.retain(keep);

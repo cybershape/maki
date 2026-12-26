@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use std::{mem, slice};
 
@@ -69,27 +69,20 @@ pub fn build_body(
     tools: &Value,
     replay_reasoning: bool,
 ) -> Value {
-    build_body_with_frame(model, messages, system, tools, replay_reasoning, None)
+    let input = convert_input(
+        messages,
+        replay_reasoning,
+        developer_prompt(model, system),
+        None,
+    );
+    body_with_input(model, system, tools, input)
 }
 
 fn developer_prompt<'a>(model: &Model, system: &'a str) -> Option<&'a str> {
     (model.use_developer_message && !system.trim().is_empty()).then_some(system)
 }
 
-fn build_body_with_frame(
-    model: &Model,
-    messages: &[Message],
-    system: &str,
-    tools: &Value,
-    replay_reasoning: bool,
-    frame: Option<MakiId>,
-) -> Value {
-    let input = convert_input(
-        messages,
-        replay_reasoning,
-        developer_prompt(model, system),
-        frame,
-    );
+fn body_with_input(model: &Model, system: &str, tools: &Value, input: Vec<Value>) -> Value {
     let wire_tools = convert_tools(tools);
 
     let mut body = json!({
@@ -442,19 +435,78 @@ fn strip_summary(body: &mut Value) {
 
 #[derive(Default)]
 pub struct ResponseChain {
-    previous: Option<PreviousResponse>,
+    previous: Option<Box<PreviousResponse>>,
 }
 
 struct PreviousResponse {
     id: String,
-    items: usize,
-    digest: [u8; 32],
+    prefix: InputPrefix,
+}
+
+struct NativeInput<'a> {
+    messages: &'a [Message],
+    replay_reasoning: bool,
+    developer_prompt: Option<&'a str>,
+    frame: Option<MakiId>,
+}
+
+impl NativeInput<'_> {
+    fn full(&self) -> Vec<Value> {
+        convert_input(
+            self.messages,
+            self.replay_reasoning,
+            self.developer_prompt,
+            self.frame,
+        )
+    }
+}
+
+struct SharedInput {
+    context: [u8; 32],
+    messages: Vec<(Role, Weak<Vec<ContentBlock>>)>,
+}
+
+impl SharedInput {
+    fn new(input: &NativeInput<'_>, mut header: Sha256) -> Result<Self, JsonError> {
+        header.update(serde_json::to_vec(&(
+            input.developer_prompt,
+            input.frame,
+            input.replay_reasoning,
+        ))?);
+        let mut messages = Vec::with_capacity(input.messages.len() + 1);
+        messages.extend(
+            input
+                .messages
+                .iter()
+                .map(|msg| (msg.role.clone(), msg.content.downgrade())),
+        );
+        Ok(Self {
+            context: header.finalize().into(),
+            messages,
+        })
+    }
+
+    fn extends(&self, previous: &Self) -> bool {
+        self.context == previous.context
+            && self.messages.len() > previous.messages.len()
+            && self.messages.iter().zip(&previous.messages).all(
+                |((role, content), (old_role, old_content))| {
+                    role == old_role && content.ptr_eq(old_content)
+                },
+            )
+    }
+}
+
+enum Replay<'a> {
+    Native(NativeInput<'a>),
+    Saved(Vec<Value>),
 }
 
 #[derive(Default)]
 struct InputPrefix {
     hash: Sha256,
     items: usize,
+    shared: Option<SharedInput>,
 }
 
 impl InputPrefix {
@@ -470,11 +522,12 @@ impl InputPrefix {
         Ok(())
     }
 
-    fn prepare(
+    fn prepare<'a>(
         body: &mut Value,
         base: &str,
         previous: Option<&PreviousResponse>,
-    ) -> Result<(Self, Option<Vec<Value>>), JsonError> {
+        native: Option<NativeInput<'a>>,
+    ) -> Result<(Self, Option<Replay<'a>>), JsonError> {
         let mut prefix = Self::default();
         prefix.hash.update(serde_json::to_vec(&(
             base,
@@ -482,15 +535,42 @@ impl InputPrefix {
             &body["instructions"],
             &body["tools"],
         ))?);
+        if let Some(native) = native {
+            let shared = SharedInput::new(&native, prefix.hash.clone())?;
+            if let Some(previous) = previous
+                && let Some(old) = &previous.prefix.shared
+                && shared.extends(old)
+            {
+                let delta = convert_input(
+                    &native.messages[old.messages.len()..],
+                    native.replay_reasoning,
+                    None,
+                    native.frame,
+                );
+                if !delta.is_empty() {
+                    prefix.hash = previous.prefix.hash.clone();
+                    prefix.items = previous.prefix.items;
+                    prefix.shared = Some(shared);
+                    prefix.extend(&delta)?;
+                    body["input"] = Value::Array(delta);
+                    body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
+                    return Ok((prefix, Some(Replay::Native(native))));
+                }
+            }
+            prefix.shared = Some(shared);
+            body["input"] = Value::Array(native.full());
+        }
         let mut saved = None;
         if let Some(input) = body["input"].as_array_mut() {
-            if let Some(previous) = previous.filter(|p| p.items < input.len()) {
-                prefix.extend(&input[..previous.items])?;
-                let matches = prefix.hash.clone().finalize().as_slice() == previous.digest;
-                prefix.extend(&input[previous.items..])?;
+            if let Some(previous) = previous.filter(|p| p.prefix.items < input.len()) {
+                let items = previous.prefix.items;
+                prefix.extend(&input[..items])?;
+                let matches =
+                    prefix.hash.clone().finalize() == previous.prefix.hash.clone().finalize();
+                prefix.extend(&input[items..])?;
                 if matches {
-                    let delta = input.split_off(previous.items);
-                    saved = Some(mem::replace(input, delta));
+                    let delta = input.split_off(items);
+                    saved = Some(Replay::Saved(mem::replace(input, delta)));
                     body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
                 }
             } else {
@@ -508,11 +588,12 @@ impl InputPrefix {
     ) -> Result<PreviousResponse, JsonError> {
         let output = convert_input(slice::from_ref(message), replay_reasoning, None, None);
         self.extend(&output)?;
-        Ok(PreviousResponse {
-            id,
-            items: self.items,
-            digest: self.hash.finalize().into(),
-        })
+        if let Some(shared) = &mut self.shared {
+            shared
+                .messages
+                .push((message.role.clone(), message.content.downgrade()));
+        }
+        Ok(PreviousResponse { id, prefix: self })
     }
 }
 
@@ -748,14 +829,19 @@ impl ResponsesProvider {
         event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
         mut chain: Option<&mut ResponseChain>,
+        native: Option<NativeInput<'_>>,
     ) -> Result<StreamResponse, AgentError> {
         let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
             message: "Responses API requires a base_url in auth".into(),
         })?;
         let (prefix, mut saved) = if let Some(chain) = chain.as_ref() {
-            let (prefix, saved) = InputPrefix::prepare(&mut body, base, chain.previous.as_ref())?;
+            let (prefix, saved) =
+                InputPrefix::prepare(&mut body, base, chain.previous.as_deref(), native)?;
             (Some(prefix), saved)
         } else {
+            if let Some(native) = native {
+                body["input"] = Value::Array(native.full());
+            }
             (None, None)
         };
         if summary_rejected(base) && has_summary(&body) {
@@ -774,7 +860,7 @@ impl ResponsesProvider {
             .await;
             match result {
                 Err(err @ AgentError::PreviousResponseNotFound { output_started }) => {
-                    let Some(mut full) = saved.take() else {
+                    let Some(replay) = saved.take() else {
                         return Err(err);
                     };
                     if let Some(chain) = chain.as_deref_mut() {
@@ -790,8 +876,13 @@ impl ResponsesProvider {
                     let Some(Value::Array(input)) = fields.get_mut("input") else {
                         return Err(err);
                     };
-                    full.append(input);
-                    *input = full;
+                    *input = match replay {
+                        Replay::Native(native) => native.full(),
+                        Replay::Saved(mut full) => {
+                            full.append(input);
+                            full
+                        }
+                    };
                     debug!(model = %model.id, "previous response not found, retrying with full input");
                 }
                 Err(err) if has_summary(&body) && err.is_unsupported_reasoning_summary() => {
@@ -804,7 +895,8 @@ impl ResponsesProvider {
         if let (Some(chain), Some(prefix)) = (chain, prefix) {
             chain.previous = id
                 .map(|id| prefix.finish(id, &response.message, self.replay_reasoning))
-                .transpose()?;
+                .transpose()?
+                .map(Box::new);
         }
         Ok(response)
     }
@@ -922,18 +1014,19 @@ impl Provider for ResponsesProvider {
                 Some(prefix) => Cow::Owned(format!("{prefix}\n\n{system}")),
                 None => Cow::Borrowed(system),
             };
-            let mut body = build_body_with_frame(
-                model,
+            let store = auth.use_previous_response_id && chain.is_some();
+            let source = NativeInput {
                 messages,
-                &effective_system,
-                tools,
-                self.replay_reasoning,
-                frame_reasoning
+                replay_reasoning: self.replay_reasoning,
+                developer_prompt: developer_prompt(model, &effective_system),
+                frame: frame_reasoning
                     .as_ref()
                     .filter(|_| self.body_hook.is_none())
                     .map(|(frame, _)| frame.id),
-            );
-            let store = auth.use_previous_response_id && chain.is_some();
+            };
+            let defer = store && self.body_hook.is_none();
+            let input = if defer { Vec::new() } else { source.full() };
+            let mut body = body_with_input(model, &effective_system, tools, input);
             if store {
                 body["store"] = Value::Bool(true);
             }
@@ -988,7 +1081,9 @@ impl Provider for ResponsesProvider {
                     None
                 }
             });
-            self.send_turn(model, body, event_tx, &auth, chain).await
+            let native = (defer && body["input"].is_array()).then_some(source);
+            self.send_turn(model, body, event_tx, &auth, chain, native)
+                .await
         })
     }
 
@@ -2463,6 +2558,111 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
     const NO_SUMMARY: Canned = Canned::json(400, r#"{"error":{"param":"reasoning.summary"}}"#);
     const CHAIN_MODEL: &str = "responses/gpt-6.1-sol";
 
+    #[test_case(|_, _| {}, true ; "shared_append")]
+    #[test_case(|input, _| input.frame = None, false ; "reasoning_frame_changed")]
+    #[test_case(|input, _| input.replay_reasoning = false, false ; "reasoning_replay_changed")]
+    #[test_case(|input, _| input.developer_prompt = Some(FRAME_USER_TEXT), false ; "developer_prompt_changed")]
+    #[test_case(|_, body| body["model"] = json!(FRAME_MODEL), false ; "model_changed")]
+    #[test_case(|_, body| body["tools"] = json!([]), false ; "tools_changed")]
+    #[test_case(|_, body| body["instructions"] = json!(FRAME_PROMPT), false ; "instructions_changed")]
+    fn native_continuation_matches_full_validation(
+        change: fn(&mut NativeInput<'_>, &mut Value),
+        reused: bool,
+    ) {
+        const BASE: &str = "test";
+        let frame = MakiId::generate();
+        let mut messages = vec![frame_user(frame, Effort::High)];
+        let input = NativeInput {
+            messages: &messages,
+            developer_prompt: Some(FRAME_PROMPT),
+            frame: Some(frame),
+            replay_reasoning: true,
+        };
+        let mut body = json!({"model": CHAIN_MODEL, "tools": [{"name": TOOL_NAME}], "input": []});
+        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, Some(input)).unwrap();
+        let reply = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "considering".into(),
+                    signature: None,
+                    duration_ms: None,
+                    reasoning_id: None,
+                },
+                ContentBlock::tool_use("id", TOOL_NAME, json!({})),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let previous = prefix.finish("resp_1".into(), &reply, true).unwrap();
+        messages.push(reply);
+        messages.push(Message {
+            content: vec![ContentBlock::tool_result("id", "result", false)].into(),
+            ..Default::default()
+        });
+        messages.push(frame_user(frame, Effort::Low));
+        let mut input = NativeInput {
+            messages: &messages,
+            developer_prompt: Some(FRAME_PROMPT),
+            frame: Some(frame),
+            replay_reasoning: true,
+        };
+        body["input"] = json!([]);
+        change(&mut input, &mut body);
+        let mut reference = body.clone();
+        reference["input"] = Value::Array(input.full());
+        let (expected, _) =
+            InputPrefix::prepare(&mut reference, BASE, Some(&previous), None).unwrap();
+        let (actual, replay) =
+            InputPrefix::prepare(&mut body, BASE, Some(&previous), Some(input)).unwrap();
+        assert_eq!(matches!(replay, Some(Replay::Native(_))), reused);
+        assert_eq!(
+            serde_json::to_vec(&body).unwrap(),
+            serde_json::to_vec(&reference).unwrap()
+        );
+        assert_eq!(actual.items, expected.items);
+        assert_eq!(actual.hash.finalize(), expected.hash.finalize());
+    }
+
+    #[test_case(|m| m[0].role = Role::Assistant, false ; "role_changed")]
+    #[test_case(|m| m[0].content.clear(), false ; "content_changed_in_place")]
+    #[test_case(|m| m[0] = Message::user(FRAME_USER_TEXT.into()), true ; "rebuilt_identical_input")]
+    #[test_case(|m| m[2] = Message::default(), false ; "no_new_wire_items")]
+    fn native_continuation_revalidates_unshared_or_empty_input(
+        change: fn(&mut [Message]),
+        matched: bool,
+    ) {
+        const BASE: &str = "test";
+        let mut messages = [
+            Message::user(FRAME_USER_TEXT.into()),
+            Message {
+                role: Role::Assistant,
+                ..Message::user("done".into())
+            },
+            Message::user("next".into()),
+        ];
+        let mut body = json!({"input": []});
+        let input = NativeInput {
+            messages: &messages[..1],
+            developer_prompt: None,
+            frame: None,
+            replay_reasoning: false,
+        };
+        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, Some(input)).unwrap();
+        let previous = prefix.finish("resp_1".into(), &messages[1], false).unwrap();
+        change(&mut messages);
+        let input = NativeInput {
+            messages: &messages,
+            developer_prompt: None,
+            frame: None,
+            replay_reasoning: false,
+        };
+        let (_, replay) =
+            InputPrefix::prepare(&mut body, BASE, Some(&previous), Some(input)).unwrap();
+        assert_eq!(matches!(replay, Some(Replay::Saved(_))), matched);
+        assert_eq!(body.get(PREVIOUS_RESPONSE_ID).is_some(), matched);
+    }
+
     fn chain_provider(base: String) -> ResponsesProvider {
         let config = toml::from_str(
             "[responses]\nuse_previous_response_id = true\nparallel_tool_calls = false",
@@ -3767,7 +3967,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
     fn changed_audio_prefix_forces_full_replay() {
         const BASE: &str = "test";
         let mut body = json!({"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,YQ=="}]}]});
-        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None).unwrap();
+        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, None).unwrap();
         let reply = Message {
             role: Role::Assistant,
             ..Message::user("heard".into())
@@ -3782,7 +3982,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         ));
         let mut same = body.clone();
         assert!(
-            InputPrefix::prepare(&mut same, BASE, Some(&previous))
+            InputPrefix::prepare(&mut same, BASE, Some(&previous), None)
                 .unwrap()
                 .1
                 .is_some()
@@ -3790,7 +3990,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         body["input"][0]["content"][0] = json!({"type":"input_text", "text":"audio omitted"});
         let original = body.clone();
         assert!(
-            InputPrefix::prepare(&mut body, BASE, Some(&previous))
+            InputPrefix::prepare(&mut body, BASE, Some(&previous), None)
                 .unwrap()
                 .1
                 .is_none()
