@@ -199,6 +199,7 @@ pub struct Agent<'h> {
     cancel: CancelToken,
     ledger: Arc<RunLedger>,
     num_turns: u32,
+    token_continuations: u32,
     recent_calls: RecentCalls,
     auto_compact: bool,
     root_instructions: LoadedInstructions,
@@ -267,6 +268,7 @@ impl<'h> Agent<'h> {
             cancel: CancelToken::none(),
             ledger: params.ledger,
             num_turns: 0,
+            token_continuations: 0,
             recent_calls: RecentCalls::new(&[]),
             auto_compact: compaction::auto_compact_enabled(),
             root_instructions: LoadedInstructions::new(),
@@ -489,6 +491,7 @@ impl<'h> Agent<'h> {
         self.loaded_instructions = self.root_instructions.for_history(self.history.as_slice());
         self.rollback_len = self.history.len();
         self.carry_from = self.history.len();
+        self.token_continuations = 0;
         self.stop_continuations = 0;
         self.moved_last_round = false;
         self.opts = opts;
@@ -989,11 +992,12 @@ impl<'h> Agent<'h> {
             }
 
             if stop_reason == Some(StopReason::MaxTokens)
-                && self.num_turns <= self.config.max_continuation_turns
+                && self.token_continuations < self.config.max_continuation_turns
             {
+                self.token_continuations += 1;
                 warn!(
                     self.num_turns,
-                    "response truncated (max_tokens), re-prompting"
+                    self.token_continuations, "response truncated (max_tokens), re-prompting"
                 );
                 return Ok(TurnOutcome::Continue);
             }
@@ -3343,6 +3347,8 @@ mod tests {
     /// budgets runs out: the continuation limit or the caller's `max_turns`.
     #[test_case(&[StopReason::EndTurn], None, 1, DoneReason::EndTurn ; "end_turn_completes")]
     #[test_case(&[StopReason::MaxTokens, StopReason::EndTurn], None, 2, DoneReason::EndTurn ; "max_tokens_continues")]
+    #[test_case(&[StopReason::ToolUse, StopReason::ToolUse, StopReason::ToolUse, StopReason::MaxTokens, StopReason::EndTurn], None, 5, DoneReason::EndTurn ; "tools_do_not_consume_continuations")]
+    #[test_case(&[StopReason::ToolUse, StopReason::MaxTokens], Some(2), 2, DoneReason::MaxTurns ; "tools_still_count_toward_max_turns")]
     #[test_case(&[StopReason::MaxTokens; 4], None, 4, DoneReason::MaxTokens ; "max_tokens_gives_up_after_limit")]
     #[test_case(&[StopReason::MaxTokens, StopReason::EndTurn], Some(1), 1, DoneReason::MaxTurns ; "turn_budget_exhausted")]
     #[tokio::test]
@@ -3352,7 +3358,14 @@ mod tests {
         expected_turns: u32,
         expected_reason: DoneReason,
     ) {
-        let responses: Vec<_> = stops.iter().map(|s| text_response(*s)).collect();
+        let responses = stops
+            .iter()
+            .enumerate()
+            .map(|(index, &stop)| match stop {
+                StopReason::ToolUse => tool_call_response("glob", &format!("t{index}")),
+                _ => text_response(stop),
+            })
+            .collect();
         let provider = MockProvider::new(responses);
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
