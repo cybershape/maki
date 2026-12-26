@@ -177,6 +177,9 @@ async fn build_stack(
     )
     .await?;
 
+    if launch.interaction == Interaction::Tty && config.ui.compact_tools {
+        plugin_host.enable_compact_tools()?;
+    }
     let commands = discover_commands(cli.no_commands, launch.cwd, &config);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);

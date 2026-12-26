@@ -6245,6 +6245,26 @@ fn restore_rebuilds_body_from_input_content(
     expected: &[&str],
 ) {
     let (_reg, host) = builtins_host();
+    let text = restore_builtin_body(&host, tool, input, summary, None);
+    for needle in expected {
+        assert!(
+            text.contains(needle),
+            "restored body missing '{needle}', got: {text}"
+        );
+    }
+    assert!(
+        !text.contains(summary),
+        "restored body should show content, not the summary: {text}"
+    );
+}
+
+fn restore_builtin_body(
+    host: &PluginHost,
+    tool: &str,
+    input: Value,
+    summary: &str,
+    state: Option<Value>,
+) -> String {
     let handle = host.event_handle();
     let (tx, mut rx) = unbounded_channel();
 
@@ -6258,7 +6278,7 @@ fn restore_rebuilds_body_from_input_content(
             tool_output_lines: ToolOutputLines::default(),
             theme_gen: None,
             clicks: vec![0],
-            state: None,
+            state,
             task_id: None,
             session_id: None,
             reason: maki_lua::RestoreReason::default(),
@@ -6277,16 +6297,58 @@ fn restore_rebuilds_body_from_input_content(
             }
         }
     }
+    text
+}
 
-    for needle in expected {
-        assert!(
-            text.contains(needle),
-            "restored body missing '{needle}', got: {text}"
-        );
-    }
-    assert!(
-        !text.contains(summary),
-        "restored body should show content, not the summary: {text}"
+#[test_case::test_case("edit", json!({"old_string":"alpha", "new_string":"beta"}); "replace")]
+#[test_case::test_case("multiedit", json!({"edits":[{"old_string":"alpha", "new_string":"beta"}]}); "multiple")]
+#[test_case::test_case("edit_lines", json!({"start":1, "end":1, "expect":"alpha", "new_string":"beta"}); "range")]
+#[test_case::test_case("insert_lines", json!({"line":1, "new_string":"beta"}); "insert")]
+fn compact_edit_only_saves_the_summary(tool: &str, mut input: Value) {
+    const ORIGINAL: &str = "alpha\nuntouched file content\n";
+    let (reg, host) = whole_bundle();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("notes.txt");
+    input["path"] = json!(path);
+    let run = || {
+        std::fs::write(&path, ORIGINAL).unwrap();
+        let inv = reg.get(tool).unwrap().tool.parse(&input).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+        let done = runtime().block_on(inv.execute(&ctx));
+        assert_eq!(done.written_path.as_deref(), path.to_str());
+        (done.output.unwrap(), done.annotation)
+    };
+    let (full, annotation) = run();
+    assert!(annotation.is_some());
+    let ToolOutput::Diff {
+        before,
+        after,
+        summary,
+        ..
+    } = full
+    else {
+        panic!("expected a full diff")
+    };
+    assert_eq!(before, ORIGINAL);
+    host.enable_compact_tools().unwrap();
+    let (compact, annotation) = run();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+    assert!(annotation.is_none());
+    assert!(matches!(compact, ToolOutput::Plain(_)));
+    let saved = serde_json::to_string(&compact).unwrap();
+    assert!(!saved.contains("untouched file content"));
+    let restored: ToolOutput = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored.as_display_text(), summary);
+    let (_, normal_host) = whole_bundle();
+    assert_eq!(
+        restore_builtin_body(
+            &normal_host,
+            tool,
+            input,
+            &summary,
+            restored.state().cloned()
+        ),
+        summary
     );
 }
 

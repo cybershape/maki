@@ -203,7 +203,8 @@ end
 
 local function diff_restore(blocks_from)
   return function(input, output, is_error, ctx)
-    if is_error then
+    local state = ctx:state()
+    if is_error or (state and state.summary_only) then
       return ToolView.restore(output, edit_view_opts(ctx))
     end
     return diff_view(blocks_from(input), input.path)
@@ -241,10 +242,14 @@ local function apply_edit(path, transform, raw)
 end
 
 -- {blocks} default to the whole file, which is exact for one contiguous change.
-local function diff_result(edit_result, summary, blocks)
+local function edit_output(edit_result, summary, compact, blocks)
   local shift = shift_note(edit_result.before, edit_result.after)
+  local output = shift and summary .. "; " .. shift or summary
+  if compact then
+    return { llm_output = output, written_path = edit_result.path, state = { summary_only = true } }
+  end
   return {
-    llm_output = shift and summary .. "; " .. shift or summary,
+    llm_output = output,
     annotation = diff_stat(blocks or { { old = edit_result.before, new = edit_result.after } }),
     diff_path = edit_result.path,
     diff_before = edit_result.before,
@@ -339,10 +344,12 @@ maki.api.register_tool({
       return { llm_output = err, is_error = true }
     end
 
-    return diff_result(
+    local compact = ctx:compact_tools()
+    return edit_output(
       result,
       "edited " .. shorten_path(result.path) .. drift_suffix(approximate and { "old_string" } or {}),
-      { { old = input.old_string, new = input.new_string, times = times } }
+      compact,
+      not compact and { { old = input.old_string, new = input.new_string, times = times } } or nil
     )
   end,
 })
@@ -402,13 +409,14 @@ register_tool_if(opts.multiedit, {
     return blocks
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
     local edits = input.edits
     if #edits == 0 then
       return { llm_output = "provide at least one edit", is_error = true }
     end
 
-    local drifted, blocks = {}, {}
+    local compact = ctx:compact_tools()
+    local drifted, blocks = {}, not compact and {} or nil
     local result, err = apply_edit(input.path, function(content)
       for i, edit in ipairs(edits) do
         local replaced, replace_err, inexact, count =
@@ -419,7 +427,9 @@ register_tool_if(opts.multiedit, {
         if inexact then
           drifted[#drifted + 1] = string.format("edits[%d]", i - 1)
         end
-        blocks[i] = { old = edit.old_string, new = edit.new_string, times = count }
+        if blocks then
+          blocks[i] = { old = edit.old_string, new = edit.new_string, times = count }
+        end
         content = replaced
       end
       return content
@@ -430,9 +440,10 @@ register_tool_if(opts.multiedit, {
 
     local n = #edits
     local s = n == 1 and "" or "s"
-    return diff_result(
+    return edit_output(
       result,
       string.format("applied %d edit%s to %s", n, s, shorten_path(result.path)) .. drift_suffix(drifted),
+      compact,
       blocks
     )
   end,
@@ -484,7 +495,7 @@ register_tool_if(opts.edit_lines, {
     return { { new = input.new_string, nr = input.start } }
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
     local result, err = apply_edit(input.path, function(content)
       return replace_lines(content, input.start, input["end"], input.new_string, input.expect)
     end)
@@ -493,7 +504,7 @@ register_tool_if(opts.edit_lines, {
     end
     local summary = string.format("replaced lines %d-%d in %s", input.start, input["end"], shorten_path(result.path))
     local last_line = last_line_note(result.before, input.start, input["end"])
-    return diff_result(result, last_line and summary .. "; " .. last_line or summary)
+    return edit_output(result, last_line and summary .. "; " .. last_line or summary, ctx:compact_tools())
   end,
 })
 
@@ -533,13 +544,14 @@ register_tool_if(opts.insert_lines, {
     return { { new = input.new_string, nr = input.line + 1 } }
   end),
 
-  handler = function(input)
+  handler = function(input, ctx)
     local result, err = apply_edit(input.path, function(content)
       return insert_after(content, input.line, input.new_string)
     end)
     if not result then
       return { llm_output = err, is_error = true }
     end
-    return diff_result(result, string.format("inserted after line %d in %s", input.line, shorten_path(result.path)))
+    local summary = string.format("inserted after line %d in %s", input.line, shorten_path(result.path))
+    return edit_output(result, summary, ctx:compact_tools())
   end,
 })

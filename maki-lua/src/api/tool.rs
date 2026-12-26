@@ -894,6 +894,9 @@ fn register_prompt(
 /// "full" when code such as `code_execution` made the call. Apply output limits
 /// only in compact mode.
 ///
+/// `ctx:compact_tools()` returns true when the TUI groups tool calls with
+/// `ui.compact_tools`. It is independent of `ctx:output_mode()`.
+///
 /// `ctx:supports_vision()` and `ctx:supports_audio()` report the calling
 /// model's input capabilities. Outside a handler they return `(nil, err)`.
 ///

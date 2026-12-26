@@ -520,6 +520,13 @@ impl PluginHost {
             .map_err(|_| PluginError::HostDead)
     }
 
+    pub fn enable_compact_tools(&self) -> Result<(), PluginError> {
+        self.inner
+            .tx
+            .send(Request::EnableCompactTools)
+            .map_err(|_| PluginError::HostDead)
+    }
+
     pub fn load_builtins(&mut self, config: &PluginsConfig) -> Result<(), PluginError> {
         let result = self.send_builtin_loads(config);
         // Armed even when a load failed, so a caller that only warns about the

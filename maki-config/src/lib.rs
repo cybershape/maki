@@ -1587,7 +1587,7 @@ pub struct UiConfig {
 
     #[config(
         default = false,
-        desc = "Render tool calls and reasoning in a compact tree view"
+        desc = "Group tool calls and reasoning in a compact tree. New edits retain their arguments and summary only. Switching back cannot restore their diffs."
     )]
     pub compact_tools: bool,
 

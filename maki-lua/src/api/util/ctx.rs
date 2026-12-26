@@ -349,11 +349,16 @@ impl LuaCtx {
     }
 }
 
+pub(crate) struct CompactTools;
+
 impl UserData for LuaCtx {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("cancelled", |_, this, ()| Ok(this.cancel.is_cancelled()));
 
         methods.add_method("output_mode", |_, this, ()| Ok(this.output_mode().as_str()));
+        methods.add_method("compact_tools", |lua, _, ()| {
+            Ok(lua.app_data_ref::<CompactTools>().is_some())
+        });
 
         methods.add_method("workflow", |_, this, ()| {
             let Some(workflow) = this.workflow() else {

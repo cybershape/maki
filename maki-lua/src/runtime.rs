@@ -84,7 +84,7 @@ use crate::api::util::command::{
     as_plugin_load, ui_send,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
-use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
+use crate::api::util::ctx::{CompactTools, DeadlineExpire, LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
 use crate::api::{Owner, create_maki_global};
@@ -445,6 +445,7 @@ pub enum Request {
     /// last so it never interleaves with the loads themselves.
     WarmJit,
     SetCompatibility(CompatibilityConfig),
+    EnableCompactTools,
     /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
     /// one so `maki.session.read` works without a UI to ask.
     InstallSessionSnapshot {
@@ -6144,6 +6145,9 @@ pub fn spawn(
                         Request::WarmJit => codegen_armed = true,
                         Request::SetCompatibility(config) => {
                             rt.lua.set_app_data(config);
+                        }
+                        Request::EnableCompactTools => {
+                            rt.lua.set_app_data(CompactTools);
                         }
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
