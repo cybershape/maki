@@ -806,6 +806,10 @@ fn recent_cut(transcript: &[Message], keep: u32) -> usize {
     // so the tail stays under the budget.
     let from = if spent > keep { walked + 1 } else { walked };
     // A window of nothing but tool results has no seam and keeps no tail.
+    next_segment(transcript, from)
+}
+
+fn next_segment(transcript: &[Message], from: usize) -> usize {
     (from..transcript.len())
         .find(|&at| opens_segment(&transcript[at]))
         .unwrap_or(transcript.len())
@@ -823,6 +827,29 @@ fn opens_segment(message: &Message) -> bool {
             .content
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+fn compaction_cut(transcript: &[Message], keep: u32, carry_len: usize) -> usize {
+    let mut recent = recent_cut(transcript, keep);
+    let mut carry = transcript.len().saturating_sub(carry_len);
+    if recent == transcript.len() && carry == transcript.len() {
+        return transcript.len();
+    }
+    let spine = SpineState::from_messages(transcript);
+    for scope in &spine.closed {
+        if scope.open_msg_idx < recent && recent <= scope.close_result_msg_idx {
+            recent = next_segment(transcript, scope.close_result_msg_idx + 1);
+        }
+    }
+    for scope in spine.closed.iter().rev() {
+        if scope.open_msg_idx < carry
+            && carry <= scope.close_result_msg_idx
+            && spine.active_open_msg_idx() != Some(scope.close_msg_idx)
+        {
+            carry = scope.open_msg_idx;
+        }
+    }
+    recent.min(carry)
 }
 
 /// The tail budget for this compaction: none on an overflow, which must dig the
@@ -860,8 +887,7 @@ pub(super) async fn compact_history(
     let session_model = summarizer.hooks.model;
     let transcript = Arc::clone(&history.snapshot().messages);
     let usable = usable(session_model, config);
-    let summarized = recent_cut(&transcript, tail_budget(steer, usable, config))
-        .min(transcript.len().saturating_sub(carry_len));
+    let summarized = compaction_cut(&transcript, tail_budget(steer, usable, config), carry_len);
     let (link, calls) = CompactLink::new();
     let job = CompactJob {
         reason: steer.reason,
@@ -912,8 +938,9 @@ fn result_budget(
 ) -> Option<u32> {
     let post = normalize(config.post_compaction_instructions.as_deref())
         .map(|text| Message::synthetic(text.to_owned()));
+    let carried = SpineState::from_messages(carried).model_view(carried);
     let kept = estimate_prompt_tokens(
-        carried,
+        &carried,
         frame.stored.prefix().unwrap_or_default(),
         &frame.live.wire,
     )
@@ -983,12 +1010,11 @@ pub(super) fn land(
     history.restart(messages, frame);
     // The measurement the gauge holds describes the transcript that was just
     // summarized away, so what is left is all it may count.
+    let spine = SpineState::from_messages(history.as_slice());
     if let Some((system, tools)) = history.request_prefix() {
-        gauge.reset(history.as_slice(), system, tools);
+        gauge.reset(&spine.model_view(history.as_slice()), system, tools);
     }
-    let has_open_scope = SpineState::from_messages(history.as_slice())
-        .active_scope(registry)
-        .is_some();
+    let has_open_scope = spine.active_scope(registry).is_some();
     if let Some(mailbox) = mailbox {
         mailbox.settle_compact();
     }
@@ -1278,8 +1304,16 @@ impl Summarizer<'_> {
         replaced: &Replaced<'_>,
         inputs: &SummaryInputs,
     ) -> Result<Served, AgentError> {
-        let read = replaced.read(inputs)?;
+        let mut read = replaced.read(inputs)?;
         let mut prompt = summary_prompt(inputs);
+        let spine = if inputs.input.is_none() || inputs.mode == SummaryMode::Fork {
+            SpineState::from_messages(&read)
+        } else {
+            SpineState::default()
+        };
+        if !spine.closed.is_empty() {
+            read = spine.compile_for_model(&read);
+        }
         if inputs.mode == SummaryMode::Fork {
             let messages = fork_messages(&read, &prompt);
             if let Some(live) = self.fork_prefix(replaced, inputs, &messages) {
@@ -1291,14 +1325,12 @@ impl Summarizer<'_> {
                 }
             }
         }
-        let messages = if inputs.input.is_none() {
+        if inputs.input.is_none() {
             let active_tasks = active_background_tasks_note(
                 replaced.history.as_slice(),
                 replaced.summarized,
                 self.hooks.session_id,
             );
-            let spine = SpineState::from_messages(&read);
-            let compiled = spine.compile_for_model(&read);
             let active_scope_note = spine.active_scope(self.hooks.registry).map(|scope| {
                 let mut note = format!(
                     "Active open work scope at compaction (now folded into this summary; start fresh without calling scope_close): {}",
@@ -1317,15 +1349,12 @@ impl Summarizer<'_> {
             if let Some(note) = active_scope_note {
                 prompt = format!("{prompt}\n\n{note}");
             }
-            compiled
-        } else {
-            read
-        };
+        }
         let route = Route::Summary {
             system: inputs.system.as_deref().unwrap_or(FALLBACK_SYSTEM),
             lands_cut: replaced.reason != CompactReason::Manual,
         };
-        self.host_summary(messages, &prompt, &route).await
+        self.host_summary(read, &prompt, &route).await
     }
 
     /// A fork extends a warm request sent on this frame since its last
@@ -1356,6 +1385,11 @@ impl Summarizer<'_> {
             .is_some_and(|ttl| live.at.elapsed() < ttl);
         if !warm {
             return refused("the prompt cache is cold");
+        }
+        let sent = replaced.history.as_slice().get(..live.messages_len)?;
+        let prefix = SpineState::from_messages(sent).model_view(sent);
+        if !messages.starts_with(&prefix) {
+            return refused("the folded input changed the last request");
         }
         let replay = u64::from(estimate_prompt_tokens(messages, live.system, live.tools))
             + u64::from(live.output_budget);
@@ -2123,7 +2157,7 @@ mod tests {
     use crate::cancel::CancelToken;
     use crate::tools::test_support::mock_tool;
     use crate::tools::{RequestTools, ToolAudience, ToolRegistry, ToolSource};
-    use crate::{AgentConfig, RunTotals};
+    use crate::{AgentConfig, RunTotals, SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL};
     use maki_config::CompactionBuffer;
     use std::path::Path;
 
@@ -5014,6 +5048,172 @@ mod tests {
             ..AgentConfig::default()
         };
         assert_eq!(tail_budget(&steer, usable, &config), expected);
+    }
+
+    fn scope_chain() -> Vec<Message> {
+        let call = |name: &str, input| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(name, name, input)].into(),
+            ..Default::default()
+        };
+        vec![
+            call(SCOPE_OPEN_TOOL, json!({"goal": "inspect"})),
+            receipt_message(SCOPE_OPEN_TOOL, "opened"),
+            tool_use("inspect"),
+            receipt_message("inspect", OLD_RESULT),
+            call(SCOPE_NEXT_TOOL, json!({"outcome": "found", "goal": "test"})),
+            receipt_message(SCOPE_NEXT_TOOL, "advanced"),
+            tool_use("test"),
+            receipt_message("test", OLD_RESULT),
+            call(SCOPE_CLOSE_TOOL, json!({"outcome": "passed"})),
+            receipt_message(SCOPE_CLOSE_TOOL, "closed"),
+        ]
+    }
+
+    fn keep_tail(messages: &[Message]) -> AgentConfig {
+        AgentConfig {
+            compaction_keep_recent: messages
+                .iter()
+                .map(|message| estimate_message_tokens(slice::from_ref(message)))
+                .sum(),
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test_case(4 ; "at_scope_next")]
+    #[test_case(6 ; "inside_second_scope")]
+    #[tokio::test]
+    async fn recent_tail_skips_a_partial_scope_chain(from: usize) {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut messages = scope_chain();
+        messages.push(Message::user(TAIL_TEXT.into()));
+        let config = keep_tail(&messages[from..]);
+        let expected = SpineState::from_messages(&messages).compile_for_model(&messages);
+        let mut history = History::new(messages);
+        summarize_history(&provider, &mut history, 0, None, &config).await;
+        let requests = provider.requests.lock().unwrap();
+        let sent = &requests[0];
+        assert_eq!(&sent[..sent.len() - 1], &expected[..expected.len() - 1]);
+        assert_eq!(history.len(), 3);
+        assert!(contains_text(history.as_slice(), TAIL_TEXT));
+    }
+
+    #[tokio::test]
+    async fn unanswered_input_keeps_the_entire_scope_chain() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut messages = vec![Message::user(KEPT_TEXT.into())];
+        messages.extend(scope_chain());
+        messages.insert(messages.len() - 2, Message::user(CARRIED.into()));
+        let mut history = History::new(messages);
+        summarize_history(&provider, &mut history, 3, None, &AgentConfig::default()).await;
+        let spine = SpineState::from_messages(history.as_slice());
+        assert_eq!(spine.closed.len(), 2);
+        assert!(contains_text(
+            &spine.compile_for_model(history.as_slice()),
+            CARRIED
+        ));
+        assert!(!contains_text(
+            &provider.requests.lock().unwrap()[0],
+            CARRIED
+        ));
+    }
+
+    #[tokio::test]
+    async fn compaction_counts_the_folded_scope_chain_in_the_kept_tail() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let mut messages = vec![Message::user(KEPT_TEXT.into())];
+        messages.extend(scope_chain());
+        let config = keep_tail(&messages[1..]);
+        let model = default_model();
+        let frame = new_frame(bare_context()(&model, false).await, None, &model);
+        let tail = &messages[1..];
+        let folded = SpineState::from_messages(tail).compile_for_model(tail);
+        let room = usable(&model, &config);
+        let kept =
+            estimate_prompt_tokens(&folded, frame.stored.prefix().unwrap(), &frame.live.wire);
+        assert_eq!(
+            result_budget(room, &frame, tail, &config),
+            Some(room - kept)
+        );
+        let mut history = History::new(messages);
+        let mut gauge = ContextGauge::default();
+        summarize(
+            &provider,
+            &mut history,
+            &mut gauge,
+            &config,
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+        let spine = SpineState::from_messages(history.as_slice());
+        assert_eq!(spine.closed.len(), 2);
+        let compiled = spine.compile_for_model(history.as_slice());
+        let (system, tools) = history.request_prefix().unwrap();
+        assert_eq!(
+            gauge.size(),
+            estimate_prompt_tokens(&compiled, system, tools)
+        );
+    }
+
+    #[test_case(true, false ; "already_folded")]
+    #[test_case(true, true ; "already_folded_by_identity")]
+    #[test_case(false, false ; "closed_after_send")]
+    #[tokio::test]
+    async fn fork_requires_the_sent_scope_view(already_closed: bool, by_identity: bool) {
+        let model = default_model();
+        let mut history = live_session(&model, None);
+        let mut chain = scope_chain();
+        let sent = if already_closed {
+            chain.len()
+        } else {
+            chain.len() - 2
+        };
+        for message in chain.drain(..sent) {
+            history.push(message);
+        }
+        history.note_sent(
+            thinking_opts(),
+            LIVE_OUTPUT_BUDGET,
+            Instant::now().into_std(),
+        );
+        for message in chain {
+            history.push(message);
+        }
+        let compiled =
+            SpineState::from_messages(history.as_slice()).compile_for_model(history.as_slice());
+        let len = history.len();
+        let session = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]).warm();
+        let summary = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        compact_forked(
+            CompactReason::Manual,
+            &summary,
+            &session,
+            &mut history,
+            &model,
+            move || SummaryInputs {
+                input: by_identity.then(|| (0..len).map(Given::Transcript).collect()),
+                ..fork_inputs()
+            },
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+        let requests = session.requests.lock().unwrap();
+        assert_eq!(requests.len(), usize::from(already_closed));
+        if already_closed {
+            assert_eq!(&requests[0][..requests[0].len() - 1], compiled);
+        } else {
+            let requests = summary.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let tools: Vec<_> = requests[0]
+                .iter()
+                .flat_map(Message::tool_uses)
+                .map(|(_, name, _)| name)
+                .collect();
+            assert_eq!(tools, [SCOPE_OPEN_TOOL; 2]);
+        }
     }
 
     #[tokio::test]

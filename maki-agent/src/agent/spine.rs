@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use maki_providers::{ContentBlock, Message, Role, estimate_message_tokens};
@@ -122,7 +123,7 @@ impl SpineState {
                 let Some(result) = results.get(call_id) else {
                     continue;
                 };
-                if result.is_error {
+                if result.is_error || result.msg_idx <= msg_idx {
                     continue;
                 }
                 match kind {
@@ -240,8 +241,12 @@ impl SpineState {
     /// - Replay earlier inputs, context updates, outer notifications and reasoning changes
     ///   in their original order after the pair. The stored transcript stays untouched.
     pub fn compile_for_model(&self, messages: &[Message]) -> Vec<Message> {
+        self.model_view(messages).into_owned()
+    }
+
+    pub(super) fn model_view<'a>(&self, messages: &'a [Message]) -> Cow<'a, [Message]> {
         if self.closed.is_empty() {
-            return messages.to_vec();
+            return Cow::Borrowed(messages);
         }
         let mut compiled = Vec::with_capacity(messages.len());
         let mut cursor = 0;
@@ -274,7 +279,7 @@ impl SpineState {
             }
         }
 
-        compiled
+        Cow::Owned(compiled)
     }
 }
 
@@ -615,6 +620,20 @@ mod tests {
         assert!(compiled[3].content.iter().all(|b| !b.is_thinking()));
         assert_eq!(compiled[5], msgs[7]);
         assert_eq!(compiled[6], msgs[8]);
+    }
+
+    #[test]
+    fn an_orphan_result_cannot_close_a_later_scope() {
+        let messages = [
+            tool_result_msg("close", "orphan", false, 1),
+            Message::user("inspect".into()),
+            tool_call_msg("open", SCOPE_OPEN_TOOL, json!({"goal": "inspect"}), 2),
+            tool_result_msg("open", "opened", false, 3),
+            tool_call_msg("close", SCOPE_CLOSE_TOOL, json!({"outcome": "done"}), 4),
+        ];
+        let spine = SpineState::from_messages(&messages);
+        assert!(spine.closed.is_empty());
+        assert!(spine.has_open_scope());
     }
 
     #[test]
