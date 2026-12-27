@@ -224,10 +224,11 @@ fn svg_multiple_blocks_keep_wrapped_text_and_invalid_code() {
     let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let output = buffer_text(&terminal);
     let (first, rest) = output.split_once(",U=1,").unwrap();
-    let (middle, last) = rest.split_once(",U=1,").unwrap();
+    let (middle, last) = rest.split_once("<broken>").unwrap();
     assert_eq!(first.lines().count(), 4);
-    assert!(middle.contains("<broken>"));
-    assert!(last.contains("tail"));
+    assert!(!rest.contains(",U=1,"));
+    assert!(middle.contains(KITTY_MARKER));
+    assert!(last.split_once(KITTY_MARKER).unwrap().1.contains("tail"));
     assert!(!output.contains("<svg"));
 }
 
@@ -2040,7 +2041,7 @@ fn toggle_expand_collapse_grep_tool() {
     assert!(seg_text(&panel, "t1").contains("click to expand"));
 }
 
-fn buffer_text(terminal: &ratatui::Terminal<TestBackend>) -> String {
+pub(super) fn buffer_text(terminal: &ratatui::Terminal<TestBackend>) -> String {
     let buf = terminal.backend().buffer();
     let mut text = String::new();
     for y in 0..buf.area.height {
@@ -6738,10 +6739,10 @@ fn scope_hides_inline_svg_and_preview_target() {
     assert!(buffer_text(&folded).contains("diagram ready"));
     let show = scope_control(&folded, "▾");
     panel.handle_click(show.y, show.x, area);
-    rebuild(&mut panel);
-    finish_images(&mut panel);
-    rebuild(&mut panel);
+    let restored = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&restored).contains(KITTY_MARKER));
     assert!(!panel.visible_images.is_empty());
+    assert_eq!(panel.refresh_images(), Dirty::NO);
 }
 
 #[test]

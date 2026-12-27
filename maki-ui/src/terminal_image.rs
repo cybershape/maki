@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Cursor, IsTerminal, stdout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -16,6 +17,7 @@ use ratatui_image::{
     protocol::Protocol,
     sliced::SlicedProtocol,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::oneshot::{self, Receiver};
 
@@ -30,6 +32,10 @@ const CELL_QUERY: &[u8] = b"\x1b[16t";
 const CELL_REPLY: &[u8] = b"\x1b[6;";
 const MAX_CELL_PIXELS: u16 = 512;
 const DECODE_THREAD: &str = "inline-image";
+const MAX_CACHED_DIAGRAMS: usize = 32;
+const DIAGRAM_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const KITTY_BYTES_PER_PIXEL: usize = 6;
+const KITTY_CHUNK_BYTES: usize = 4096;
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CELL_SIZE: Mutex<Option<Size>> = Mutex::new(None);
 
@@ -125,6 +131,121 @@ pub(crate) fn picker(inline_images: bool) -> Option<Picker> {
     Some(picker)
 }
 
+thread_local! {
+    static DIAGRAMS: Arc<DiagramCache> = Arc::default();
+}
+
+#[derive(PartialEq, Eq)]
+struct DiagramKey {
+    digest: [u8; 32],
+    theme: Option<MermaidTheme>,
+    bounds: Size,
+    cell: Size,
+    protocol: ProtocolType,
+    generation: u64,
+}
+
+impl DiagramKey {
+    fn new(source: &PreviewSource, picker: &Picker, bounds: Size) -> Option<Self> {
+        let (source, theme) = match source {
+            PreviewSource::Svg(source) => (source, None),
+            PreviewSource::Mermaid { source, theme } => (source, Some(*theme)),
+            PreviewSource::Raster(_) => return None,
+        };
+        let font = picker.font_size();
+        Some(Self {
+            digest: Sha256::digest(source.as_bytes()).into(),
+            theme,
+            bounds,
+            cell: Size::new(font.width, font.height),
+            protocol: picker.protocol_type(),
+            generation: generation(),
+        })
+    }
+
+    fn encoded_bytes(&self, protocol: &SlicedProtocol) -> Option<usize> {
+        match protocol {
+            SlicedProtocol::Kitty(_) => {
+                let size = protocol.size();
+                let width = usize::from(size.width) * usize::from(self.cell.width);
+                let height = usize::from(size.height) * usize::from(self.cell.height);
+                width
+                    .checked_mul(height)?
+                    .checked_mul(KITTY_BYTES_PER_PIXEL)?
+                    .checked_add(KITTY_CHUNK_BYTES)
+            }
+            SlicedProtocol::Sliced(rows) => {
+                let mut bytes = rows.capacity() * size_of::<Protocol>();
+                for row in rows {
+                    let Protocol::ITerm2(slice) = row else {
+                        return None;
+                    };
+                    bytes += slice.data.capacity();
+                }
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct CachedDiagram {
+    key: DiagramKey,
+    protocol: Arc<SlicedProtocol>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct DiagramCache(Mutex<VecDeque<CachedDiagram>>);
+
+impl DiagramCache {
+    fn get(&self, key: &DiagramKey) -> Option<Arc<SlicedProtocol>> {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = entries.iter().position(|entry| entry.key == *key)?;
+        let entry = entries.remove(index)?;
+        let protocol = Arc::clone(&entry.protocol);
+        entries.push_front(entry);
+        Some(protocol)
+    }
+
+    fn get_or_render(
+        &self,
+        key: DiagramKey,
+        render: impl FnOnce() -> Result<Arc<SlicedProtocol>>,
+    ) -> Result<Arc<SlicedProtocol>> {
+        if let Some(protocol) = self.get(&key) {
+            return Ok(protocol);
+        }
+        let protocol = render()?;
+        if let Some(bytes) = key.encoded_bytes(&protocol) {
+            self.insert(CachedDiagram {
+                key,
+                protocol: Arc::clone(&protocol),
+                bytes,
+            });
+        }
+        Ok(protocol)
+    }
+
+    fn insert(&self, entry: CachedDiagram) {
+        let mut used = entry.bytes;
+        if used > DIAGRAM_CACHE_BYTES {
+            return;
+        }
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let keep = entries
+            .iter()
+            .take(MAX_CACHED_DIAGRAMS - 1)
+            .take_while(|older| {
+                used += older.bytes;
+                used <= DIAGRAM_CACHE_BYTES
+            })
+            .count();
+        entries.truncate(keep);
+        entries.push_front(entry);
+    }
+}
+
 enum ImageState {
     Idle {
         height: u16,
@@ -132,11 +253,11 @@ enum ImageState {
     Pending {
         bounds: Size,
         height: u16,
-        result: Receiver<Result<SlicedProtocol>>,
+        result: Receiver<Result<Arc<SlicedProtocol>>>,
     },
     Ready {
         bounds: Size,
-        protocol: SlicedProtocol,
+        protocol: Arc<SlicedProtocol>,
     },
     Failed {
         bounds: Size,
@@ -175,7 +296,7 @@ impl InlineImage {
     pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
         let source = PreviewSource::Raster(source);
         let bounds = inline_bounds(width);
-        let protocol = encode(&source, picker, bounds, Resize::default())?;
+        let protocol = encode(&source, picker, bounds, false)?;
         Ok(Self {
             source,
             state: ImageState::Ready { bounds, protocol },
@@ -251,15 +372,15 @@ impl InlineImage {
 
     pub fn prepare(&mut self, picker: &Picker, bounds: Size) {
         if !self.failed() {
-            self.prepare_with(picker, bounds, Resize::default());
+            self.prepare_with(picker, bounds, false);
         }
     }
 
     pub fn prepare_preview(&mut self, picker: &Picker, bounds: Size) {
-        self.prepare_with(picker, bounds, Resize::Scale(None));
+        self.prepare_with(picker, bounds, true);
     }
 
-    fn prepare_with(&mut self, picker: &Picker, bounds: Size, resize: Resize) {
+    fn prepare_with(&mut self, picker: &Picker, bounds: Size, preview: bool) {
         if bounds.width == 0 || bounds.height == 0 {
             return;
         }
@@ -275,17 +396,39 @@ impl InlineImage {
             }
             _ => {}
         }
+        let cache = DiagramKey::new(&self.source, picker, bounds)
+            .map(|key| (DIAGRAMS.with(Arc::clone), key));
+        let cached = cache.as_ref().and_then(|(cache, key)| cache.get(key));
+        let height = self.height();
+        if let Some(protocol) = &cached
+            && (preview || height == protocol.size().height.saturating_add(IMAGE_TOP_PADDING))
+        {
+            self.state = ImageState::Ready {
+                bounds,
+                protocol: Arc::clone(protocol),
+            };
+            return;
+        }
         let (tx, result) = oneshot::channel();
-        let source = self.source.clone();
-        let picker = picker.clone();
         self.state = ImageState::Pending {
             bounds,
-            height: self.height(),
+            height,
             result,
         };
+        if let Some(protocol) = cached {
+            let _ = tx.send(Ok(protocol));
+            return;
+        }
+        let source = self.source.clone();
+        let picker = picker.clone();
         let _ = DECODE_JOBS.send(Box::new(move || {
             if !tx.is_closed() {
-                let _ = tx.send(encode(&source, &picker, bounds, resize));
+                let render = || encode(&source, &picker, bounds, preview);
+                let encoded = match cache {
+                    Some((cache, key)) => cache.get_or_render(key, render),
+                    None => render(),
+                };
+                let _ = tx.send(encoded);
             }
         }));
     }
@@ -353,8 +496,8 @@ fn encode(
     source: &PreviewSource,
     picker: &Picker,
     bounds: Size,
-    resize: Resize,
-) -> Result<SlicedProtocol> {
+    preview: bool,
+) -> Result<Arc<SlicedProtocol>> {
     let font = picker.font_size();
     let size = Size::new(
         bounds.width.min(u16::MAX / font.width),
@@ -376,9 +519,15 @@ fn encode(
             )?
         }
     };
+    let raster = matches!(source, PreviewSource::Raster(_));
+    let scale = preview || !raster;
+    let resize = if scale {
+        Resize::Scale(None)
+    } else {
+        Resize::default()
+    };
     let mut size = resize.size_for(&image, font, size);
-    let preview = matches!(resize, Resize::Scale(_));
-    if preview {
+    if scale {
         let cell_pixels = u32::from(font.width) * u32::from(font.height);
         let (cols, rows) = fit_area(
             size.width.into(),
@@ -387,7 +536,7 @@ fn encode(
         );
         size = Size::new(cols as u16, rows as u16);
     }
-    let upscale = preview && matches!(source, PreviewSource::Raster(_));
+    let upscale = preview && raster;
     let image = if upscale || picker.protocol_type() == ProtocolType::Iterm2 {
         resize.resize(&image, font, size, None)
     } else {
@@ -407,12 +556,14 @@ fn encode(
             }
         }
     }
-    Ok(protocol)
+    Ok(Arc::new(protocol))
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::ptr;
+    use std::sync::Arc;
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use color_eyre::eyre::Result;
@@ -420,15 +571,16 @@ mod tests {
     use maki_providers::{IMAGE_PLACEHOLDER, ImageMediaType, ImageSource};
     use ratatui::layout::Size;
     use ratatui_image::{
-        FontSize, Resize,
+        FontSize,
         picker::{Picker, ProtocolType},
+        sliced::SlicedProtocol,
     };
     use test_case::test_case;
     use tokio::sync::oneshot;
 
     use super::{
-        ImageState, InlineImage, MermaidTheme, encode, finish_decodes, inline_bounds,
-        parse_cell_reply,
+        CachedDiagram, DIAGRAM_CACHE_BYTES, DiagramCache, DiagramKey, ImageState, InlineImage,
+        MAX_CACHED_DIAGRAMS, MermaidTheme, encode, finish_decodes, inline_bounds, parse_cell_reply,
     };
     use crate::repaint::Dirty;
 
@@ -457,6 +609,60 @@ mod tests {
     #[test_case(b"\x1b[6;65535;65535t" => None; "invalid_dimensions")]
     fn terminal_cell_size(reply: &[u8]) -> Option<Size> {
         parse_cell_reply(reply)
+    }
+
+    #[test_case(MAX_CACHED_DIAGRAMS, 1; "count_limit")]
+    #[test_case(2, DIAGRAM_CACHE_BYTES / 2; "byte_limit")]
+    fn diagram_cache_evicts_least_recently_used(limit: usize, bytes: usize) {
+        let cache = DiagramCache::default();
+        let source = InlineImage::svg("diagram");
+        let picker = Picker::halfblocks();
+        let key = |width| DiagramKey::new(source.source(), &picker, inline_bounds(width)).unwrap();
+        let insert = |width, bytes| {
+            cache.insert(CachedDiagram {
+                key: key(width),
+                protocol: Arc::new(SlicedProtocol::Sliced(Vec::new())),
+                bytes,
+            })
+        };
+        for width in 1..=limit as u16 {
+            insert(width, bytes);
+        }
+        assert!(cache.get(&key(1)).is_some());
+        insert(limit as u16 + 1, bytes);
+        insert(limit as u16 + 2, DIAGRAM_CACHE_BYTES + 1);
+        assert!(cache.get(&key(2)).is_none());
+        assert!(cache.get(&key(1)).is_some());
+        assert!(cache.get(&key(limit as u16 + 1)).is_some());
+    }
+
+    #[test]
+    fn cached_mermaid_keeps_theme_and_inline_layout() {
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(4, 8));
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let bounds = inline_bounds(80);
+        let mut first = InlineImage::mermaid(MERMAID_SOURCE, MermaidTheme::Dark);
+        first.prepare(&picker, bounds);
+        finish_decodes();
+        assert_eq!(first.poll(), Dirty::YES);
+        let mut repeated = InlineImage::mermaid(MERMAID_SOURCE, MermaidTheme::Dark);
+        repeated.prepare(&picker, bounds);
+        assert_eq!(repeated.height(), 0);
+        assert_eq!(repeated.poll(), Dirty::YES);
+        assert_eq!(repeated.height(), first.height());
+        first.release();
+        first.prepare(&picker, bounds);
+        let original = first.protocol(bounds).unwrap();
+        assert!(ptr::eq(original, repeated.protocol(bounds).unwrap()));
+        let mut preview = InlineImage::preview(first.source().clone());
+        preview.prepare_preview(&picker, bounds);
+        assert!(ptr::eq(original, preview.protocol(bounds).unwrap()));
+        let mut changed = InlineImage::mermaid(MERMAID_SOURCE, MermaidTheme::Forest);
+        changed.prepare(&picker, bounds);
+        finish_decodes();
+        assert_eq!(changed.poll(), Dirty::YES);
+        assert!(!ptr::eq(original, changed.protocol(bounds).unwrap()));
     }
 
     #[test]
@@ -522,7 +728,7 @@ mod tests {
         // loaded machine.
         let (tx, result) = oneshot::channel();
         assert!(
-            tx.send(encode(&image.source, &picker, bounds, Resize::default()))
+            tx.send(encode(&image.source, &picker, bounds, false))
                 .is_ok()
         );
         image.state = ImageState::Pending {

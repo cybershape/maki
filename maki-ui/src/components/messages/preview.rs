@@ -127,12 +127,47 @@ mod tests {
     use test_case::test_case;
 
     use super::ImagePreview;
-    use crate::components::messages::tests::PNG;
+    use crate::components::Overlay;
+    use crate::components::messages::tests::{PNG, buffer_text};
     use crate::repaint::Dirty;
     use crate::terminal_image::{self, PreviewSource};
 
     const WIDTH: u16 = 100;
     const SQUARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>"#;
+
+    #[test_case(ProtocolType::Kitty, "\u{10eeee}"; "kitty")]
+    #[test_case(ProtocolType::Iterm2, ";height=1;"; "iterm2")]
+    fn reopened_svg_draws_on_the_first_frame(protocol: ProtocolType, marker: &str) {
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(4, 8));
+        picker.set_protocol_type(protocol);
+        let mut preview = ImagePreview::default();
+        for (height, cached) in [(24, false), (16, false), (24, true)] {
+            let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+            preview.open(PreviewSource::Svg(SQUARE.into()));
+            preview.picker = Some(picker.clone());
+            terminal
+                .draw(|frame| {
+                    preview.view(frame);
+                })
+                .unwrap();
+            let output = buffer_text(&terminal);
+            assert_eq!(output.contains(marker), cached);
+            if cached {
+                assert_eq!(preview.poll(), Dirty::NO);
+                assert!(!output.contains(",U=1,"));
+            } else {
+                terminal_image::finish_decodes();
+                assert_eq!(preview.poll(), Dirty::YES);
+                terminal
+                    .draw(|frame| {
+                        preview.view(frame);
+                    })
+                    .unwrap();
+            }
+            preview.close();
+        }
+    }
 
     #[test_case(ProtocolType::Kitty, PreviewSource::Svg(SQUARE.into()), 4, 47; "svg_kitty")]
     #[test_case(ProtocolType::Kitty, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())), 4, 47; "png_kitty")]
