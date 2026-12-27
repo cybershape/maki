@@ -160,7 +160,7 @@ Show a source file's imports, types, and function signatures with line numbers, 
   schema = {
     type = "object",
     properties = {
-      path = { type = "string", description = "File or directory path", required = true },
+      { name = "path", type = "string", description = "File or directory path", required = true },
     },
   },
   header = function(input)

@@ -1187,15 +1187,18 @@ local schema = {
   required = { "code" },
   additionalProperties = false,
   properties = {
-    code = {
+    {
+      name = "code",
       type = "string",
       description = "JavaScript with top-level await.",
     },
-    vars = {
+    {
+      name = "vars",
       type = "object",
       description = "JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\\b` or `\\(` in JS strings.",
     },
-    timeout = {
+    {
+      name = "timeout",
       type = "integer",
       description = "Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget.",
     },

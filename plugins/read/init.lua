@@ -564,17 +564,20 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "File path (absolute, relative, or ~/)",
         required = true,
         alias = "file_path",
       },
-      offset = {
+      {
+        name = "offset",
         type = "integer",
         description = "Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end.",
       },
-      limit = {
+      {
+        name = "limit",
         type = "integer",
         description = "Required for text. Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply.",
       },

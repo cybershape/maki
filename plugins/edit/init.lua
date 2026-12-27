@@ -287,30 +287,30 @@ maki.api.register_tool({
     type = "object",
     additionalProperties = false,
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      old_string = {
+      {
+        name = "old_string",
         type = "string",
         description = "Exact string to find (must match uniquely unless replace_all is true)",
         required = true,
         alias = "old",
         hint = SEVERAL_EDITS_HINT,
       },
-      new_string = {
+      {
+        name = "new_string",
         type = "string",
         description = "Replacement string",
         required = true,
         alias = "new",
         hint = SEVERAL_EDITS_HINT,
       },
-      replace_all = {
-        type = "boolean",
-        description = "Replace all occurrences (default false)",
-      },
+      { name = "replace_all", type = "boolean", description = "Replace all occurrences (default false)" },
     },
   },
 
@@ -369,33 +369,24 @@ register_tool_if(opts.multiedit, {
     type = "object",
     additionalProperties = false,
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      edits = {
+      {
+        name = "edits",
         type = "array",
         description = "Array of edit operations to apply sequentially",
         required = true,
         items = {
           type = "object",
           properties = {
-            old_string = {
-              type = "string",
-              description = "Exact string to find",
-              required = true,
-            },
-            new_string = {
-              type = "string",
-              description = "Replacement string",
-              required = true,
-            },
-            replace_all = {
-              type = "boolean",
-              description = "Replace all occurrences (default false)",
-            },
+            { name = "old_string", type = "string", description = "Exact string to find", required = true },
+            { name = "new_string", type = "string", description = "Replacement string", required = true },
+            { name = "replace_all", type = "boolean", description = "Replace all occurrences (default false)" },
           },
         },
       },
@@ -464,32 +455,22 @@ register_tool_if(opts.edit_lines, {
     type = "object",
     additionalProperties = false,
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      start = {
-        type = "integer",
-        description = "First line (1-indexed)",
-        required = true,
-      },
-      ["end"] = {
-        type = "integer",
-        description = "Last line, inclusive",
-        required = true,
-      },
-      expect = {
+      { name = "start", type = "integer", description = "First line (1-indexed)", required = true },
+      { name = "end", type = "integer", description = "Last line, inclusive", required = true },
+      {
+        name = "expect",
         type = "string",
         description = "Current text of line `start`, indentation optional",
         required = true,
       },
-      new_string = {
-        type = "string",
-        description = "Replacement text",
-        required = true,
-      },
+      { name = "new_string", type = "string", description = "Replacement text", required = true },
     },
   },
 
@@ -524,22 +505,20 @@ register_tool_if(opts.insert_lines, {
     type = "object",
     additionalProperties = false,
     properties = {
-      path = {
+      {
+        name = "path",
         type = "string",
         description = "Absolute path to the file",
         required = true,
         alias = "file_path",
       },
-      line = {
+      {
+        name = "line",
         type = "integer",
         description = "Line number to insert after (1-indexed). Use 0 to insert at the top.",
         required = true,
       },
-      new_string = {
-        type = "string",
-        description = "Text to insert",
-        required = true,
-      },
+      { name = "new_string", type = "string", description = "Text to insert", required = true },
     },
   },
 
