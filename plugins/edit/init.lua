@@ -285,6 +285,7 @@ maki.api.register_tool({
 
   schema = {
     type = "object",
+    additionalProperties = false,
     properties = {
       path = {
         type = "string",
@@ -366,6 +367,7 @@ register_tool_if(opts.multiedit, {
 
   schema = {
     type = "object",
+    additionalProperties = false,
     properties = {
       path = {
         type = "string",
@@ -460,6 +462,7 @@ register_tool_if(opts.edit_lines, {
 
   schema = {
     type = "object",
+    additionalProperties = false,
     properties = {
       path = {
         type = "string",
@@ -519,6 +522,7 @@ register_tool_if(opts.insert_lines, {
 
   schema = {
     type = "object",
+    additionalProperties = false,
     properties = {
       path = {
         type = "string",

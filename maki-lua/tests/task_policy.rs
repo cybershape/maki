@@ -544,21 +544,16 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
 }
 
 #[test]
-fn model_spec_ignored_when_allow_model_off() {
+fn model_spec_rejected_when_allow_model_off() {
     let (reg, _host) = load_task_host();
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["model"] = json!(FULL_MODEL_SPEC);
-    let out = exec_tool(&reg, TASK_TOOL, input).expect("task with model spec failed");
-    assert_eq!(out, PLAIN_TEXT);
-
-    let snap = probe(&reg);
-    let opts = snap["resolve_opts"]
-        .as_object()
-        .expect("resolve_opts missing");
-    assert!(
-        opts.get("spec").is_none_or(Value::is_null),
-        "spec should not be forwarded when allow_model is off"
-    );
+    let err = match entry.tool.parse(&input) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("model must be rejected when allow_model is off"),
+    };
+    assert!(err.contains(r#"Unknown keys: "model""#), "err: {err}");
 }
 
 fn answer_schema() -> Value {
@@ -877,9 +872,8 @@ fn a_session_that_fails_to_open_takes_no_slot() {
 }
 
 #[test]
-fn background_parameter_is_removed_and_always_runs_in_background() {
-    let (reg, mut host) = load_task_host();
-    let mut ui = host.take_ui_action_rx().unwrap();
+fn background_parameter_is_removed_and_rejected() {
+    let (reg, _host) = load_task_host();
     let entry = reg.get(TASK_TOOL).expect("task tool missing");
     assert!(
         entry.tool.schema()["properties"]
@@ -896,18 +890,15 @@ fn background_parameter_is_removed_and_always_runs_in_background() {
             .is_none()
     );
 
-    // Even if a caller passes `background = false`, it is stripped and the task
-    // still runs in the background.
-    let chat = Chat::live();
-    let (_trigger, run) = CancelToken::new();
+    // Closed schema rejects the removed `background` parameter instead of
+    // silently running in the background.
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["background"] = json!(false);
-    let call = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, input);
-    assert!(call.finish().backgrounded);
-    assert_eq!(
-        done_text(&next_task_done(&mut ui)),
-        (PLAIN_TEXT.to_owned(), false)
-    );
+    let err = match entry.tool.parse(&input) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("removed background parameter must be rejected"),
+    };
+    assert!(err.contains(r#"Unknown keys: "background""#), "err: {err}");
 }
 
 #[test]

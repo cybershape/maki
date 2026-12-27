@@ -12,12 +12,13 @@ use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
 use maki_agent::tools::registry::{RegisteredTool, ToolRegistry};
 use maki_agent::tools::schema::{
-    ParamSchema, TOOLCALL_REASON_FIELD, to_json_schema, try_from_json, validate,
+    ParamSchema, TOOLCALL_REASON_FIELD, strip_toolcall_reason, to_json_schema, try_from_json,
+    validate,
 };
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
-    ToolReach, is_tool_enabled, timeout_annotation,
+    PermissionScopes, TASK_TOOL_NAME, ToolAudience, ToolContext, ToolExecResult, ToolFilter,
+    ToolInvocation, ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, McpModuleInfo, SharedBuf,
@@ -437,11 +438,11 @@ impl Tool for LuaTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        // Read before `validate`, which drops every key the schema does not
-        // declare. A schema that declares the field itself keeps the value:
-        // that one belongs to the tool.
-        let reason = toolcall_reason(self.meta.schema, input);
-        let validated = validate(self.meta.schema, input.clone())?;
+        let mut input = input.clone();
+        let injected = self.meta.name.as_ref() != TASK_TOOL_NAME
+            && schema_lacks_toolcall_reason(self.meta.schema);
+        let reason = strip_toolcall_reason(injected, &mut input);
+        let validated = validate(self.meta.schema, input)?;
         let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
             Some(PermissionScopeKind::Field(field)) => {
                 let scope = validated.get(field.as_ref()).and_then(|v| v.as_str());
@@ -470,25 +471,15 @@ impl Tool for LuaTool {
     }
 }
 
-/// The model's one-line account of this call, when we asked for one.
-///
-/// A tool whose own schema already has [`TOOLCALL_REASON_FIELD`] is skipped:
-/// its value is an argument, and taking it would change what the handler sees.
-fn toolcall_reason(schema: &ParamSchema, input: &Value) -> Option<String> {
+/// Whether `schema` is an object schema that omits [`TOOLCALL_REASON_FIELD`],
+/// meaning any incoming value of that name was injected by the registry.
+fn schema_lacks_toolcall_reason(schema: &ParamSchema) -> bool {
     let ParamSchema::Object { properties, .. } = schema else {
-        return None;
+        return false;
     };
-    if properties
+    !properties
         .iter()
         .any(|(name, ..)| *name == TOOLCALL_REASON_FIELD)
-    {
-        return None;
-    }
-    let reason = input
-        .get(TOOLCALL_REASON_FIELD)
-        .and_then(Value::as_str)?
-        .trim();
-    (!reason.is_empty()).then(|| reason.to_owned())
 }
 
 enum PermissionState {
@@ -2545,6 +2536,65 @@ mod tests {
             inv.start_header().into_ready().text(),
             name,
             "a declared field is an argument, not a header"
+        );
+    }
+
+    #[test]
+    fn parse_strips_injected_reason_before_validation_errors() {
+        let schema = try_from_json(&serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "url": { "type": "string", "required": true } },
+        }))
+        .unwrap();
+        let mut tool = make_lua_tool(None);
+        tool.meta.schema = schema;
+
+        let err = match tool.parse(&serde_json::json!({
+            "bad_key": "value",
+            TOOLCALL_REASON_FIELD: CALL_REASON,
+        })) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("missing required url must fail"),
+        };
+        assert!(err.contains(r#"Unknown keys: "bad_key""#), "err: {err}");
+        assert!(
+            !err.contains(TOOLCALL_REASON_FIELD),
+            "injected reason must not be reported as unknown: {err}"
+        );
+
+        let ok = tool.parse(&serde_json::json!({
+            "url": "https://example.com",
+            TOOLCALL_REASON_FIELD: CALL_REASON,
+        }));
+        assert!(
+            ok.is_ok(),
+            "injected reason must be allowed on closed schema"
+        );
+    }
+
+    #[test]
+    fn parse_does_not_strip_reason_on_task_tool() {
+        let schema = try_from_json(&serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "prompt": { "type": "string", "required": true } },
+        }))
+        .unwrap();
+        let mut tool = make_lua_tool(None);
+        tool.meta.name = Arc::from(TASK_TOOL_NAME);
+        tool.meta.schema = schema;
+
+        let err = match tool.parse(&serde_json::json!({
+            "prompt": "hi",
+            TOOLCALL_REASON_FIELD: CALL_REASON,
+        })) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("unexpected toolcall_reason on task must fail"),
+        };
+        assert!(
+            err.contains(TOOLCALL_REASON_FIELD),
+            "task never gets injected reason, so it remains unknown: {err}"
         );
     }
 

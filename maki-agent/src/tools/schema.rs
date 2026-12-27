@@ -125,6 +125,7 @@ pub enum ParamSchema {
     },
     Object {
         properties: &'static [Property],
+        reject_unknown: bool,
         description: &'static str,
     },
     /// `{"type": "object"}` with no `properties`: any object, keys kept as
@@ -157,6 +158,7 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
         ParamSchema::Object {
             properties,
             description,
+            ..
         } => {
             let props: serde_json::Map<String, Value> = properties
                 .iter()
@@ -354,8 +356,10 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
             .collect::<Result<Vec<_>, _>>()?
             .into_boxed_slice(),
     );
+    let reject_unknown = v.get("additionalProperties") == Some(&Value::Bool(false));
     Ok(ParamSchema::Object {
         properties,
+        reject_unknown,
         description,
     })
 }
@@ -434,6 +438,9 @@ pub enum ToolInputErrorKind {
         got: String,
         suggested_variant: Option<&'static str>,
     },
+    UnknownKeys {
+        allowed: &'static [Property],
+    },
     InternalBug {
         detail: String,
     },
@@ -455,6 +462,19 @@ impl ToolInputError {
         siblings: &'static [Property],
     ) -> Self {
         Self::at(path, ToolInputErrorKind::Missing { expected, siblings })
+    }
+
+    fn unexpected_keys(
+        path: &JsonPath,
+        unknown: Vec<String>,
+        allowed: &'static [Property],
+    ) -> Self {
+        Self {
+            path: path.clone(),
+            kind: ToolInputErrorKind::UnknownKeys { allowed },
+            unknown,
+            hint: "",
+        }
     }
 }
 
@@ -516,6 +536,13 @@ impl Display for ToolInputError {
                 }
                 Ok(())
             }
+            ToolInputErrorKind::UnknownKeys { .. } => {
+                if self.unknown.len() == 1 {
+                    f.write_str("unexpected parameter.")
+                } else {
+                    f.write_str("unexpected parameters.")
+                }
+            }
             ToolInputErrorKind::InternalBug { detail } => {
                 write!(f, "internal validator bug: {detail}")
             }
@@ -531,6 +558,14 @@ impl Display for ToolInputError {
             let rest = self.unknown.len().saturating_sub(UNKNOWN_KEYS_MAX);
             if rest > 0 {
                 write!(f, " and {rest} more")?;
+            }
+        }
+        if let ToolInputErrorKind::UnknownKeys { allowed } = &self.kind {
+            let mut names = allowed.iter().map(|(name, ..)| *name);
+            if let Some(first) = names.next() {
+                write!(f, ". Allowed: {first}")?;
+                names.try_for_each(|name| write!(f, ", {name}"))?;
+                f.write_str(".")?;
             }
         }
         if !self.hint.is_empty() {
@@ -583,7 +618,11 @@ fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value
             ..
         } => validate_enum(variants, aliases, hint, value, path),
         ParamSchema::Array { items, .. } => validate_array(items, value, path),
-        ParamSchema::Object { properties, .. } => validate_object(properties, value, path),
+        ParamSchema::Object {
+            properties,
+            reject_unknown,
+            ..
+        } => validate_object(properties, *reject_unknown, value, path),
         ParamSchema::OpenObject { .. } => coerce_container(value, ParamKind::Object, path),
     }
 }
@@ -686,6 +725,7 @@ fn schema_type_name(schema: &ParamSchema) -> &'static str {
 
 fn validate_object(
     properties: &'static [Property],
+    reject_unknown: bool,
     value: Value,
     path: &mut JsonPath,
 ) -> Result<Value, ToolInputError> {
@@ -733,6 +773,11 @@ fn validate_object(
             }
             None => {}
         }
+    }
+    if reject_unknown && !map.is_empty() {
+        let mut unknown: Vec<String> = map.into_iter().map(|(key, _)| key).collect();
+        unknown.sort();
+        return Err(ToolInputError::unexpected_keys(path, unknown, properties));
     }
     for (extra_key, _) in map {
         warn!(path = %path, key = %extra_key, "dropped unknown tool parameter");
@@ -1231,6 +1276,7 @@ mod tests {
             ("new_string", &STR_PRIM, true, &[], ""),
             ("replace_all", &BOOL_PRIM, false, &[], ""),
         ],
+        reject_unknown: false,
         description: "",
     };
 
@@ -1245,6 +1291,7 @@ mod tests {
             ("path", &STR_PRIM, true, &[], ""),
             ("edits", &EDITS_ARRAY, true, &[], ""),
         ],
+        reject_unknown: false,
         description: "",
     };
 
@@ -1265,6 +1312,7 @@ mod tests {
     fn to_json_schema_omits_required_when_empty() {
         const ALL_OPTIONAL: ParamSchema = ParamSchema::Object {
             properties: &[("hint", &STR_PRIM, false, &[], "")],
+            reject_unknown: false,
             description: "",
         };
         let v = to_json_schema(&ALL_OPTIONAL);
@@ -1542,6 +1590,7 @@ mod tests {
                 ("name", &STR_PRIM, true, &[], ""),
                 ("hint", &STR_PRIM, false, &[], ""),
             ],
+            reject_unknown: false,
             description: "",
         };
         let out = validate(&SCHEMA, json!({"name": "x", "hint": null})).unwrap();
@@ -1563,10 +1612,48 @@ mod tests {
     fn extra_keys_dropped() {
         const SCHEMA: ParamSchema = ParamSchema::Object {
             properties: &[("name", &STR_PRIM, true, &[], "")],
+            reject_unknown: false,
             description: "",
         };
         let out = validate(&SCHEMA, json!({"name": "x", "extra": 42})).unwrap();
         assert!(out.get("extra").is_none());
+    }
+
+    #[test]
+    fn closed_schema_rejects_unknown_keys_and_lists_allowed() {
+        let schema = try_from_json(&json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {
+                "code": { "type": "string" },
+                "vars": { "type": "object" },
+            },
+        }))
+        .unwrap();
+        let err = validate(schema, json!({"code": "1", "zeta": true, "alpha": 2})).unwrap_err();
+        assert!(matches!(err.kind, ToolInputErrorKind::UnknownKeys { .. }));
+        assert_eq!(
+            err.to_string(),
+            r#"invalid tool input: unexpected parameters. Unknown keys: "alpha", "zeta". Allowed: code, vars."#
+        );
+    }
+
+    #[test]
+    fn closed_schema_accepts_aliases_and_empty_object() {
+        let schema = try_from_json(&json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "alias": "file_path" },
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            validate(schema, json!({"file_path": "/a"})).unwrap(),
+            json!({"path": "/a"})
+        );
+        assert_eq!(validate(schema, json!({})).unwrap(), json!({}));
     }
 
     #[test_case(ParamKind::String,  json!("hello"), json!(42)    ; "string_accepts_string_rejects_int")]
@@ -1594,6 +1681,7 @@ mod tests {
                 ("name", &STR_PRIM, true, &[], ""),
                 ("count", &INT_PRIM, false, &[], ""),
             ],
+            reject_unknown: false,
             description: "",
         };
         let json_schema = to_json_schema(&SCHEMA);
@@ -1812,6 +1900,7 @@ mod tests {
             ("path", &STR_PRIM, true, &["file_path"], ""),
             ("content", &STR_PRIM, true, &[], ""),
         ],
+        reject_unknown: false,
         description: "",
     };
 

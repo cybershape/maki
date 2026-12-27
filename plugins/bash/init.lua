@@ -790,6 +790,7 @@ maki.api.register_tool({
   description = description,
   schema = {
     type = "object",
+    additionalProperties = false,
     properties = {
       command = { type = "string", description = "The bash command to execute", required = true },
       timeout = {
