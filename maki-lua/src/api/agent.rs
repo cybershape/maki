@@ -16,7 +16,7 @@ use maki_agent::prompt::{PromptId, ResolvedPrompts};
 use maki_agent::template::Vars;
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
-use maki_agent::tools::schema::sanitize_tool_input_schema;
+use maki_agent::tools::schema::{normalize_properties, sanitize_tool_input_schema};
 use maki_agent::tools::{
     Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, HookStage, LocalTool,
     LocalTools, READ_TOOL_NAME, RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive,
@@ -1409,6 +1409,8 @@ async fn session(
                     .map_err(|_| format!("local_tools.{name}: 'description' is required"))
             );
             let input_schema = lua_to_json(&lua, &spec.get::<LuaValue>("input_schema")?)?;
+            let input_schema = normalize_properties(input_schema)
+                .map_err(|e| mlua::Error::runtime(format!("local_tools.{name}: {e}")))?;
             let sanitized_schema = sanitize_tool_input_schema(input_schema);
             let handler = try_pair!(
                 spec.get::<Function>("handler")

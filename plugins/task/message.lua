@@ -98,16 +98,17 @@ maki.api.register_tool({
     required = { "message" },
     additionalProperties = false,
     properties = {
-      id = { type = "string", description = ID_DESCRIPTION, needs_background = "required" },
-      message = { type = "string", description = MESSAGE_DESCRIPTION },
-      interrupt = {
+      { name = "id", type = "string", description = ID_DESCRIPTION, needs_background = "required" },
+      { name = "message", type = "string", description = MESSAGE_DESCRIPTION },
+      {
+        name = "interrupt",
         type = "boolean",
         description = INTERRUPT_DESCRIPTION,
         needs_background = true,
       },
       -- Declared here so the host does not lift it into the header on its
       -- own: the recipient must stay visible even with a reason.
-      toolcall_reason = { type = "string", description = REASON_DESCRIPTION },
+      { name = "toolcall_reason", type = "string", description = REASON_DESCRIPTION },
     },
   },
   header = function(input)

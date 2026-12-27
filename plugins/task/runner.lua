@@ -43,30 +43,25 @@ local schema = {
   required = { "name", "description", "prompt" },
   additionalProperties = false,
   properties = {
-    name = {
+    {
+      name = "name",
       type = "string",
       description = "Unique active codename, 3-8 letters (e.g. Forge or Nyx). Avoid role labels.",
     },
-    description = {
-      type = "string",
-      description = "Task title (3-5 words)",
-    },
-    prompt = {
-      type = "string",
-      description = "Instructions and context",
-    },
-    subagent_type = {
-      type = "string",
-      description = '"research" (default) or "general"',
-    },
-    thinking = {
+    { name = "description", type = "string", description = "Task title (3-5 words)" },
+    { name = "prompt", type = "string", description = "Instructions and context" },
+    { name = "subagent_type", type = "string", description = '"research" (default) or "general"' },
+    {
+      name = "thinking",
       description = "off|adaptive|minimal|low|medium|high|xhigh|max or integer budget. Inherits and never exceeds parent.",
     },
-    output_schema = {
+    {
+      name = "output_schema",
       type = "object",
       description = "JSON Schema for the final result, returned as a validated JSON string.",
     },
-    after = {
+    {
+      name = "after",
       type = "array",
       items = { type = "string" },
       description = "Prerequisite codenames, including tasks launched in the same turn. A failed or stopped prerequisite prevents execution.",
@@ -77,12 +72,12 @@ local schema = {
 -- Only advertise `model` when the plugin opts in: it costs tokens in every
 -- task schema, and an off-by-default flag keeps the common path lean.
 if opts.allow_model then
-  schema.properties.model = {
+  table.insert(schema.properties, {
+    name = "model",
     type = "string",
     description = "Override the combo default with a model spec or partial name. Ask the user if several models match.",
-  }
+  })
 end
-
 Runner.schema = schema
 
 local slots = maki.async.semaphore(opts.max_concurrent)

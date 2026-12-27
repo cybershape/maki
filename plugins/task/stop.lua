@@ -58,7 +58,7 @@ maki.api.register_tool({
     type = "object",
     required = { "id" },
     properties = {
-      id = { type = "string", description = ID_DESCRIPTION },
+      { name = "id", type = "string", description = ID_DESCRIPTION },
     },
   },
   header = function(input)
