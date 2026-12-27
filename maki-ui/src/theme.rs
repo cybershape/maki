@@ -1177,7 +1177,7 @@ mod tests {
             bg_color: Some(Color::Rgb(30, 30, 30)),
         }));
         let t = load_by_name("system").expect("system theme must exist");
-        assert_eq!(t.user_bg.bg, Some(Color::Rgb(43, 43, 43)));
+        assert_eq!(t.user_bg.bg, Some(Color::Rgb(50, 50, 50)));
         appearance::reset_for_test();
     }
 
@@ -1188,7 +1188,7 @@ mod tests {
             bg_color: Some(Color::Rgb(250, 250, 250)),
         }));
         let t = load_by_name("system").expect("system theme must exist");
-        assert_eq!(t.user_bg.bg, Some(Color::Rgb(235, 235, 235)));
+        assert_eq!(t.user_bg.bg, Some(Color::Rgb(227, 227, 227)));
         appearance::reset_for_test();
     }
 

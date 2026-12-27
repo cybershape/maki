@@ -346,7 +346,7 @@ pub fn user_style() -> RoleStyle {
         marker: USER_MARKER,
         marker_style: theme::current().user,
         label: "",
-        text_style: theme::current().user_text,
+        text_style: theme::current().user_text.add_modifier(Modifier::BOLD),
         use_markdown: false,
     }
 }
@@ -1400,6 +1400,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -1632,6 +1633,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -1734,6 +1736,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -1781,6 +1784,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -2109,6 +2113,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -2217,6 +2222,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -2334,6 +2340,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         };
         assert!(
             search_text_for(&msg).contains("llm_output_here"),
@@ -2374,6 +2381,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         };
         assert!(
             search_text_for(&msg).contains("body_fallback"),
@@ -2411,6 +2419,7 @@ mod tests {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         };
         assert!(
             search_text_for(&msg).contains(LIVE_TEXT),

@@ -216,7 +216,11 @@ impl App {
             return;
         };
 
-        let result = self.chats[chat_idx].handle_event(event);
+        let result = if chat_idx == MAIN_CHAT {
+            self.chats[chat_idx].handle_event_with_start(event, self.turn_started_at)
+        } else {
+            self.chats[chat_idx].handle_event(event)
+        };
 
         if is_plugin_task {
             self.end_plugin_prompt(chat_idx, result);

@@ -32,7 +32,7 @@ pub(crate) fn format_message_timestamp_with_now(
         return String::new();
     };
     let zoned = ts.to_zoned(tz.clone());
-    let time_fmt = hm(format);
+    let time_fmt = hms(format);
     if zoned.date() == now.date() {
         zoned.strftime(time_fmt).to_string()
     } else {
@@ -159,18 +159,18 @@ mod tests {
         let today_ts = 1_794_824_100_000_u64;
         let today_24 =
             super::format_message_timestamp_with_now(today_ts, ClockFormat::Hour24, &now, &tz);
-        assert_eq!(today_24, "10:15");
+        assert_eq!(today_24, "10:15:00");
         let today_12 =
             super::format_message_timestamp_with_now(today_ts, ClockFormat::Hour12, &now, &tz);
-        assert_eq!(today_12, "10:15 AM");
+        assert_eq!(today_12, "10:15:00 AM");
 
         // Past day: 2026-11-15 16:45:00 UTC
         let past_ts = 1_794_761_100_000_u64;
         let past_24 =
             super::format_message_timestamp_with_now(past_ts, ClockFormat::Hour24, &now, &tz);
-        assert_eq!(past_24, "2026-11-15 16:45");
+        assert_eq!(past_24, "2026-11-15 16:45:00");
         let past_12 =
             super::format_message_timestamp_with_now(past_ts, ClockFormat::Hour12, &now, &tz);
-        assert_eq!(past_12, "2026-11-15 4:45 PM");
+        assert_eq!(past_12, "2026-11-15 4:45:00 PM");
     }
 }

@@ -27,9 +27,9 @@ use maki_agent::tools::schema::TOOLCALL_REASON_FIELD;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
-    AgentEvent, BufferSnapshot, ClosedScope, DisplayItem, SessionControl, SharedBuf, SpineState,
-    SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent, TurnTiming,
-    display_order, observation_detail, tool_retry_prompt,
+    AgentEvent, BufferSnapshot, ClosedScope, DisplayItem, DoneReason, SessionControl, SharedBuf,
+    SpineState, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+    TurnTiming, display_order, observation_detail, tool_retry_prompt,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
@@ -226,6 +226,14 @@ impl Chat {
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) -> ChatEventResult {
+        self.handle_event_with_start(event, None)
+    }
+
+    pub(crate) fn handle_event_with_start(
+        &mut self,
+        event: AgentEvent,
+        started_at: Option<Instant>,
+    ) -> ChatEventResult {
         match event {
             AgentEvent::ThinkingDelta { text } => {
                 self.messages_panel.clear_prompt_progress();
@@ -288,7 +296,7 @@ impl Chat {
                 for block in turn.message.content {
                     if let ContentBlock::Image { source } = block {
                         self.messages_panel.flush();
-                        self.messages_panel.push(DisplayMessage::with_images(
+                        self.messages_panel.push_reply(DisplayMessage::with_images(
                             DisplayRole::Assistant,
                             String::new(),
                             vec![source],
@@ -344,16 +352,12 @@ impl Chat {
             }
             // Parts belong to `/tasks`, which the App keeps, never to a transcript.
             AgentEvent::ToolParts { .. } => {}
-            AgentEvent::Done { .. } => {
-                self.messages_panel.flush();
-                let usage = self.pending_turn_stats.usage;
-                self.push_turn_stats_line(&usage);
+            AgentEvent::Done { reason, .. } => {
+                self.finish_turn(reason == DoneReason::EndTurn, started_at);
                 return ChatEventResult::Done;
             }
             AgentEvent::Error { message, .. } => {
-                self.messages_panel.flush();
-                let usage = self.pending_turn_stats.usage;
-                self.push_turn_stats_line(&usage);
+                self.finish_turn(false, started_at);
                 return ChatEventResult::Error(message);
             }
             AgentEvent::Steered { kind, text } => {
@@ -597,14 +601,18 @@ impl Chat {
         self.messages_panel.stream_reset();
     }
 
-    fn push_turn_stats_line(&mut self, usage: &TokenUsage) {
-        let mut timing = self.pending_turn_stats.timing();
-        if let Some(compact_ms) = self.messages_panel.current_turn_thinking_ms() {
-            timing.thinking_ms = compact_ms.max(timing.thinking_ms);
-        }
-        if let Some(line) = turn_stats_line(usage, timing) {
+    fn finish_turn(&mut self, completed: bool, started_at: Option<Instant>) {
+        self.messages_panel.flush();
+        let now = Timestamp::now().as_millisecond() as u64;
+        let marked = self
+            .messages_panel
+            .finish_reply(completed.then_some(now), started_at.map(|t| t.elapsed()));
+        if let Some(line) = self
+            .pending_turn_stats
+            .format_line(self.messages_panel.current_turn_thinking_ms())
+        {
             let mut msg = DisplayMessage::new(DisplayRole::Notice, line);
-            msg.created_at = Some(Timestamp::now().as_millisecond() as u64);
+            msg.created_at = (!marked).then_some(now);
             self.messages_panel.push(msg);
         }
         self.reset_turn_stats();
@@ -957,7 +965,9 @@ pub fn history_to_display(
             g.seal();
         }
     };
-    for item in display_order(messages) {
+    let mut prompt_at = None;
+    let mut items = display_order(messages).into_iter().peekable();
+    while let Some(item) = items.next() {
         let msg = match item {
             DisplayItem::Message(msg) => msg,
             DisplayItem::ObservationLine { index, text } => {
@@ -994,11 +1004,13 @@ pub fn history_to_display(
                         text.unwrap_or_default(),
                         images,
                     );
+                    prompt_at = msg.created_at;
                     dmsg.created_at = msg.created_at;
                     display.push(dmsg);
                 }
             }
             Role::Assistant => {
+                let first = display.len();
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
@@ -1261,10 +1273,26 @@ pub fn history_to_display(
                                 detail_expanded: false,
                                 task_end: None,
                                 created_at: None,
+                                turn_elapsed: None,
                             });
                         }
                         _ => {}
                     }
+                }
+                let continued = matches!(items.peek(), Some(DisplayItem::Message(next))
+                    if next.display_text.as_deref() == Some("") || next.role == Role::Assistant);
+                if let Some(end) = msg.created_at
+                    && !msg.has_tool_calls()
+                    && !continued
+                    && let Some(reply) = display[first..]
+                        .iter_mut()
+                        .find(|m| matches!(m.role, DisplayRole::Assistant))
+                {
+                    reply.created_at = Some(end);
+                    reply.turn_elapsed = prompt_at
+                        .take()
+                        .and_then(|start| end.checked_sub(start))
+                        .map(Duration::from_millis);
                 }
             }
         }
@@ -1524,10 +1552,11 @@ mod tests {
         assert!(turn_stats_line(&TokenUsage::default(), TurnTiming::default()).is_none());
     }
 
-    #[test]
-    fn user_turn_stats_line_shown_once_when_run_finishes() {
-        use maki_agent::DoneReason;
-
+    #[test_case(DoneReason::EndTurn, true ; "completed")]
+    #[test_case(DoneReason::Cancelled, false ; "cancelled")]
+    #[test_case(DoneReason::MaxTokens, false ; "truncated")]
+    #[test_case(DoneReason::MaxTurns, false ; "turn_limit")]
+    fn user_turn_stats_line_shown_once_when_run_finishes(reason: DoneReason, completed: bool) {
         let mut chat = chat();
         let round = |elapsed_ms, input, output| {
             AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
@@ -1547,7 +1576,12 @@ mod tests {
                 },
             }))
         };
+        chat.show_user_message(USER_TEXT, Vec::new());
+        text_delta(&mut chat, "checking");
         chat.handle_event(round(5_000, 100, 50));
+        chat.handle_event(tool_start(TASK_ID, "edit"));
+        chat.handle_event(tool_done(TASK_ID, "edit", edit_output("lib.rs")));
+        text_delta(&mut chat, REPLY_TEXT);
         chat.handle_event(round(4_000, 200, 75));
         assert!(notice_lines(&chat).is_empty());
         chat.handle_event(AgentEvent::Done {
@@ -1559,7 +1593,7 @@ mod tests {
             context_size: 0,
             context_window: 0,
             num_turns: 2,
-            reason: DoneReason::EndTurn,
+            reason,
         });
         let notices = notice_lines(&chat);
         assert_eq!(notices.len(), 1);
@@ -1567,8 +1601,18 @@ mod tests {
             notices[0],
             "◷ 9.0s / 0.2s · ↑ 300 ↓ 125 · » 14 t/s · t₁ 1.0s · ⛁ 0%"
         );
-        let last_msg = chat.message_at(chat.message_count() - 1).unwrap();
-        assert!(last_msg.created_at.is_some());
+        let replies: Vec<_> = chat
+            .messages()
+            .iter()
+            .filter(|m| matches!(m.role, DisplayRole::Assistant))
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].created_at.is_none());
+        assert_eq!(replies[1].created_at.is_some(), completed);
+        assert_eq!(
+            chat.messages().last().unwrap().created_at.is_some(),
+            !completed
+        );
     }
 
     #[test]
@@ -1910,6 +1954,10 @@ mod tests {
         assert_eq!(message.text, IMAGE_PLACEHOLDER);
         assert_eq!(message.images.len(), 1);
         assert_eq!(&*message.images[0].data, IMAGE_DATA);
+        assert!(chat.messages().iter().all(|m| m.created_at.is_none()));
+        chat.finish_turn(true, None);
+        assert!(chat.messages()[0].created_at.is_some());
+        assert!(chat.messages()[1..].iter().all(|m| m.created_at.is_none()));
     }
 
     fn tool_start(id: &str, tool: &str) -> AgentEvent {
@@ -2178,6 +2226,48 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test_case(false ; "expanded")]
+    #[test_case(true ; "compact")]
+    fn restored_turn_marks_only_the_reply_after_tools(compact: bool) {
+        const ELAPSED_MS: u64 = 84_000;
+        let mut prompt = Message::user(USER_TEXT.into());
+        prompt.created_at = Some(SAID_AT_MS);
+        let mut history = vec![prompt];
+        let mut tools = tool_use_pair("edit", serde_json::json!({}), "ok", false);
+        tools[0].created_at = Some(SAID_AT_MS);
+        tools[0].content.push(ContentBlock::Text {
+            text: "checking".into(),
+        });
+        history.extend(tools);
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: REPLY_TEXT.into(),
+                },
+                ContentBlock::Image { source: image() },
+            ]
+            .into(),
+            created_at: Some(SAID_AT_MS + ELAPSED_MS),
+            ..Default::default()
+        });
+        let display = history_to_display(
+            &history,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            compact,
+            ClockFormat::Hour24,
+        );
+        let marked: Vec<_> = display.iter().filter(|m| m.created_at.is_some()).collect();
+        assert_eq!(marked.len(), 2);
+        assert_eq!(marked[0].text, USER_TEXT);
+        assert_eq!(marked[1].text, REPLY_TEXT);
+        assert_eq!(
+            marked[1].turn_elapsed,
+            Some(Duration::from_millis(ELAPSED_MS))
+        );
     }
 
     #[test]
@@ -3104,6 +3194,7 @@ mod tests {
 
         chat.handle_event(ending);
 
+        assert!(chat.messages().iter().all(|m| m.created_at.is_none()));
         assert!(chat.streaming_text_is_empty());
         assert_eq!(
             message_rows(&chat),

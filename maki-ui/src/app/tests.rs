@@ -3671,10 +3671,9 @@ const PREVIEW_PROMPT: &str =
 const PREVIEW_RAW: &str = "say **hi** to *you* and `snippet`";
 const PREVIEW_DRAWN: &str = "say hi to you and snippet";
 
-/// The style of the first cell of {needle} on the screen.
-fn style_of(buffer: &Buffer, needle: &str) -> Style {
+fn text_position(buffer: &Buffer, needle: &str) -> (u16, u16) {
     let area = buffer.area;
-    let (col, row) = (0..area.height)
+    (0..area.height)
         .find_map(|row| {
             let line: String = (0..area.width)
                 .map(|col| buffer[(col, row)].symbol())
@@ -3682,8 +3681,12 @@ fn style_of(buffer: &Buffer, needle: &str) -> Style {
             let at = line.find(needle)?;
             Some((line[..at].chars().count() as u16, row))
         })
-        .unwrap_or_else(|| panic!("{needle:?} is not on the screen"));
-    buffer[(col, row)].style()
+        .unwrap_or_else(|| panic!("{needle:?} is not on the screen"))
+}
+
+/// The style of the first cell of {needle} on the screen.
+fn style_of(buffer: &Buffer, needle: &str) -> Style {
+    buffer[text_position(buffer, needle)].style()
 }
 
 /// Bold, italic, a heading, a code span and fenced code, all from one Lua
@@ -11679,12 +11682,7 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
-    let start = buffer
-        .content()
-        .iter()
-        .position(|cell| cell.symbol() == &PREVIOUS_ANSWER[..1])
-        .unwrap();
-    let (col, row) = buffer.pos_of(start);
+    let (col, row) = text_position(buffer, PREVIOUS_ANSWER);
     let end_col = col + PREVIOUS_ANSWER.len() as u16 - 1;
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
@@ -15406,9 +15404,20 @@ fn status_bar_shows_elapsed_timer_during_streaming() {
         "expected [BUILD] 00: in bottom row, got: {bottom}"
     );
 
+    let elapsed = Duration::from_secs(84);
+    app.turn_started_at = Some(Instant::now() - elapsed);
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: "finished".into(),
+    }));
     app.update(agent_msg(done()));
     assert_eq!(app.status, Status::Idle);
     assert!(app.turn_started_at.is_none());
+    let reply = app.chats[MAIN_CHAT].messages().last().unwrap();
+    assert!(
+        reply
+            .turn_elapsed
+            .is_some_and(|duration| duration >= elapsed)
+    );
 
     let (_, buf) = draw_to_buffer(&mut app);
     let bottom = bottom_row_text(&buf);

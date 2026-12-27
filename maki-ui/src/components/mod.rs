@@ -476,6 +476,7 @@ pub struct DisplayMessage {
     pub task_end: Option<BackgroundOutcome>,
     /// Wall clock (epoch ms) when the message was created.
     pub created_at: Option<u64>,
+    pub turn_elapsed: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +552,7 @@ impl DisplayMessage {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 
@@ -590,6 +592,7 @@ impl DisplayMessage {
             detail_expanded: false,
             task_end: None,
             created_at: None,
+            turn_elapsed: None,
         }
     }
 

@@ -111,8 +111,14 @@ pub(super) struct SvgPreview {
     pub row: Option<u16>,
 }
 
+pub(super) struct TurnDivider {
+    pub msg_index: usize,
+    pub line: Line<'static>,
+}
+
 #[derive(Default)]
 pub(super) struct Segment {
+    pub divider: Option<Box<TurnDivider>>,
     lines: Vec<Line<'static>>,
     live_lines: Option<Arc<Vec<Line<'static>>>>,
     pub images: Vec<InlineImage>,

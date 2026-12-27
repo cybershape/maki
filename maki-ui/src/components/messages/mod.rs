@@ -12,7 +12,7 @@ pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;
 use self::scroll::Layout;
-use self::segment::{Segment, SegmentCache, SegmentFrame, SvgPreview, body_width};
+use self::segment::{Segment, SegmentCache, SegmentFrame, SvgPreview, TurnDivider, body_width};
 use self::timeline::Timeline;
 
 use super::compact_detail::CompactTarget;
@@ -31,6 +31,7 @@ use super::{
     code_view::SectionFlags, tool_group,
 };
 use crate::animation::spinner_str;
+use crate::clock::format_message_timestamp;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -82,6 +83,10 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
+const DIVIDER_ACCENT: &str = "━━━━";
+const DIVIDER_TAIL: &str = " ──";
+const DIVIDER_SEPARATOR: &str = " · ";
+const DIVIDER_DIM: f32 = 0.72;
 pub(crate) const SCROLL_TO_BOTTOM_CHAR: &str = "▼";
 /// What a plugin repeats in a dim span to make a row reach the right edge.
 const FILL_CHARS: [char; 2] = [' ', '─'];
@@ -112,6 +117,7 @@ pub struct MessagesPanel {
     open_scope: OnceCell<Option<usize>>,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
+    pending_reply: Option<usize>,
     started_at: Instant,
     scroll: ScrollPos,
     auto_scroll: bool,
@@ -186,6 +192,7 @@ impl MessagesPanel {
                 thinking.label_style(),
                 ms,
             ),
+            pending_reply: None,
             streaming_text: StreamingContent::new(
                 assistant.label,
                 assistant.text_style,
@@ -334,6 +341,7 @@ impl MessagesPanel {
         self.in_progress.take();
         self.open_scope.take();
         self.messages = msgs;
+        self.pending_reply = None;
         self.cache.clear();
         self.cache.discard_svgs();
         self.visible_images.clear();
@@ -1405,6 +1413,7 @@ impl MessagesPanel {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        self.pending_reply = None;
         self.in_progress.take();
         let affected_ids: Vec<String> = self
             .messages
@@ -1604,7 +1613,6 @@ impl MessagesPanel {
         self.messages.last().is_some_and(|m| m.plan_path.is_some())
     }
 
-    #[cfg(test)]
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
         self.messages.last().map(|m| &m.role)
     }
@@ -1649,10 +1657,58 @@ impl MessagesPanel {
         if !self.streaming_text.is_empty() {
             let text = self.streaming_text.take_all();
             if !text.trim().is_empty() {
-                self.messages
-                    .push(DisplayMessage::new(DisplayRole::Assistant, text));
+                self.push_reply(DisplayMessage::new(DisplayRole::Assistant, text));
             }
         }
+    }
+
+    pub(crate) fn push_reply(&mut self, msg: DisplayMessage) {
+        if msg.images.is_empty()
+            || self.pending_reply.is_none()
+            || !matches!(self.last_message_role(), Some(DisplayRole::Assistant))
+        {
+            self.pending_reply = Some(self.messages.len());
+        }
+        self.messages.push(msg);
+    }
+
+    pub(crate) fn finish_reply(
+        &mut self,
+        finished_at: Option<u64>,
+        elapsed: Option<Duration>,
+    ) -> bool {
+        let (Some(index), Some(now)) = (self.pending_reply.take(), finished_at) else {
+            return false;
+        };
+        let Some([msg, tail @ ..]) = self.messages.get_mut(index..) else {
+            return false;
+        };
+        if !matches!(msg.role, DisplayRole::Assistant)
+            || !tail.iter().all(|m| match m.role {
+                DisplayRole::Assistant => !m.images.is_empty(),
+                DisplayRole::Notice | DisplayRole::PluginItem(_) => true,
+                _ => false,
+            })
+        {
+            return false;
+        }
+        msg.created_at = Some(now);
+        msg.turn_elapsed = elapsed;
+        if index < self.cache.msg_count()
+            && let Some(seg) = self.cache.find_by_msg_index(index)
+        {
+            if let Some(spacer) = seg.checked_sub(1).and_then(|i| self.cache.get_mut(i)) {
+                spacer.divider = turn_divider(
+                    index,
+                    msg,
+                    self.clock_format,
+                    spacer.inner_width(self.viewport_width),
+                );
+            } else {
+                self.cache.clear();
+            }
+        }
+        true
     }
 
     pub fn flush(&mut self) {
@@ -2184,15 +2240,21 @@ impl MessagesPanel {
                 continue;
             }
             let highlight = self.highlight_segment == Some(i);
-            let style = if seg.is_user
-                || seg.msg_index.is_some_and(|idx| {
-                    self.messages
-                        .get(idx)
-                        .is_some_and(|m| matches!(&m.role, DisplayRole::User))
-                }) {
+            let style = if seg.is_user {
                 Some(theme::current().user_bg)
             } else if seg.tool_id.is_some() {
                 Some(theme::current().tool_bg)
+            } else if let Some(index) = seg.msg_index
+                && let Some([msg, next, ..]) = self.messages.get(index..)
+                && matches!(msg.role, DisplayRole::Assistant)
+                && msg.created_at.is_none()
+                && msg.plan_path.is_none()
+                && matches!(
+                    next.role,
+                    DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) | DisplayRole::ScopeDivider(_)
+                )
+            {
+                Some(Style::default().add_modifier(Modifier::DIM))
             } else {
                 None
             };
@@ -3245,7 +3307,13 @@ impl MessagesPanel {
                     self.mermaid_theme,
                     msg_width,
                 );
-                self.cache.push_spacer_if_needed(seg_frame);
+                if let Some(divider) = turn_divider(i, msg, self.clock_format, msg_width) {
+                    let mut spacer = Segment::framed_spacer(seg_frame);
+                    spacer.divider = Some(divider);
+                    self.cache.push(spacer);
+                } else {
+                    self.cache.push_spacer_if_needed(seg_frame);
+                }
                 seg.set_lines(view.lines);
                 seg.is_user = matches!(msg.role, DisplayRole::User);
                 seg.gutter = view.gutter;
@@ -3341,6 +3409,16 @@ impl MessagesPanel {
             return;
         };
         seg.stale = false;
+        if let Some(divider) = &seg.divider {
+            let i = divider.msg_index;
+            seg.divider = turn_divider(
+                i,
+                &self.messages[i],
+                self.clock_format,
+                seg.inner_width(width),
+            );
+            return;
+        }
         let Some(id) = seg.tool_id.as_deref() else {
             self.reflow_text_segment(seg_idx, width);
             return;
@@ -3750,22 +3828,70 @@ fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item 
     })
 }
 
+fn message_timestamp(msg: &DisplayMessage, format: ClockFormat) -> Option<String> {
+    msg.timestamp.clone().or_else(|| {
+        msg.created_at
+            .map(|ms| format_message_timestamp(ms, format))
+    })
+}
+
+fn turn_divider(
+    index: usize,
+    msg: &DisplayMessage,
+    format: ClockFormat,
+    width: u16,
+) -> Option<Box<TurnDivider>> {
+    let accent = match msg.role {
+        DisplayRole::User => theme::current().user,
+        DisplayRole::Assistant => theme::current().assistant_prefix,
+        _ => return None,
+    };
+    let timestamp = message_timestamp(msg, format)?;
+    let rule = theme::dim_style(accent, DIVIDER_DIM);
+    let mut remaining = width;
+    let mut suffix = Vec::new();
+    let clock_width = timestamp.cell_width() + DIVIDER_TAIL.cell_width() + 1;
+    if !timestamp.is_empty() && clock_width < width {
+        remaining -= clock_width;
+        if let Some(elapsed) = msg.turn_elapsed {
+            let duration = tool_group::format_group_duration(elapsed);
+            let cols = duration.cell_width() + DIVIDER_SEPARATOR.cell_width();
+            if cols + DIVIDER_ACCENT.cell_width() <= remaining {
+                remaining -= cols;
+                suffix.push(Span::styled(duration, theme::current().timestamp));
+                suffix.push(Span::styled(DIVIDER_SEPARATOR, rule));
+            }
+        }
+        suffix.push(Span::styled(timestamp, accent));
+        suffix.push(Span::styled(DIVIDER_TAIL, rule));
+    }
+    let (head, _, used) = split_first_row(DIVIDER_ACCENT, remaining);
+    let mut line = Line::from(vec![
+        Span::styled(head, accent),
+        Span::styled("─".repeat(usize::from(remaining - used)), rule),
+    ]);
+    if !suffix.is_empty() {
+        line.push_span(" ");
+        line.spans.extend(suffix);
+    }
+    Some(Box::new(TurnDivider {
+        msg_index: index,
+        line,
+    }))
+}
+
 /// Builds lines for a message, right-aligning the timestamp on the first line.
 fn build_timestamped_message_lines(
     text: &str,
-    timestamp: Option<&str>,
+    timestamp: String,
     body: u16,
-    text_style: ratatui::style::Style,
-    label_style: ratatui::style::Style,
+    text_style: Style,
+    label_style: Style,
 ) -> Vec<Line<'static>> {
     let text = text.trim_start_matches('\n').trim_end();
-    let Some(ts) = timestamp.filter(|t| !t.is_empty()) else {
-        return plain_lines(text, "", text_style, label_style);
-    };
-
-    let timestamp = Span::styled(ts.to_owned(), theme::current().timestamp);
+    let timestamp = Span::styled(timestamp, theme::current().timestamp);
     let text_width = usize::from(body).saturating_sub(timestamp.width());
-    if text_width <= 2 {
+    if text_width <= 2 || timestamp.content.is_empty() {
         return plain_lines(text, "", text_style, label_style);
     }
 
@@ -3806,10 +3932,6 @@ fn build_message_lines(
     } else {
         &msg.text
     };
-    let ts_str = msg.timestamp.clone().or_else(|| {
-        msg.created_at
-            .map(|ms| crate::clock::format_message_timestamp(ms, clock_format))
-    });
     let mut lines = if style.use_markdown {
         text_to_lines(
             text,
@@ -3819,10 +3941,12 @@ fn build_message_lines(
             body,
             None,
         )
-    } else if ts_str.is_some() {
+    } else if matches!(msg.role, DisplayRole::Notice)
+        && let Some(timestamp) = message_timestamp(msg, clock_format)
+    {
         build_timestamped_message_lines(
             text,
-            ts_str.as_deref(),
+            timestamp,
             body,
             style.text_style,
             style.label_style(),

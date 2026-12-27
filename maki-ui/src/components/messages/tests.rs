@@ -1342,118 +1342,134 @@ fn user_message_renders_with_user_bg_and_chevron() {
     assert_ne!(assistant_cell.style().bg, user_bg);
 }
 
-#[test]
-fn user_message_renders_timestamp_for_today() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let now_ms = jiff::Timestamp::now().as_millisecond() as u64;
-    let mut msg = DisplayMessage::new(DisplayRole::User, "my query".into());
-    msg.created_at = Some(now_ms);
+#[test_case(0 ; "today")]
+#[test_case(2 ; "past_date")]
+fn user_clock_is_above_the_tinted_prompt(days_ago: u64) {
+    const PROMPT: &str = "my query";
+    let mut panel = panel_with_tools(&[]);
+    const DAY_MS: u64 = 86_400_000;
+    let stamp = jiff::Timestamp::now().as_millisecond() as u64 - days_ago * DAY_MS;
+    let mut msg = DisplayMessage::new(DisplayRole::User, PROMPT.into());
+    msg.created_at = Some(stamp);
     panel.push(msg);
-    let terminal = render(&mut panel, 80, 24);
-    let buf = terminal.backend().buffer();
-
-    let expected_ts = crate::clock::format_message_timestamp(now_ms, panel.clock_format);
-    let row0: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
-        .collect();
-
-    assert!(row0.contains("❯ my query"));
-    assert!(row0.trim_end().ends_with(&expected_ts));
-
-    let user_bg = crate::theme::current().user_bg.bg;
-    let ts_col = row0.find(&expected_ts).unwrap() as u16;
-    let ts_cell = buf.cell((ts_col, 0)).unwrap();
-    assert_eq!(ts_cell.style().bg, user_bg);
-}
-
-#[test]
-fn user_message_renders_date_and_time_for_past_date() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let past_ms =
-        (jiff::Timestamp::now().as_millisecond() as u64).saturating_sub(2 * 86_400 * 1000);
-    let mut msg = DisplayMessage::new(DisplayRole::User, "old message".into());
-    msg.created_at = Some(past_ms);
-    panel.push(msg);
-    let terminal = render(&mut panel, 80, 24);
-    let buf = terminal.backend().buffer();
-
-    let expected_ts = crate::clock::format_message_timestamp(past_ms, panel.clock_format);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let clock = format_message_timestamp(stamp, panel.clock_format);
+    assert_eq!(clock.contains('-'), days_ago > 0);
+    assert_eq!(row_of(&terminal, &format!("{clock}{DIVIDER_TAIL}")), 0);
+    assert_eq!(row_of(&terminal, PROMPT), 1);
     assert!(
-        expected_ts.contains('-'),
-        "past date timestamp must contain year-month-day"
+        style_of(&terminal, PROMPT)
+            .add_modifier
+            .contains(Modifier::BOLD)
     );
-
-    let row0: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
-        .collect();
-
-    assert!(row0.contains("❯ old message"));
-    assert!(row0.trim_end().ends_with(&expected_ts));
+    assert_eq!(
+        terminal.backend().buffer()[(1, 0)].fg,
+        theme::current().user.fg.unwrap()
+    );
+    assert_eq!(buffer_text(&terminal).matches(&clock).count(), 1);
 }
 
-#[test]
-fn user_message_long_text_wraps_with_timestamp_on_row_0() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let mut msg = DisplayMessage::new(
-        DisplayRole::User,
-        "this is a very long user prompt that exceeds the available width of the first line".into(),
-    );
-    msg.timestamp = Some("17:06".into());
-    panel.push(msg);
-    let terminal = render(&mut panel, 60, 24);
-    let buf = terminal.backend().buffer();
-
-    let row0: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
-        .collect();
-    let row1: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol()))
-        .collect();
-
-    assert!(row0.contains("❯ this is a very long"));
-    assert!(row0.trim_end().ends_with("17:06"));
-    assert!(row1.contains("first line"));
-}
-
-#[test_case("compact tools模式，流式接受数据的时候", "compact tools模", "式，流式接受数据的时候" ; "mixed_chinese_and_english")]
+#[test_case("compact tools模式，流式接收", "compact tools模", "式，流式接收" ; "mixed_chinese_and_english")]
 #[test_case("compact tools👩‍💻继续", "compact tools👩‍💻", "继续" ; "emoji_at_boundary")]
 #[test_case("compact tools模  继续", "compact tools模", "  继续" ; "spaces_at_boundary")]
-fn user_message_fills_first_row_before_timestamp(text: &str, head: &str, tail: &str) {
-    const TIMESTAMP: &str = "6:52 PM";
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+#[test_case("line one\nline two", "line one", "line two" ; "multiline")]
+fn user_message_wraps_at_full_body_width(text: &str, head: &str, tail: &str) {
+    let mut panel = panel_with_tools(&[]);
     let mut msg = DisplayMessage::new(DisplayRole::User, text.into());
-    msg.timestamp = Some(TIMESTAMP.into());
+    msg.timestamp = Some("6:52 PM".into());
     panel.push(msg);
-    let expected = Buffer::with_lines([format!(" ❯ {head} {TIMESTAMP} "), format!("   {tail}")]);
-    let terminal = render(&mut panel, expected.area.width + NAV_COLS, VIEW_HEIGHT);
+    let width = head.cell_width() + GUTTER_COLS + 2;
+    let expected = Buffer::with_lines([format!(" ❯ {head} "), format!("   {tail}")]);
+    let terminal = render(&mut panel, width, VIEW_HEIGHT);
     let buffer = terminal.backend().buffer();
     for y in 0..expected.area.height {
-        for x in 0..expected.area.width {
-            assert_eq!(buffer[(x, y)].symbol(), expected[(x, y)].symbol());
+        for x in 0..width {
+            assert_eq!(buffer[(x, y + 1)].symbol(), expected[(x, y)].symbol());
         }
     }
 }
 
-#[test]
-fn user_message_multiline_text_puts_timestamp_on_first_line() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let mut msg = DisplayMessage::new(DisplayRole::User, "line one\nline two".into());
-    msg.timestamp = Some("12:34".into());
+#[test_case(false ; "live")]
+#[test_case(true ; "already_flushed")]
+fn reply_divider_reuses_the_gap_and_aligns_on_resize(flush_first: bool) {
+    const PROMPT: &str = "ask";
+    const REPLY: &str = "done";
+    const ELAPSED: Duration = Duration::from_secs(84);
+    let mut panel = panel_with_tools(&[]);
+    panel.clock_format = ClockFormat::Hour24;
+    let now = jiff::Timestamp::now().as_millisecond() as u64;
+    let mut msg = DisplayMessage::new(DisplayRole::User, PROMPT.into());
+    msg.timestamp = Some("12:34:56".into());
     panel.push(msg);
-    let terminal = render(&mut panel, 80, 24);
-    let buf = terminal.backend().buffer();
+    panel.streaming_text.set_buffer(REPLY);
+    if flush_first {
+        panel.flush();
+    }
+    let live = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let row = row_of(&live, REPLY);
+    assert_eq!(buffer_text(&live).matches(DIVIDER_ACCENT).count(), 1);
+    panel.flush();
+    assert!(panel.finish_reply(Some(now), Some(ELAPSED)));
+    const CLOCK_ONLY_WIDTH: u16 = 18;
+    for width in [VIEW_WIDTH, CLOCK_ONLY_WIDTH, 8, GROUP_RESIZE_WIDE] {
+        let terminal = render(&mut panel, width, VIEW_HEIGHT);
+        assert_eq!(row_of(&terminal, REPLY), row);
+        let text = buffer_text(&terminal);
+        let dividers: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains(DIVIDER_ACCENT))
+            .collect();
+        assert_eq!(dividers.len(), 2, "{text}");
+        let tail_col = |line: &str| line.split_once(DIVIDER_TAIL).map(|(s, _)| s.cell_width());
+        assert_eq!(tail_col(dividers[0]), tail_col(dividers[1]));
+        assert_eq!(dividers[1].contains("1m24s · "), width >= VIEW_WIDTH);
+        assert_eq!(
+            dividers[1].contains(DIVIDER_TAIL),
+            width >= CLOCK_ONLY_WIDTH
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(1, row - 1)].fg,
+            theme::current().assistant_prefix.fg.unwrap()
+        );
+    }
+    let area = Rect::new(0, 0, GROUP_RESIZE_WIDE, VIEW_HEIGHT);
+    let sel = make_sel(&panel, area, (1, 0), (row.into(), VIEW_WIDTH));
+    assert_eq!(
+        panel.extract_selection_text(&sel, area),
+        format!("{PROMPT}\n\n{REPLY}")
+    );
+}
 
-    let row0: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 0)).map(|c| c.symbol()))
-        .collect();
-    let row1: String = (0..buf.area.width)
-        .filter_map(|x| buf.cell((x, 1)).map(|c| c.symbol()))
-        .collect();
-
-    assert!(row0.contains("❯ line one"));
-    assert!(row0.trim_end().ends_with("12:34"));
-    assert!(row1.contains("line two"));
-    assert!(!row1.contains("12:34"));
+#[test_case(false ; "expanded")]
+#[test_case(true ; "compact")]
+fn long_reply_only_marks_the_start_after_tool_progress(compact: bool) {
+    const PROGRESS: &str = "checking";
+    const REPLY: &str = "result";
+    const LAST: &str = "last line";
+    const ID: &str = "t1";
+    let mut panel = panel_with_tools(&[]);
+    panel.compact_tools = compact;
+    panel.text_delta(PROGRESS);
+    panel.tool_start(start(ID, BASH_TOOL_NAME));
+    panel.tool_done(done(ID));
+    panel.text_delta(&format!(
+        "{REPLY}\n{}{LAST}",
+        "body\n".repeat(usize::from(VIEW_HEIGHT))
+    ));
+    panel.flush();
+    assert!(panel.finish_reply(Some(0), None));
+    let bottom = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&bottom).contains(LAST));
+    assert!(!buffer_text(&bottom).contains(DIVIDER_ACCENT));
+    panel.scroll_to_top();
+    let top = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(row_of(&top, DIVIDER_ACCENT) + 1, row_of(&top, REPLY));
+    assert!(
+        style_of(&top, PROGRESS)
+            .add_modifier
+            .contains(Modifier::DIM)
+    );
+    assert!(!style_of(&top, REPLY).add_modifier.contains(Modifier::DIM));
 }
 
 #[test]

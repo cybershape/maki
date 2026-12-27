@@ -8,6 +8,7 @@ use ratatui_image::{
     picker::Picker,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
+use std::slice;
 
 use crate::terminal_image::{IMAGE_TOP_PADDING, InlineImage, PreviewSource, inline_bounds};
 use crate::theme;
@@ -240,6 +241,16 @@ impl RenderCursor {
             gutter_cols: seg.gutter_cols(width),
             marker: seg.gutter.as_ref().filter(|_| first),
         };
+        if let Some(divider) = &seg.divider {
+            self.render(
+                slice::from_ref(&divider.line),
+                h,
+                base,
+                chrome(false),
+                frame,
+            );
+            return;
+        }
         if h < u16::MAX && usize::from(h) == seg.lines().len() {
             let skip = self.skip;
             self.skip = 0;
