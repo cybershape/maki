@@ -8,7 +8,7 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::fontdb::{Database, Family, Query};
 use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree};
 
-use crate::image::MAX_IMAGE_PIXELS;
+use crate::image::{MAX_IMAGE_PIXELS, fit_area};
 
 pub(crate) const MAX_SVG_BYTES: usize = 512 * 1024;
 const MAX_DEPTH: u32 = 64;
@@ -57,14 +57,14 @@ pub(crate) fn rasterize(source: &str, max_width: u32, max_height: u32) -> Result
         "SVG pattern tiles are unsupported"
     );
     let size = tree.size();
-    let scale = (max_width as f32 / size.width()).min(max_height as f32 / size.height());
+    let mut scale = (max_width as f32 / size.width()).min(max_height as f32 / size.height());
     ensure!(scale.is_finite() && scale > 0.0, "Invalid SVG scale");
-    let width = (size.width() * scale).round().max(1.0) as u32;
-    let height = (size.height() * scale).round().max(1.0) as u32;
-    ensure!(
-        u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS as u64,
-        "SVG exceeds pixel limit"
-    );
+    let target_width = (size.width() * scale).round().max(1.0) as u32;
+    let target_height = (size.height() * scale).round().max(1.0) as u32;
+    let (width, height) = fit_area(target_width, target_height, MAX_IMAGE_PIXELS as u32);
+    if (width, height) != (target_width, target_height) {
+        scale = (width as f32 / size.width()).min(height as f32 / size.height());
+    }
     let mut pixels = Pixmap::new(width, height).ok_or_else(|| eyre!("Invalid SVG dimensions"))?;
     resvg::render(
         &tree,
@@ -121,7 +121,9 @@ mod tests {
 
     #[test]
     fn svg_limits_output_pixels() {
-        assert!(rasterize(RECT, u16::MAX.into(), u16::MAX.into()).is_err());
+        let image = rasterize(RECT, 8192, 4096).unwrap();
+        assert_eq!(image.dimensions(), (4000, 2000));
+        assert_eq!(image.get_pixel(3999, 1999).0, [255, 0, 0, 128]);
     }
 
     const FLOWCHART: &str = "graph TD\nA[Start] --> B{Decision}\nB -->|Yes| C[End]\nB -->|No| A";

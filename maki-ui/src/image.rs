@@ -20,6 +20,19 @@ const IMAGE_EXTENSIONS: &[(&str, ImageMediaType)] = &[
     ("webp", ImageMediaType::Webp),
 ];
 
+pub(crate) fn fit_area(width: u32, height: u32, max_area: u32) -> (u32, u32) {
+    let limit = u64::from(max_area);
+    if u64::from(width) * u64::from(height) <= limit {
+        return (width, height);
+    }
+    let side = |a: u32, b: u32| {
+        (limit * u64::from(a) / u64::from(b))
+            .isqrt()
+            .clamp(1, limit) as u32
+    };
+    (side(width, height), side(height, width))
+}
+
 pub fn media_type_for(path: &Path) -> Option<ImageMediaType> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     IMAGE_EXTENSIONS
@@ -124,6 +137,15 @@ mod tests {
 
     const SMALL_IMAGE_BYTES: u64 = 13;
     const IMAGE_FILE_NAME: &str = "test.png";
+
+    #[test_case(4000, 2000, 8_000_000 => (4000, 2000); "at_limit")]
+    #[test_case(3840, 2160, 8_000_000 => (3771, 2121); "landscape")]
+    #[test_case(2160, 3840, 8_000_000 => (2121, 3771); "portrait")]
+    #[test_case(1, 100, 30 => (1, 30); "single_column")]
+    #[test_case(100, 1, 30 => (30, 1); "single_row")]
+    fn fit_area_preserves_proportions(width: u32, height: u32, limit: u32) -> (u32, u32) {
+        fit_area(width, height, limit)
+    }
 
     #[test_case("file:///home/user/photo.png",      "/home/user/photo.png",  ImageMediaType::Png  ; "file_uri_png")]
     #[test_case("file:///home/user/photo.jpg",      "/home/user/photo.jpg",  ImageMediaType::Jpeg ; "file_uri_jpg")]

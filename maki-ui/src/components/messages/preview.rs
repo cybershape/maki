@@ -40,11 +40,9 @@ impl ImagePreview {
         let Some(image) = &mut self.image else {
             return Dirty::NO;
         };
-        let generation = terminal_image::generation();
-        if generation != self.generation {
-            self.generation = generation;
-            self.picker = terminal_image::picker(true);
-            image.release();
+        if terminal_image::generation() != self.generation {
+            let source = image.source().clone();
+            self.open(source);
             return Dirty::YES;
         }
         image.poll()
@@ -136,20 +134,24 @@ mod tests {
     const WIDTH: u16 = 100;
     const SQUARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>"#;
 
-    #[test_case(ProtocolType::Kitty, PreviewSource::Svg(SQUARE.into()); "svg_kitty")]
-    #[test_case(ProtocolType::Kitty, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())); "png_kitty")]
-    #[test_case(ProtocolType::Iterm2, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())); "png_iterm2")]
+    #[test_case(ProtocolType::Kitty, PreviewSource::Svg(SQUARE.into()), 4, 47; "svg_kitty")]
+    #[test_case(ProtocolType::Kitty, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())), 4, 47; "png_kitty")]
+    #[test_case(ProtocolType::Iterm2, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())), 4, 47; "png_iterm2")]
+    #[test_case(ProtocolType::Kitty, PreviewSource::Svg(SQUARE.into()), 40, 35; "oversized_preview_svg")]
+    #[test_case(ProtocolType::Kitty, PreviewSource::Raster(ImageSource::new(ImageMediaType::Png, PNG.into())), 40, 35; "oversized_preview_png")]
     fn image_preview_fits_and_recenters_after_height_change(
         protocol: ProtocolType,
         source: PreviewSource,
+        cell_width: u16,
+        initial_rows: u16,
     ) {
         #[allow(deprecated)]
-        let mut picker = Picker::from_fontsize(FontSize::new(4, 8));
+        let mut picker = Picker::from_fontsize(FontSize::new(cell_width, cell_width * 2));
         picker.set_protocol_type(protocol);
         let mut preview = ImagePreview::default();
         preview.open(source);
         preview.picker = Some(picker);
-        for height in [40, 30] {
+        for (height, rows) in [(53, initial_rows), (16, 10)] {
             let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
             let popup = Rect::new(2, 2, WIDTH - 4, height - 4);
             terminal
@@ -160,15 +162,15 @@ mod tests {
             let frame = terminal
                 .draw(|frame| assert_eq!(preview.view(frame), popup))
                 .unwrap();
-            let rows = height - 6;
             let cols = rows * 2;
             let x = (WIDTH - cols) / 2;
+            let y = (height - rows) / 2;
             let placement = match protocol {
                 ProtocolType::Kitty => format!(",c={cols},r={rows},"),
                 _ => format!(";width={cols};height=1;"),
             };
             assert!(
-                frame.buffer[(x, 3)].symbol().contains(&placement),
+                frame.buffer[(x, y)].symbol().contains(&placement),
                 "{placement}"
             );
         }

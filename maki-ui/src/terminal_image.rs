@@ -19,7 +19,7 @@ use ratatui_image::{
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::oneshot::{self, Receiver};
 
-use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, fit_area};
 use crate::repaint::Dirty;
 use crate::{svg, terminal, tty_probe};
 
@@ -138,7 +138,9 @@ enum ImageState {
         bounds: Size,
         protocol: SlicedProtocol,
     },
-    Failed,
+    Failed {
+        bounds: Size,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,7 +223,7 @@ impl InlineImage {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.state, ImageState::Failed)
+        matches!(self.state, ImageState::Failed { .. })
     }
 
     pub fn fallback(&self) -> Option<&'static str> {
@@ -234,13 +236,13 @@ impl InlineImage {
                 protocol.size().height.saturating_add(IMAGE_TOP_PADDING)
             }
             ImageState::Pending { height, .. } | ImageState::Idle { height } => *height,
-            ImageState::Failed => 0,
+            ImageState::Failed { .. } => 0,
         };
         rows.max(u16::from(self.fallback.is_some()))
     }
 
     pub fn release(&mut self) {
-        if !matches!(self.state, ImageState::Failed) {
+        if !self.failed() {
             self.state = ImageState::Idle {
                 height: self.height(),
             };
@@ -248,7 +250,9 @@ impl InlineImage {
     }
 
     pub fn prepare(&mut self, picker: &Picker, bounds: Size) {
-        self.prepare_with(picker, bounds, Resize::default());
+        if !self.failed() {
+            self.prepare_with(picker, bounds, Resize::default());
+        }
     }
 
     pub fn prepare_preview(&mut self, picker: &Picker, bounds: Size) {
@@ -260,10 +264,15 @@ impl InlineImage {
             return;
         }
         match &self.state {
-            ImageState::Pending { .. } | ImageState::Failed => return,
+            ImageState::Pending { .. } => return,
             ImageState::Ready {
                 bounds: encoded, ..
-            } if *encoded == bounds => return,
+            }
+            | ImageState::Failed { bounds: encoded }
+                if *encoded == bounds =>
+            {
+                return;
+            }
             _ => {}
         }
         let (tx, result) = oneshot::channel();
@@ -289,7 +298,7 @@ impl InlineImage {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Dirty::NO,
             Err(TryRecvError::Closed) => {
-                self.state = ImageState::Failed;
+                self.state = ImageState::Failed { bounds: *bounds };
                 return Dirty::YES;
             }
         };
@@ -300,7 +309,7 @@ impl InlineImage {
             },
             Err(error) => {
                 tracing::warn!(%error, "inline image unavailable");
-                ImageState::Failed
+                ImageState::Failed { bounds: *bounds }
             }
         };
         Dirty::YES
@@ -367,15 +376,18 @@ fn encode(
             )?
         }
     };
-    let size = resize.size_for(&image, font, size);
-    let upscale = matches!(source, PreviewSource::Raster(_)) && matches!(resize, Resize::Scale(_));
-    if upscale {
-        ensure!(
-            u64::from(size.width * font.width) * u64::from(size.height * font.height)
-                <= MAX_IMAGE_PIXELS as u64,
-            "Image exceeds pixel limit"
+    let mut size = resize.size_for(&image, font, size);
+    let preview = matches!(resize, Resize::Scale(_));
+    if preview {
+        let cell_pixels = u32::from(font.width) * u32::from(font.height);
+        let (cols, rows) = fit_area(
+            size.width.into(),
+            size.height.into(),
+            MAX_IMAGE_PIXELS as u32 / cell_pixels,
         );
+        size = Size::new(cols as u16, rows as u16);
     }
+    let upscale = preview && matches!(source, PreviewSource::Raster(_));
     let image = if upscale || picker.protocol_type() == ProtocolType::Iterm2 {
         resize.resize(&image, font, size, None)
     } else {
@@ -414,7 +426,10 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::oneshot;
 
-    use super::{ImageState, InlineImage, MermaidTheme, encode, inline_bounds, parse_cell_reply};
+    use super::{
+        ImageState, InlineImage, MermaidTheme, encode, finish_decodes, inline_bounds,
+        parse_cell_reply,
+    };
     use crate::repaint::Dirty;
 
     const MERMAID_SOURCE: &str = "graph TD\nA-->B";
@@ -442,6 +457,31 @@ mod tests {
     #[test_case(b"\x1b[6;65535;65535t" => None; "invalid_dimensions")]
     fn terminal_cell_size(reply: &[u8]) -> Option<Size> {
         parse_cell_reply(reply)
+    }
+
+    #[test]
+    fn failed_preview_retries_only_after_resize() {
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FontSize::new(1, 1));
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut image = InlineImage::mermaid(MERMAID_SOURCE, MermaidTheme::Default);
+        let bounds = Size::new(80, 40);
+        let (tx, result) = oneshot::channel();
+        image.state = ImageState::Pending {
+            bounds,
+            height: 0,
+            result,
+        };
+        drop(tx);
+        assert_eq!(image.poll(), Dirty::YES);
+        image.prepare_preview(&picker, bounds);
+        assert!(image.failed());
+        let smaller = Size::new(40, 20);
+        image.prepare_preview(&picker, smaller);
+        assert!(image.pending());
+        finish_decodes();
+        assert_eq!(image.poll(), Dirty::YES);
+        assert!(image.protocol(smaller).is_some());
     }
 
     #[test_case(false; "valid_png")]
@@ -493,7 +533,9 @@ mod tests {
         assert_eq!(image.poll(), Dirty::YES);
         assert_eq!(image.poll(), Dirty::NO);
         if malformed {
-            assert!(matches!(image.state, ImageState::Failed));
+            assert!(image.failed());
+            image.prepare(&picker, inline_bounds(IMAGE_WIDTH + 1));
+            assert!(image.failed());
             assert_eq!(image.height(), 1);
             assert!(image.protocol(bounds).is_none());
             return Ok(());
