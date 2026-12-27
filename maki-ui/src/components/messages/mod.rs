@@ -5,6 +5,7 @@ mod segment;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod timeline;
 
 pub(crate) use self::preview::ImagePreview;
 pub use self::scroll::ScrollPos;
@@ -12,6 +13,7 @@ pub use self::scroll::ScrollPos;
 use self::render::RenderCursor;
 use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, SegmentFrame, SvgPreview, body_width};
+use self::timeline::Timeline;
 
 use super::compact_detail::CompactTarget;
 use super::tool_display::{
@@ -116,6 +118,7 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
+    timeline: Timeline,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
     visible_images: Vec<(Rect, PreviewSource)>,
@@ -195,6 +198,7 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w),
             cache: SegmentCache::new(),
+            timeline: Timeline::default(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             visible_images: Vec::new(),
@@ -336,6 +340,7 @@ impl MessagesPanel {
         self.expanded_tools.clear();
         self.expanded_scopes.clear();
         self.pointer = None;
+        self.timeline = Timeline::default();
         self.lua_clicks.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
@@ -1584,7 +1589,10 @@ impl MessagesPanel {
     }
 
     pub fn has_user_message(&self) -> bool {
-        self.messages.iter().any(|m| m.role == DisplayRole::User)
+        !self.cache.user_segments.is_empty()
+            || self.messages[self.cache.msg_count()..]
+                .iter()
+                .any(|m| m.role == DisplayRole::User)
     }
 
     pub fn last_message_text(&self) -> &str {
@@ -1783,6 +1791,7 @@ impl MessagesPanel {
     }
 
     pub fn hover_messages(&mut self, pointer: Option<Position>, area: Rect) {
+        let pointer = self.timeline.hover(pointer);
         self.pointer = pointer;
         let compact = pointer.and_then(|pos| self.compact_hover_at(pos.y, pos.x, area));
         self.set_hovered_compact(compact);
@@ -2089,7 +2098,7 @@ impl MessagesPanel {
     ) {
         self.visible_images.clear();
         self.viewport_height = area.height;
-        let width = area.width;
+        let width = self.transcript_width(area);
         let theme_gen = theme::generation();
         let theme_changed = self.theme_generation != theme_gen;
         let needs_reflow = self.viewport_width != width || theme_changed;
@@ -2162,6 +2171,7 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
 
         let viewport = self.message_viewport(area);
+        let images_visible = images_visible && !self.timeline.is_hovered();
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
 
         let mut last_drawn = self.scroll.seg;
@@ -2230,10 +2240,7 @@ impl MessagesPanel {
             let label = " Processing ";
             let label_width = label.len() as u16;
             let total_width = label_width + bar_width;
-            let bar_x = area.x
-                + area
-                    .width
-                    .saturating_sub(total_width + u16::from(area.width >= 1));
+            let bar_x = area.x + width.saturating_sub(total_width + u16::from(width >= 1));
             let bar_y = area.y + area.height.saturating_sub(1);
             let bar_area = Rect::new(bar_x, bar_y, total_width, 1);
             crate::components::progress_bar::render(
@@ -2251,6 +2258,9 @@ impl MessagesPanel {
             );
         }
 
+        if width < area.width {
+            self.render_timeline(frame, area);
+        }
         if scrollbar::is_enabled() {
             let (total_rows, top) = self.cache.scrollbar_rows(width, self.scroll.seg);
             if total_rows > u32::from(area.height) {
@@ -2266,6 +2276,7 @@ impl MessagesPanel {
     }
 
     fn message_viewport(&self, mut area: Rect) -> Rect {
+        area.width = self.viewport_width;
         if !self.auto_scroll {
             area.height = area.height.saturating_sub(1);
         }

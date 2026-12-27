@@ -304,6 +304,9 @@ impl Pane {
         let t = theme::current();
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), area);
         self.render_title(frame, title);
+        if self.detail.is_open() || self.image_preview.is_open() || self.permission.is_open() {
+            self.chat.clear_hover();
+        }
         self.chat.view(
             frame,
             log,
@@ -364,7 +367,9 @@ impl Pane {
                 if self.detail.is_open() {
                     self.detail.scroll(delta);
                 } else if log.contains(pos) {
-                    self.chat.scroll(delta);
+                    if self.permission.is_open() || !self.chat.scroll_timeline(pos, delta) {
+                        self.chat.scroll(delta);
+                    }
                 } else if !self.permission.is_open() {
                     self.input.scroll(delta);
                 }
@@ -379,6 +384,9 @@ impl Pane {
                 if log.contains(pos) && !self.permission.is_open() =>
             {
                 self.last_esc = None;
+                if self.chat.click_timeline(pos) {
+                    return;
+                }
                 if self
                     .chat
                     .is_scroll_to_bottom_hit(event.row, event.column, log)

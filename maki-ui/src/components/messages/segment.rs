@@ -518,6 +518,7 @@ impl<'a> RowWalk<'a> {
 #[derive(Default)]
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
+    pub(super) user_segments: Vec<usize>,
     animated: BTreeSet<usize>,
     resident_images: BTreeSet<usize>,
     pending_images: BTreeSet<usize>,
@@ -532,6 +533,7 @@ impl SegmentCache {
     }
 
     pub fn clear(&mut self) {
+        self.user_segments.clear();
         self.animated.clear();
         self.resident_images.clear();
         self.pending_images.clear();
@@ -554,6 +556,9 @@ impl SegmentCache {
 
     pub fn push(&mut self, seg: Segment) {
         let index = self.len();
+        if seg.is_user {
+            self.user_segments.push(index);
+        }
         if seg.animated() {
             self.animated.insert(index);
         }
@@ -567,6 +572,9 @@ impl SegmentCache {
     pub fn truncate(&mut self, len: usize) {
         if len < self.len() {
             self.segments.truncate(len);
+            while self.user_segments.last().is_some_and(|&i| i >= len) {
+                self.user_segments.pop();
+            }
             self.row_ends.truncate(len);
             self.animated.retain(|&i| i < len);
             self.resident_images.retain(|&i| i < len);

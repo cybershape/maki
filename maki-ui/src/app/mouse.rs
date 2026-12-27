@@ -71,6 +71,14 @@ impl App {
                 }
                 if let Some(zone) = self.zone_at(event.row, event.column) {
                     if zone.zone == SelectionZone::Messages
+                        && self
+                            .active_chat()
+                            .click_timeline(Position::new(event.column, event.row))
+                    {
+                        self.selection_state = None;
+                        return;
+                    }
+                    if zone.zone == SelectionZone::Messages
                         && !self.active_chat().auto_scroll()
                         && self.active_chat().is_scroll_to_bottom_hit(
                             event.row,

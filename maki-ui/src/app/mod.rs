@@ -1044,6 +1044,7 @@ impl App {
         self.image_preview.close();
         self.compact_detail.close();
         let draft = mem::take(&mut self.chats[idx].draft);
+        self.chats[self.active_chat].clear_hover();
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
         self.active_chat = idx;
     }
@@ -1589,6 +1590,14 @@ impl App {
             return None;
         }
         let zone = self.zone_at(row, column)?.zone;
+        if zone == SelectionZone::Messages
+            && !self.has_modal_overlay()
+            && self
+                .active_chat()
+                .scroll_timeline(Position::new(column, row), delta)
+        {
+            return None;
+        }
         self.scroll_zone(zone, delta);
         Some(zone)
     }

@@ -14988,6 +14988,85 @@ fn scope_app() -> App {
 }
 
 #[test]
+fn input_timeline_previews_and_opens_a_collapsed_scope() {
+    let mut app = scope_app();
+    let screen = rendered_buffer(&mut app);
+    let area = app.msg_area();
+    let x = area.right() - 2;
+    let y = area.y + (area.height - 1) / 2;
+    assert_eq!(screen[(x, y)].symbol(), "━");
+    assert!(!buffer_text(&screen).contains("parser input"));
+
+    app.update(mouse_event(MouseEventKind::Moved, x, y));
+    let preview = rendered(&mut app);
+    assert!(preview.contains("1 / 1"));
+    assert!(preview.contains("parser input"));
+    assert!(preview.contains("━━━━━"));
+    app.update(mouse_event(MouseEventKind::Moved, area.x, y));
+    assert!(!rendered(&mut app).contains("parser input"));
+
+    app.update(mouse_event(MouseEventKind::Moved, x, y));
+    let left = MouseButton::Left;
+    app.update(mouse_event(MouseEventKind::Down(left), x - 1, y));
+    assert!(app.selection_state.is_none());
+    app.update(mouse_event(MouseEventKind::Up(left), x - 1, y));
+    let expanded = rendered(&mut app);
+    assert!(expanded.contains("parser input"));
+    assert!(expanded.contains("Hide steps"));
+    assert!(!expanded.contains("1 / 1"));
+}
+
+#[test]
+fn input_timeline_browses_without_moving_the_transcript_and_pins_hover_during_append() {
+    let mut app = test_app();
+    let _ = rendered(&mut app);
+    let area = app.msg_area();
+    let column = area.right() - 2;
+    let row = area.top();
+    let count = area.height + 2;
+    for i in 1..=count {
+        app.active_chat()
+            .push_user_message(format!("prompt {i:03}"));
+        app.active_chat()
+            .push(DisplayMessage::new(DisplayRole::Assistant, "reply".into()));
+    }
+    let screen = rendered_buffer(&mut app);
+    assert_eq!(screen[(column, row)].symbol(), "╶");
+    assert_eq!(screen[(column, area.bottom() - 1)].symbol(), "━");
+    let before = app.active_chat().scroll_pos();
+    app.update(mouse_event(MouseEventKind::Moved, column, row));
+    assert!(rendered(&mut app).contains(&format!("3 / {count}")));
+    app.update(Msg::Scroll {
+        column,
+        row,
+        delta: 1,
+    });
+    let preview = rendered(&mut app);
+    assert!(preview.contains(&format!("2 / {count}")));
+    assert!(preview.contains("prompt 002"));
+    assert_eq!(app.active_chat().scroll_pos(), before);
+    app.active_chat().push_user_message("new input");
+    let updated = rendered(&mut app);
+    assert!(updated.contains(&format!("2 / {}", count + 1)));
+    assert!(updated.contains("prompt 002"));
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+    ));
+    let jumped = rendered_buffer(&mut app);
+    assert_eq!(jumped[(column, row + 1)].symbol(), "━");
+    assert!(buffer_text(&jumped).contains("prompt 002"));
+    assert!(!buffer_text(&jumped).contains("prompt 001"));
+    assert!(!app.active_chat().auto_scroll());
+    assert!(
+        app.scroll_targets
+            .iter()
+            .any(|target| target.owner == ScrollOwner::Messages && target.area.x == column + 1)
+    );
+}
+
+#[test]
 fn scope_step_link_hover_click_and_drag() {
     let mut app = scope_app();
     let screen = rendered_buffer(&mut app);

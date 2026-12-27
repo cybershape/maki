@@ -439,6 +439,14 @@ impl Chat {
         self.messages_panel.scroll(delta);
     }
 
+    pub(crate) fn scroll_timeline(&mut self, pos: Position, delta: i32) -> bool {
+        self.messages_panel.scroll_timeline(pos, delta)
+    }
+
+    pub(crate) fn click_timeline(&mut self, pos: Position) -> bool {
+        self.messages_panel.click_timeline(pos)
+    }
+
     pub fn scroll_to_row(&mut self, doc_row: u32) {
         self.messages_panel.scroll_to_row(doc_row);
     }

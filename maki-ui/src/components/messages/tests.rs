@@ -1,4 +1,5 @@
 use super::segment::{self, GUTTER_COLS};
+use super::timeline::NAV_COLS;
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
@@ -833,6 +834,59 @@ fn has_scrollbar_thumb(terminal: &ratatui::Terminal<TestBackend>) -> bool {
     })
 }
 
+#[test_case(20, VIEW_HEIGHT ; "narrow")]
+#[test_case(VIEW_WIDTH, 2 ; "short")]
+fn input_timeline_releases_space_and_hover_on_resize(width: u16, height: u16) {
+    let mut panel = panel_with_tools(&[]);
+    panel.push(DisplayMessage::new(DisplayRole::User, "first".into()));
+    rebuild(&mut panel);
+    let pos = Position::new(VIEW_WIDTH - NAV_COLS, (VIEW_HEIGHT - 1) / 2);
+    panel.hover_messages(Some(pos), view_area());
+    assert!(panel.timeline.is_hovered());
+    render(&mut panel, width, height);
+    assert_eq!(panel.viewport_width, width);
+    assert!(!panel.timeline.is_hovered());
+    assert!(!panel.click_timeline(pos));
+}
+
+#[test]
+fn input_timeline_clears_the_gap_beside_the_preview_and_restores_text_on_leave() {
+    let mut panel = panel_with_tools(&[]);
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        "x".repeat(usize::from(VIEW_WIDTH * VIEW_HEIGHT)),
+    ));
+    let original = view_text(&mut panel);
+    let pos = Position::new(VIEW_WIDTH - NAV_COLS, (VIEW_HEIGHT - 1) / 2);
+    panel.hover_messages(Some(pos), view_area());
+    assert!(view_text(&mut panel).contains("│ ━━━━━"));
+    panel.hover_messages(None, view_area());
+    assert_eq!(view_text(&mut panel), original);
+}
+
+#[test]
+fn input_timeline_rebuilds_after_transcript_edits() {
+    let mut panel = panel_with_tools(&[]);
+    let user = |text: &str| DisplayMessage::new(DisplayRole::User, text.into());
+    panel.load_messages(vec![user("first"), user("last")]);
+    rebuild(&mut panel);
+    panel.insert(1, user("middle"));
+    panel.replace(
+        0,
+        DisplayMessage::new(DisplayRole::Assistant, "reply".into()),
+    );
+    rebuild(&mut panel);
+    let pos = Position::new(VIEW_WIDTH - NAV_COLS, VIEW_HEIGHT / 2 - 1);
+    panel.hover_messages(Some(pos), view_area());
+    let preview = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(preview.contains("1 / 2"));
+    assert_eq!(preview.matches("middle").count(), 2);
+    panel.load_messages(Vec::new());
+    rebuild(&mut panel);
+    assert!(!panel.click_timeline(pos));
+    assert_eq!(panel.viewport_width, VIEW_WIDTH);
+}
+
 #[test_case(40, true  ; "rendered_when_content_overflows")]
 #[test_case(1,  false ; "hidden_when_content_fits")]
 fn scrollbar_visibility(line_count: usize, expected: bool) {
@@ -1370,7 +1424,7 @@ fn user_message_fills_first_row_before_timestamp(text: &str, head: &str, tail: &
     msg.timestamp = Some(TIMESTAMP.into());
     panel.push(msg);
     let expected = Buffer::with_lines([format!(" ❯ {head} {TIMESTAMP} "), format!("   {tail}")]);
-    let terminal = render(&mut panel, expected.area.width, VIEW_HEIGHT);
+    let terminal = render(&mut panel, expected.area.width + NAV_COLS, VIEW_HEIGHT);
     let buffer = terminal.backend().buffer();
     for y in 0..expected.area.height {
         for x in 0..expected.area.width {
@@ -3677,14 +3731,16 @@ fn user_message_uses_user_bg_and_user_text() {
     let user_bg = Color::Rgb(0x1d, 0x20, 0x21);
     let user_fg = Color::Rgb(0xee, 0xee, 0xee);
     let assistant_fg = Color::Rgb(0x11, 0x11, 0x11);
+    let last_text_col = panel.viewport_width - 2;
     for row in [row_of(&terminal, "hello"), row_of(&terminal, "world")] {
-        assert_eq!(buf.cell((1, row)).unwrap().bg, user_bg);
-        assert_eq!(buf.cell((VIEW_WIDTH - 2, row)).unwrap().bg, user_bg);
+        assert_eq!(buf[(1, row)].bg, user_bg);
+        assert_eq!(buf[(last_text_col, row)].bg, user_bg);
+        assert_ne!(buf[(VIEW_WIDTH - NAV_COLS, row)].bg, user_bg);
     }
     assert_eq!(style_of(&terminal, "hello").fg, Some(user_fg));
     assert_eq!(style_of(&terminal, "reply").fg, Some(assistant_fg));
     let reply_row = row_of(&terminal, "reply");
-    assert_ne!(buf.cell((VIEW_WIDTH - 2, reply_row)).unwrap().bg, user_bg);
+    assert_ne!(buf[(last_text_col, reply_row)].bg, user_bg);
 }
 
 /// `Chat::mark_finished` corrects a bubble long after it was drawn, with the
@@ -6095,11 +6151,22 @@ const GUTTER_TEST_HEIGHT: u16 = 12;
 const GUTTER_INDENT: &str = "  ";
 const LONG_PROSE: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
 
-fn screen_rows(panel: &mut MessagesPanel) -> Vec<String> {
-    let terminal = render(panel, GUTTER_TEST_WIDTH, GUTTER_TEST_HEIGHT);
-    buffer_text(&terminal)
-        .lines()
+fn transcript_rows(panel: &mut MessagesPanel, width: u16, height: u16) -> Vec<String> {
+    let terminal = render(panel, width, height);
+    let buf = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..panel.viewport_width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
         .filter(|row| !row.trim().is_empty())
+        .collect()
+}
+
+fn screen_rows(panel: &mut MessagesPanel) -> Vec<String> {
+    transcript_rows(panel, GUTTER_TEST_WIDTH, GUTTER_TEST_HEIGHT)
+        .iter()
         .map(|row| row.strip_prefix(' ').unwrap_or(row).to_owned())
         .collect()
 }
@@ -6240,14 +6307,7 @@ fn scope_renders_open_three_sided_box_and_closes_into_split_rounded_box() {
     let width = 80;
     let height = 24;
     let area = Rect::new(0, 0, width, height);
-    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
-        let terminal = render(p, width, height);
-        buffer_text(&terminal)
-            .lines()
-            .filter(|row| !row.trim().is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
+    let rows_at = |p: &mut MessagesPanel| transcript_rows(p, width, height);
 
     panel.push(DisplayMessage::new(DisplayRole::User, "fix parser".into()));
 
@@ -6688,14 +6748,7 @@ fn scope_hides_inline_svg_and_preview_target() {
 fn close_open_scope_on_compaction_completes_box_border_without_divider() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     let (width, height) = (80, 30);
-    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
-        let terminal = render(p, width, height);
-        buffer_text(&terminal)
-            .lines()
-            .filter(|row| !row.trim().is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
+    let rows_at = |p: &mut MessagesPanel| transcript_rows(p, width, height);
 
     panel.tool_pending("s1".into(), "scope_open");
     panel.tool_start(ToolStartEvent {
@@ -6755,14 +6808,7 @@ fn close_open_scope_on_compaction_completes_box_border_without_divider() {
 fn open_scope_floats_on_blank_frame_row_and_closed_box_pads_outcome() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     let (width, height) = (80, 24);
-    let rows_at = |p: &mut MessagesPanel| -> Vec<String> {
-        let terminal = render(p, width, height);
-        buffer_text(&terminal)
-            .lines()
-            .filter(|row| !row.trim().is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
+    let rows_at = |p: &mut MessagesPanel| transcript_rows(p, width, height);
     let blank_framed = |row: &str| {
         row.strip_prefix("│ ")
             .and_then(|inner| inner.strip_suffix(" │"))

@@ -295,6 +295,9 @@ impl App {
         let accent = self.effective_mode_color();
         self.chats[render_chat].set_accent(accent);
         let images_visible = !self.any_overlay_open();
+        if self.has_modal_overlay() || self.compact_detail.is_open() {
+            self.chats[render_chat].clear_hover();
+        }
         self.chats[render_chat].view(
             frame,
             layout.msg_area,
