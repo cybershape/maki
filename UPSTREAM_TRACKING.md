@@ -10,16 +10,23 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `7fa6d0353e565dd2aa469bcc51d71e11a16571a6`
-  - **Commit date**: `Sat Dec 26 23:14:21 2026 +0200`
-  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `update to 0.8.3`
+  - **Commit SHA**: `6dacf1309855347bdb4048111481ccf205ad3982`
+  - **Commit date**: `Sun Dec 27 20:06:54 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `fix(agent): do not drop an owed compaction when the gauge dips`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `7fa6d035` (`v0.8.3`):
+> `upstream/main` has been synchronized through commit `6dacf130`:
+>
+> The single commit after `7fa6d035` (`6dacf130`: `fix(agent): do not drop an owed compaction when the gauge dips`) was cherry-picked. Conflict and fork-compatibility resolutions:
+>
+> - `maki-providers/src/tokens.rs`: updated fork's `clear_defer()` to reset `self.deferred_under = None` and updated its `recount()` doc comment to reference `deferred_under`.
+> - `maki-agent/src/agent/run.rs`: kept `try_auto_compact` returning `Result<bool, AgentError>` (`info!(context_size, owed, "auto-compacting"); self.compact_now(CompactTrigger::Auto).await`) and preserved `self.defer_nudges.push(self.history.len())` and `self.gauge.append(self.history.take_unaccounted())` in `compact_now`, passing `usable = compaction::usable(&self.model, &self.config)` to `trigger.defer`.
+>
+> Previously, `upstream/main` was synchronized through commit `7fa6d035` (`v0.8.3`):
 >
 > Forty-eight of the 66 commits after `cb1510fa` were cherry-picked (`533258a4`, `186bbf00`, `ca669bd1`, `a9059747`, `e95310d1`, `d7df8a84`, `fb05fd6e`, `8053fd48`, `7bbd842d`, `d2812a33`, `5c7b061c`, `0f26d286`, `7da2d6c6`, `402e56d9`, `51264640`, `93bda0fe`, `59f663f1`, `6557a30d`, `5005b2d4`, `f7c0e356`, `62412576`, `09d0eec0`, `8e9f832b`, `4568d741`, `fffa1792`, `758dfe5e`, `e7f06a64`, `cd416cf7`, `af11e6e5`, `e03bc629`, `ece8d8b5`, `859dc757`, `f7ce4cf5`, `c3f15fde`, `a77e8c43`, `2f339ecd`, `ded3c393`, `dd5d4600`, `96928a90`, `1606bb93`, `55f1f067`, `cff7415a`, `40d61e64`, `a74c0c98`, `8c1f358c`, `0f60a657`, `d04472e0`, `41695119`), and `7fa6d035` (`update to 0.8.3`) was applied to `Cargo.toml` and `Cargo.lock`, followed by fork-compatibility fixes:
 >
