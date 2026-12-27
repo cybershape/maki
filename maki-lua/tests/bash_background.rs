@@ -41,7 +41,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
 const HERDR_FIXTURE: &str = "MAKI_TEST_BASH_CORE";
-const HERDR_SOCKET: &str = "HC_SOCKET";
+const HERDR_SOCKET: &str = "HC_TERMINAL_SOCKET";
 const RECEIPT_HEAD: &str = "Running in the background.";
 const LOG_LABEL: &str = "Full output: ";
 const BASH_DIR: &str = "bash";
@@ -162,7 +162,9 @@ impl Run {
                 ctx.mailbox = Some(mailbox);
                 ctx.output_mode = ToolOutputMode::Compact;
                 ctx.config.rtk = false;
-                ctx.config.core_tasks = env::var_os(HERDR_FIXTURE).is_some();
+                if env::var_os(HERDR_FIXTURE).is_none() {
+                    ctx.config.core_tasks = false;
+                }
                 ctx.registry = Arc::clone(&reg);
                 // A batch dispatches its children through the permission
                 // check, and this chat has nobody to answer a prompt.
@@ -648,6 +650,8 @@ fn herdr_runs_background_bash_with_the_original_output_contract() {
                 "--nocapture",
             ])
             .env(HERDR_FIXTURE, tool)
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_TERMINAL_ID")
             .env(HERDR_SOCKET, socket)
             .output()
             .unwrap();

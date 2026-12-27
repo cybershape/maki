@@ -21,9 +21,6 @@ end
 
 function Herdr.run(sess, prepared, input, ctx)
   local core = maki.herdr
-  if not core then
-    return failure("this backend requires the bundled task plugin")
-  end
   local session_id = ctx:session_id()
   if not session_id then
     return failure("missing parent session id")

@@ -63,7 +63,6 @@ maki.provider.register({{
   base_url = 'http://127.0.0.1:{self.server.server_port}/v1',
   models = {{ {{ prefixes = {{ '{MODEL}' }}, context_window = 200000 }} }},
 }})
-maki.setup({{ plugins = {{ task = {{ backend = 'builtin' }} }} }})
 ''')
 
     def respond(self, body):

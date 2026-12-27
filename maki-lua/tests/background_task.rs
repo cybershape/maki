@@ -224,6 +224,7 @@ impl Host {
 fn task_source() -> String {
     format!(
         r#"
+maki.herdr = nil
 maki.agent.resolve_model = function() return {{}} end
 {INIT}
 "#

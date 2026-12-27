@@ -361,7 +361,7 @@ local function handler(input, ctx)
       waiting:set_lines({})
     end
 
-    if Runner.backend == "herdr-core" then
+    if maki.herdr then
       return require("herdr_parent").run(sess, prepared, input, ctx)
     end
     return Runner.run(sess, prepared, ctx)

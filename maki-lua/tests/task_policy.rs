@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::env;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
@@ -16,6 +18,7 @@ use maki_agent::tools::{DescriptionContext, ToolAudience, ToolContext, ToolFilte
 use maki_agent::{
     AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, ToolDoneEvent, ToolOutput,
 };
+use maki_config::RawConfig;
 use maki_lua::PluginHost;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 use serde_json::{Value, json};
@@ -156,7 +159,7 @@ maki.agent.delegation = function()
   return maki.json.decode('{"thinking":"high","fast":false,"tools":[],"parent_permissions":"permissions-dir","project_grant":{"root":"checkout","files":[]}}')
 end
 local docs = {}
-maki.herdr = {
+maki.herdr = @IN_HERDR@ and {
   key = function(session, call) return session .. "-" .. call end,
   publish_request = function(base, request)
     local key = base .. "-q"
@@ -176,7 +179,7 @@ maki.herdr = {
     local output = name == "cut" and "@CANCELLED_ERR@" or "@PLAIN_TEXT@"
     return { version = 1, value = { call_id = call, ["end"] = status, llm_output = output } }
   end,
-}
+} or nil
 
 maki.agent.system_prompt = function(ctx, opts)
   return "sys"
@@ -375,15 +378,17 @@ maki.api.register_tool({
 "#;
 
 fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
-    load_task_host_with_opts(serde_json::Map::new())
+    load_task_host_with_opts(serde_json::Map::new(), false)
 }
 
 fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
+    in_herdr: bool,
 ) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
+        .replace("@IN_HERDR@", &in_herdr.to_string())
         .replace("@COMBO_EFFORT@", COMBO_EFFORT)
         .replace("@PLAIN_TEXT@", PLAIN_TEXT)
         .replace("@RECOVERED_TEXT@", RECOVERED_TEXT)
@@ -405,6 +410,55 @@ fn load_task_host_with_opts(
     )
     .unwrap();
     (reg, host)
+}
+
+#[test]
+fn task_backend_follows_the_terminal_environment() {
+    const EXPECT_CORE: &str = "MAKI_TEST_EXPECT_CORE";
+    if let Ok(expected) = env::var(EXPECT_CORE) {
+        let expected = expected.parse::<bool>().unwrap();
+        let legacy = if expected { "builtin" } else { "herdr-core" };
+        let raw: RawConfig = serde_json::from_value(json!({
+            "plugins": {"task": {"backend": legacy, "allow_model": true}}
+        }))
+        .unwrap();
+        let mut config = raw.into_config(&[]).unwrap();
+        assert_eq!(config.agent.core_tasks, expected);
+        let reg = Arc::new(ToolRegistry::new());
+        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        load_source_as_bundled(
+            &host,
+            TASK_PLUGIN,
+            &format!("assert((maki.herdr ~= nil) == {expected})\n{TASK_PLUGIN_SRC}"),
+            BundledLoad {
+                opts: config.plugins.opts.remove(TASK_PLUGIN).unwrap(),
+                ..BundledLoad::default()
+            },
+        )
+        .unwrap();
+        assert!(reg.get(TASK_TOOL).unwrap().tool.schema()["properties"]["model"].is_object());
+        return;
+    }
+    for (id, socket, expected) in [("", "", false), ("t1", "", true), ("", "core.sock", true)] {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "task_backend_follows_the_terminal_environment",
+                "--nocapture",
+            ])
+            .env(EXPECT_CORE, expected.to_string())
+            .env("HC_SOCKET", "client.sock")
+            .env("HC_SESSION", "test")
+            .env("HC_TERMINAL_ID", id)
+            .env("HC_TERMINAL_SOCKET", socket)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{id:?} {socket:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -530,7 +584,7 @@ fn thinking_forwards_to_session(thinking: Option<Value>, expected: Value) {
 fn model_spec_forwards_full_spec_to_resolve_model() {
     let mut opts = serde_json::Map::new();
     opts.insert("allow_model".into(), json!(true));
-    let (reg, _host) = load_task_host_with_opts(opts);
+    let (reg, _host) = load_task_host_with_opts(opts, false);
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["model"] = json!(FULL_MODEL_SPEC);
     let out = exec_tool(&reg, TASK_TOOL, input).expect("task with model spec failed");
@@ -1008,13 +1062,11 @@ fn reply_text(done: ToolDoneEvent) -> String {
     text
 }
 
-#[test_case::test_case("builtin" ; "builtin")]
-#[test_case::test_case("herdr-core" ; "herdr_core")]
-fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly(backend: &str) {
-    let mut opts = serde_json::Map::new();
-    opts.insert("backend".into(), json!(backend));
-    opts.insert("max_concurrent".into(), json!(1));
-    let (reg, mut host) = load_task_host_with_opts(opts);
+#[test_case::test_case(false ; "builtin")]
+#[test_case::test_case(true ; "herdr_core")]
+fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly(in_herdr: bool) {
+    let opts = serde_json::Map::from_iter([("max_concurrent".into(), json!(1))]);
+    let (reg, mut host) = load_task_host_with_opts(opts, in_herdr);
     let mut ui = host.take_ui_action_rx().unwrap();
     let chat = Chat::live();
     let (_run_trigger, run) = CancelToken::new();
@@ -1066,8 +1118,7 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly(backend: &str) {
 #[test_case::test_case("child_error", PLAIN_TEXT ; "reported_error")]
 #[test_case::test_case("no_result", "terminal exited without publishing a result" ; "terminal_exited")]
 fn herdr_errors_fail_dependencies_without_launching_them(scenario: &str, reason: &str) {
-    let opts = serde_json::Map::from_iter([("backend".into(), json!("herdr-core"))]);
-    let (reg, _host) = load_task_host_with_opts(opts);
+    let (reg, _host) = load_task_host_with_opts(serde_json::Map::new(), true);
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.session_id = Some(Chat::live().id.into());
     let error = exec_tool_with_ctx(&reg, TASK_TOOL, task_input(scenario, None), &ctx).unwrap_err();
@@ -1090,8 +1141,7 @@ fn herdr_errors_fail_dependencies_without_launching_them(scenario: &str, reason:
 
 #[test]
 fn herdr_receives_completed_dependencies_and_the_parent_delegation() {
-    let opts = serde_json::Map::from_iter([("backend".into(), json!("herdr-core"))]);
-    let (reg, mut host) = load_task_host_with_opts(opts);
+    let (reg, mut host) = load_task_host_with_opts(serde_json::Map::new(), true);
     let mut ui = host.take_ui_action_rx().unwrap();
     let chat = Chat::live();
     let (_trigger, run) = CancelToken::new();

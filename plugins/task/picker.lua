@@ -14,7 +14,7 @@ local ListPicker = require("maki.list_picker")
 local ListNav = require("maki.list_nav")
 local Rows = require("picker_rows")
 
-local PASSIVE_ENABLED = require("runner").backend == "builtin"
+local PASSIVE_ENABLED = not maki.herdr
 local TITLE = " Tasks "
 local MAX_HEIGHT = 10
 local BORDER_ROWS = 2

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -27,6 +28,7 @@ pub const START_FRESH: &str = "fresh";
 pub const START_RESUME: &str = "resume";
 pub const START_CONTINUE: &str = "continue";
 
+const HERDR_TERMINAL_VARS: [&str; 2] = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"];
 pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
@@ -634,6 +636,12 @@ fn merge_plugins(
     }
 }
 
+pub fn in_herdr_terminal() -> bool {
+    HERDR_TERMINAL_VARS
+        .iter()
+        .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
 impl RawConfig {
     /// `packages` are the external package names discovery found. They are
     /// passed in rather than stored, because an installed package is host
@@ -650,13 +658,10 @@ impl RawConfig {
         }
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         agent.instructions.compatibility = self.compatibility.clone();
+        if let Some(task) = self.plugins.get_mut("task") {
+            task.opts.remove("backend");
+        }
         let plugins = PluginsConfig::from_plugins_and_packages(self.plugins, packages);
-        agent.core_tasks = plugins
-            .opts
-            .get("task")
-            .and_then(|opts| opts.get("backend"))
-            .and_then(JsonValue::as_str)
-            == Some("herdr-core");
         if plugins.tool_hidden.iter().any(|name| name == "task") {
             for &tool in TASK_HIDDEN_TOOLS {
                 if !agent.disabled_tools.iter().any(|t| t == tool) {
@@ -1788,7 +1793,7 @@ pub struct AgentConfig {
     pub stale_read_check: bool,
 
     #[serde(skip)]
-    #[config(skip, default = "false")]
+    #[config(skip, default = "in_herdr_terminal()")]
     pub core_tasks: bool,
 
     #[config(
@@ -1840,7 +1845,7 @@ impl AgentConfig {
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
-            core_tasks: false,
+            core_tasks: in_herdr_terminal(),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             max_turns: None,

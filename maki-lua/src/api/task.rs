@@ -763,11 +763,9 @@ mod tests {
         assert_eq!(globals.get::<u32>("focus_calls").unwrap(), 2);
     }
 
-    const BUILTIN_RUNNER: &str = "return {backend = 'builtin'}";
-    const HERDR_RUNNER: &str = "return {backend = 'herdr-core'}";
-
-    fn panel_lua(runner: &str, keys: &[&str]) -> Lua {
+    fn panel_lua(in_herdr: bool, keys: &[&str]) -> Lua {
         let lua = Lua::new();
+        lua.globals().set("in_herdr", in_herdr).unwrap();
         load_picker(
             &lua,
             keys,
@@ -780,6 +778,7 @@ mod tests {
             autocmds = {}
             windows = {}
             maki = {
+                herdr = in_herdr and {} or nil,
                 async = {
                     run = function(fn) fn() end,
                     spawn = function(fn)
@@ -829,13 +828,10 @@ mod tests {
                 keymap = { set = function(_, key, handler) if key == '<C-x>' then ctrl_x = handler end end },
             }
             "#,
-            &[
-                ("runner", runner),
-                (
-                    "picker_rows",
-                    include_str!("../../../plugins/task/picker_rows.lua"),
-                ),
-            ],
+            &[(
+                "picker_rows",
+                include_str!("../../../plugins/task/picker_rows.lua"),
+            )],
             include_str!("../../../plugins/task/picker.lua"),
         );
         real_display_width(&lua);
@@ -844,7 +840,7 @@ mod tests {
 
     #[test]
     fn herdr_tasks_panel_stays_closed_until_toggled() {
-        let lua = panel_lua(HERDR_RUNNER, &[CTRL_X, CTRL_X]);
+        let lua = panel_lua(true, &[CTRL_X, CTRL_X]);
         lua.load(
             r#"
             autocmds.TaskStatusChanged()
@@ -864,7 +860,7 @@ mod tests {
 
     #[test]
     fn tasks_panel_dual_mode_auto_shows_passive_and_toggles_focus() {
-        let lua = panel_lua(BUILTIN_RUNNER, &[DOWN, CTRL_X, DOWN, CTRL_X]);
+        let lua = panel_lua(false, &[DOWN, CTRL_X, DOWN, CTRL_X]);
         lua.load(
             r#"
             autocmds.TaskStatusChanged()
@@ -992,13 +988,10 @@ mod tests {
                 keymap = {set = function() end},
             }
         "#,
-            &[
-                ("runner", BUILTIN_RUNNER),
-                (
-                    "picker_rows",
-                    include_str!("../../../plugins/task/picker_rows.lua"),
-                ),
-            ],
+            &[(
+                "picker_rows",
+                include_str!("../../../plugins/task/picker_rows.lua"),
+            )],
             include_str!("../../../plugins/task/picker.lua"),
         );
         real_display_width(&lua);

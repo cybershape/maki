@@ -226,8 +226,6 @@ def isolated_core(binary, hc, backend, scenario_type=Scenario):
         cwd.mkdir()
         config = root / 'CONFIG_HOME/maki'
         shutil.copytree(FIXTURE, config)
-        with (config / 'init.lua').open('a') as init:
-            init.write('\nmaki.setup({ plugins = { task = { backend = "' + backend + '" } } })\n')
         scenario = http.scenario = scenario_type(backend, binary, hc, env, cwd)
         thread = threading.Thread(target=http.serve_forever)
         thread.start()
@@ -235,6 +233,8 @@ def isolated_core(binary, hc, backend, scenario_type=Scenario):
             scenario.core('server', 'start')
             require(Path(env['HC_SOCKET']).is_socket(), 'isolated Core did not bind the requested socket')
             require(not scenario.terminals(), 'isolated Core was not empty')
+            if backend == 'herdr-core':
+                env['HC_TERMINAL_SOCKET'] = env['HC_SOCKET']
             yield scenario
         finally:
             try:

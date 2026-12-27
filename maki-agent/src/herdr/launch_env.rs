@@ -73,7 +73,7 @@ pub(super) fn prepare(args: &[String], explicit: BTreeMap<String, String>) -> io
         let _ = args;
         if values.values().any(Option::is_some) {
             return Err(io::Error::other(
-                "private Core environment handoff requires Unix; use stored provider credentials and provider configuration, or the builtin task backend",
+                "private Core environment handoff requires Unix. Use stored provider credentials and provider configuration, or run Maki outside Herdr Core",
             ));
         }
         Ok(Handoff {

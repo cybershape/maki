@@ -31,21 +31,12 @@ local INVALID_INPUT_PREFIX =
 local Runner = {}
 
 local opts = maki.api.register_options({
-  backend = {
-    default = "builtin",
-    desc = "Use builtin or herdr-core for subagents. On Unix, herdr-core also runs Bash commands started with background = true in separate terminals.",
-  },
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
   allow_model = {
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
   },
 })
-
-if opts.backend ~= "builtin" and opts.backend ~= "herdr-core" then
-  error("plugins.task.backend must be 'builtin' or 'herdr-core'")
-end
-Runner.backend = opts.backend
 
 local schema = {
   type = "object",

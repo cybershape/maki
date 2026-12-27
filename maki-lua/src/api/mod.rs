@@ -35,6 +35,7 @@ pub(crate) mod yaml;
 
 use std::sync::Arc;
 
+use maki_config::in_herdr_terminal;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -89,7 +90,9 @@ pub(crate) fn create_maki_global(
     maki.set("api", api)?;
     if owner.authority == DeclAuthority::Bundled {
         match &*plugin {
-            "task" => maki.set("herdr", herdr::create_table(lua, permissions)?)?,
+            "task" if in_herdr_terminal() => {
+                maki.set("herdr", herdr::create_table(lua, permissions)?)?
+            }
             crate::HERDR_CHILD_PLUGIN => {
                 maki.set("worker_backgrounded", herdr::worker_backgrounded(lua)?)?
             }
