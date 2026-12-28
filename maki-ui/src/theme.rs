@@ -912,6 +912,7 @@ impl Theme {
         // The pickers and plugins paint their own carets with `cursor`, so a
         // theme that leaves it unset still gets a visible one.
         let cursor = unset_or("cursor", Style::new().reversed());
+        let diff_line_nr = muted(style("diff_line_nr"));
 
         Ok(Self {
             name: String::new(),
@@ -924,7 +925,7 @@ impl Theme {
             assistant: style("assistant"),
             assistant_prefix: style("assistant_prefix"),
             thinking: brighten_toward(
-                style("thinking"),
+                muted(style("thinking")),
                 color("comment"),
                 color("foreground"),
                 0.3,
@@ -932,13 +933,13 @@ impl Theme {
             tool_bg: style("tool_bg"),
             tool: style("tool"),
             tool_path: style("tool_path"),
-            tool_annotation: style("tool_annotation"),
+            tool_annotation: muted(style("tool_annotation")),
             tool_prefix: style("tool_prefix"),
             tool_success: style("tool_success"),
             tool_error: style("tool_error"),
-            tool_dim: style("tool_dim"),
+            tool_dim: muted(style("tool_dim")),
             error: style("error"),
-            status_dim: style("status_dim"),
+            status_dim: muted(style("status_dim")),
             bold: bold_style,
             italic: ui
                 .get("italic")
@@ -976,18 +977,18 @@ impl Theme {
                 &["keyword.storage.type", "keyword"],
                 Modifier::empty(),
             ),
-            horizontal_rule: style("horizontal_rule"),
+            horizontal_rule: muted(style("horizontal_rule")),
             plan_rule: style("plan_rule"),
-            table_border: style("table_border"),
+            table_border: muted(style("table_border")),
             diff_old: style("diff_old"),
             diff_new: style("diff_new"),
             diff_old_sign: style_or("diff_old_sign", "diff_old"),
             diff_new_sign: style_or("diff_new_sign", "diff_new"),
             diff_old_emphasis: style("diff_old_emphasis"),
             diff_new_emphasis: style("diff_new_emphasis"),
-            diff_line_nr: style("diff_line_nr"),
-            diff_old_line_nr: style_or("diff_old_line_nr", "diff_line_nr"),
-            diff_new_line_nr: style_or("diff_new_line_nr", "diff_line_nr"),
+            diff_line_nr,
+            diff_old_line_nr: diff_line_nr.patch(style("diff_old_line_nr")),
+            diff_new_line_nr: diff_line_nr.patch(style("diff_new_line_nr")),
             todo_completed: style("todo_completed"),
             todo_in_progress: style("todo_in_progress"),
             todo_pending: style("todo_pending"),
@@ -1066,12 +1067,20 @@ pub(crate) fn clear_background(buf: &mut Buffer) {
 /// those themes fall back to the terminal's own dim attribute.
 pub(crate) fn dim_style(style: Style, factor: f32) -> Style {
     match (style.fg, current().background) {
-        (Some(Color::Rgb(fr, fg, fb)), Color::Rgb(br, bg, bb)) => style.fg(Color::Rgb(
+        (Some(Color::Rgb(fr, fg, fb)), Color::Rgb(br, bg, bb)) => muted(style.fg(Color::Rgb(
             lerp_u8(fr, br, factor),
             lerp_u8(fg, bg, factor),
             lerp_u8(fb, bb, factor),
-        )),
+        ))),
         _ => style.add_modifier(Modifier::DIM),
+    }
+}
+
+fn muted(style: Style) -> Style {
+    if style.fg.is_some() && !style.add_modifier.contains(Modifier::DIM) {
+        style.remove_modifier(Modifier::DIM)
+    } else {
+        style
     }
 }
 

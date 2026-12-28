@@ -7,6 +7,7 @@ use maki_providers::ImageSource;
 
 use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
+use super::super::{DisplayMessage, DisplayRole};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -136,6 +137,7 @@ pub(super) struct Segment {
     /// messages the `user_bg` base style.
     pub msg_index: Option<usize>,
     pub is_user: bool,
+    pub dim_progress: bool,
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
@@ -753,6 +755,20 @@ impl SegmentCache {
 
     pub fn len(&self) -> usize {
         self.segments.len()
+    }
+
+    pub fn dim_progress_before(&mut self, end: usize, messages: &[DisplayMessage]) {
+        for seg in self.segments[..end].iter_mut().rev() {
+            let Some(index) = seg.msg_index else { continue };
+            let msg = &messages[index];
+            match msg.role {
+                DisplayRole::User | DisplayRole::Done | DisplayRole::Error => break,
+                DisplayRole::Assistant if msg.created_at.is_some() || msg.plan_path.is_some() => {
+                    break;
+                }
+                _ => seg.dim_progress = true,
+            }
+        }
     }
 
     pub fn set_scope_hidden(&mut self, end: usize, hidden: bool) {

@@ -1472,6 +1472,67 @@ fn long_reply_only_marks_the_start_after_tool_progress(compact: bool) {
     assert!(!style_of(&top, REPLY).add_modifier.contains(Modifier::DIM));
 }
 
+#[test_case(false, "output" ; "standalone_tool")]
+#[test_case(true, "Worked for" ; "compact_group")]
+fn finished_reply_dims_cached_tools(compact: bool, label: &str) {
+    const ID: &str = "call";
+    const REPLY: &str = "finished";
+    let mut panel = panel_with_tools(&[]);
+    panel.compact_tools = compact;
+    panel.push(DisplayMessage::new(DisplayRole::User, FIRST_TEXT.into()));
+    panel.tool_start(start(ID, BASH_TOOL_NAME));
+    panel.tool_done(done(ID));
+    panel.text_delta(REPLY);
+    panel.flush();
+    let before = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let tool = style_of(&before, label);
+    assert!(!tool.add_modifier.contains(Modifier::DIM));
+    assert!(panel.finish_reply(Some(0), None));
+    let after = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(style_of(&after, label), tool.add_modifier(Modifier::DIM));
+    for text in [FIRST_TEXT, REPLY] {
+        assert_eq!(style_of(&after, text), style_of(&before, text));
+    }
+    if compact {
+        assert!(style_of(&after, "✓").add_modifier.contains(Modifier::DIM));
+        assert_eq!(style_of(&after, "1 tool"), style_of(&before, "1 tool"));
+    }
+}
+
+#[test]
+fn replayed_reply_dims_scope_and_hidden_steps_only_in_its_turn() {
+    const ID: &str = "scope";
+    const STEPS: &str = "checking";
+    const OUTCOME: &str = "verified";
+    const REPLY: &str = "answer";
+    let mut panel = compact_panel();
+    let mut messages = vec![
+        DisplayMessage::new(DisplayRole::Assistant, FIRST_TEXT.into()),
+        DisplayMessage::new(DisplayRole::User, FOLLOW_UP_TEXT.into()),
+    ];
+    messages.extend(replayed_scope(ID, STEPS, OUTCOME));
+    let mut reply = DisplayMessage::new(DisplayRole::Assistant, REPLY.into());
+    reply.created_at = Some(0);
+    messages.push(reply);
+    panel.load_messages(messages);
+    let area = view_area();
+    let folded = render(&mut panel, area.width, area.height);
+    for text in ["Scope", OUTCOME] {
+        assert!(style_of(&folded, text).add_modifier.contains(Modifier::DIM));
+    }
+    for text in [FIRST_TEXT, FOLLOW_UP_TEXT, "╭", "▾", REPLY] {
+        assert!(!style_of(&folded, text).add_modifier.contains(Modifier::DIM));
+    }
+    let show = scope_control(&folded, "▾");
+    panel.handle_click(show.y, show.x, area);
+    let expanded = render(&mut panel, area.width, area.height);
+    assert!(
+        style_of(&expanded, STEPS)
+            .add_modifier
+            .contains(Modifier::DIM)
+    );
+}
+
 #[test]
 fn turn_stats_notice_renders_right_aligned_timestamp_for_today() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -3719,7 +3780,7 @@ fn style_of(terminal: &ratatui::Terminal<TestBackend>, text: &str) -> Style {
         .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
         .collect();
     let col = row.find(text).expect("row_of found the text");
-    buf.cell((col as u16, y)).unwrap().style()
+    buf[(row[..col].chars().count() as u16, y)].style()
 }
 
 const USER_BG_THEME: &str = r##"

@@ -1704,6 +1704,7 @@ impl MessagesPanel {
                     self.clock_format,
                     spacer.inner_width(self.viewport_width),
                 );
+                self.cache.dim_progress_before(seg, &self.messages);
             } else {
                 self.cache.clear();
             }
@@ -2244,7 +2245,8 @@ impl MessagesPanel {
                 Some(theme::current().user_bg)
             } else if seg.tool_id.is_some() {
                 Some(theme::current().tool_bg)
-            } else if let Some(index) = seg.msg_index
+            } else if !seg.dim_progress
+                && let Some(index) = seg.msg_index
                 && let Some([msg, next, ..]) = self.messages.get(index..)
                 && matches!(msg.role, DisplayRole::Assistant)
                 && msg.created_at.is_none()
@@ -3308,6 +3310,10 @@ impl MessagesPanel {
                     msg_width,
                 );
                 if let Some(divider) = turn_divider(i, msg, self.clock_format, msg_width) {
+                    if matches!(msg.role, DisplayRole::Assistant) {
+                        self.cache
+                            .dim_progress_before(self.cache.len(), &self.messages);
+                    }
                     let mut spacer = Segment::framed_spacer(seg_frame);
                     spacer.divider = Some(divider);
                     self.cache.push(spacer);

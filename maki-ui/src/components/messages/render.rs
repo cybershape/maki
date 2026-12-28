@@ -230,6 +230,9 @@ impl RenderCursor {
             return;
         }
         let mut base = style.unwrap_or_default();
+        if seg.dim_progress {
+            base = base.add_modifier(Modifier::DIM);
+        }
         if highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
