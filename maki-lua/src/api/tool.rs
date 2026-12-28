@@ -439,9 +439,9 @@ impl Tool for LuaTool {
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         let mut input = input.clone();
-        let injected = self.meta.name.as_ref() != TASK_TOOL_NAME
-            && schema_lacks_toolcall_reason(self.meta.schema);
-        let reason = strip_toolcall_reason(injected, &mut input);
+        let lacks_reason = schema_lacks_toolcall_reason(self.meta.schema);
+        let reason = strip_toolcall_reason(lacks_reason, &mut input)
+            .filter(|_| self.meta.name.as_ref() != TASK_TOOL_NAME);
         let validated = validate(self.meta.schema, input)?;
         let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
             Some(PermissionScopeKind::Field(field)) => {
@@ -2574,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_does_not_strip_reason_on_task_tool() {
+    fn parse_strips_stray_reason_on_task_tool_without_replacing_header() {
         let schema = try_from_json(&serde_json::json!({
             "type": "object",
             "additionalProperties": false,
@@ -2585,16 +2585,30 @@ mod tests {
         tool.meta.name = Arc::from(TASK_TOOL_NAME);
         tool.meta.schema = schema;
 
+        let inv = tool
+            .parse(&serde_json::json!({
+                "prompt": "hi",
+                TOOLCALL_REASON_FIELD: CALL_REASON,
+            }))
+            .expect("stray toolcall_reason on task must be stripped before validation");
+        assert_eq!(
+            inv.start_header().into_ready().text(),
+            TASK_TOOL_NAME,
+            "stray toolcall_reason must not override task's header"
+        );
+
         let err = match tool.parse(&serde_json::json!({
             "prompt": "hi",
+            "bad_key": "value",
             TOOLCALL_REASON_FIELD: CALL_REASON,
         })) {
             Err(err) => err.to_string(),
-            Ok(_) => panic!("unexpected toolcall_reason on task must fail"),
+            Ok(_) => panic!("unexpected key on task must still fail"),
         };
+        assert!(err.contains(r#"Unknown keys: "bad_key""#), "err: {err}");
         assert!(
-            err.contains(TOOLCALL_REASON_FIELD),
-            "task never gets injected reason, so it remains unknown: {err}"
+            !err.contains(TOOLCALL_REASON_FIELD),
+            "stripped toolcall_reason must not be reported as unknown: {err}"
         );
     }
 
