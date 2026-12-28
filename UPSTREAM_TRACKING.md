@@ -10,16 +10,23 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `6dacf1309855347bdb4048111481ccf205ad3982`
-  - **Commit date**: `Sun Dec 27 20:06:54 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `fix(agent): do not drop an owed compaction when the gauge dips`
+  - **Commit SHA**: `fe5f0b802e039e9b4f64497bb672149920b5bd2b`
+  - **Commit date**: `Mon Dec 28 03:00:28 2026 +0000`
+  - **Commit author**: `renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>`
+  - **Commit message**: `chore(deps): update dependency ruff to v0.17.8`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `6dacf130`:
+> `upstream/main` has been synchronized through commit `fe5f0b80`:
+>
+> Both commits after `6dacf130` were integrated:
+>
+> - `596b1071` (`chore(deps): update zbus to 6.9.0 and 5.19.1`, fixing RUSTSEC-2026-0724): updated `zbus` (`6.5.0` → `6.9.0`), `zbus_macros` (`6.5.0` → `6.9.0`), `zbus_utils` (`6.1.0` → `6.2.0`), `zruntime` (`0.2.4` → `0.2.5`), and added `zocket` `0.2.2` in `Cargo.lock` without touching unrelated dependencies or re-adding `zbus 5.x` (not used on this fork).
+> - `fe5f0b80` (`chore(deps): update dependency ruff to v0.17.8`): bumped `RUFF_VERSION` in `.github/workflows/python.yml` while keeping the fork's `workflow_dispatch` trigger.
+>
+> Previously, `upstream/main` was synchronized through commit `6dacf130`:
 >
 > The single commit after `7fa6d035` (`6dacf130`: `fix(agent): do not drop an owed compaction when the gauge dips`) was cherry-picked. Conflict and fork-compatibility resolutions:
 >
