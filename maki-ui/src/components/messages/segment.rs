@@ -107,6 +107,10 @@ impl HighlightKey {
     }
 }
 
+fn blank_line(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
+}
+
 pub(super) struct SvgPreview {
     pub image: InlineImage,
     pub row: Option<u16>,
@@ -114,7 +118,23 @@ pub(super) struct SvgPreview {
 
 pub(super) struct TurnDivider {
     pub msg_index: usize,
-    pub line: Line<'static>,
+    lines: [Line<'static>; 3],
+    visible: Range<usize>,
+}
+
+impl TurnDivider {
+    pub fn new(msg_index: usize, line: Line<'static>) -> Self {
+        let lines = [Line::default(), line, Line::default()];
+        Self {
+            msg_index,
+            visible: 0..lines.len(),
+            lines,
+        }
+    }
+
+    pub fn lines(&self) -> &[Line<'static>] {
+        &self.lines[self.visible.clone()]
+    }
 }
 
 #[derive(Default)]
@@ -295,7 +315,31 @@ impl Segment {
         self.gutter_spins
     }
 
+    pub fn starts_blank(&self, width: u16) -> bool {
+        let marker = self.gutter.as_ref().filter(|_| self.gutter_cols(width) > 0);
+        marker.is_none_or(|g| g.content.trim().is_empty())
+            && self.lines().first().is_some_and(blank_line)
+    }
+
+    pub fn ends_blank(&self, width: u16) -> bool {
+        let blank = match self.lines() {
+            [] => false,
+            [_] => self.starts_blank(width),
+            [.., last] => blank_line(last),
+        };
+        blank
+            && self.images.iter().all(|image| image.height() == 0)
+            && !self.svgs.iter().any(|svg| {
+                svg.row.is_some_and(|row| {
+                    row.saturating_add(svg.image.height()) == self.text_height(width)
+                })
+            })
+    }
+
     pub fn text_height(&self, width: u16) -> u16 {
+        if let Some(divider) = &self.divider {
+            return divider.lines().len() as u16;
+        }
         if let Some(c) = self.cached_height.get()
             && c.at_width == width
         {
@@ -783,6 +827,17 @@ impl SegmentCache {
             if hidden {
                 seg.release_images();
             }
+        }
+    }
+
+    pub fn set_divider_spacing(&mut self, index: usize, blank_above: bool, blank_below: bool) {
+        let Some(divider) = &mut self.segments[index].divider else {
+            return;
+        };
+        let visible = usize::from(blank_above)..divider.lines.len() - usize::from(blank_below);
+        if divider.visible != visible {
+            self.row_ends.truncate(index);
+            divider.visible = visible;
         }
     }
 

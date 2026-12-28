@@ -3368,22 +3368,38 @@ impl MessagesPanel {
             if rows >= row_budget {
                 return;
             }
-            if self.cache.get(i).is_some_and(|seg| seg.hidden_by_scope) {
+            let Some(seg) = self.reflowed_segment(i, width) else {
                 continue;
+            };
+            if seg.divider.is_some() {
+                self.fit_divider(i, width);
             }
-            rows += self.reflowed_height(i, width);
+            rows += u32::from(self.cache.segments()[i].height(width));
             self.send_pending_restore(i);
         }
     }
 
-    /// Reflows `seg_idx` if it is stale, then reports the height it draws at.
-    fn reflowed_height(&mut self, seg_idx: usize, width: u16) -> u32 {
-        if self.cache.get(seg_idx).is_some_and(|s| s.stale) {
-            self.reflow_segment(seg_idx, width);
+    fn reflowed_segment(&mut self, index: usize, width: u16) -> Option<&Segment> {
+        let seg = self.cache.get(index)?;
+        if seg.hidden_by_scope {
+            return None;
         }
+        if seg.stale {
+            self.reflow_segment(index, width);
+        }
+        self.cache.get(index)
+    }
+
+    fn fit_divider(&mut self, index: usize, width: u16) {
+        let blank_above = (0..index).rev().find_map(|i| {
+            let prev = self.reflowed_segment(i, width)?;
+            (prev.height(width) > 0).then(|| prev.ends_blank(width))
+        });
+        let blank_below = self
+            .reflowed_segment(index + 1, width)
+            .is_some_and(|next| next.starts_blank(width));
         self.cache
-            .get(seg_idx)
-            .map_or(0, |s| s.height(width) as u32)
+            .set_divider_spacing(index, blank_above.unwrap_or(false), blank_below);
     }
 
     /// The reflow window is what the reader is about to see, which makes it
@@ -3872,10 +3888,7 @@ fn turn_divider(
         line.push_span(" ");
         line.spans.extend(suffix);
     }
-    Some(Box::new(TurnDivider {
-        msg_index: index,
-        line,
-    }))
+    Some(Box::new(TurnDivider::new(index, line)))
 }
 
 /// Builds lines for a message, right-aligning the timestamp on the first line.

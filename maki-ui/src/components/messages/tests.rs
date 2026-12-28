@@ -1391,15 +1391,15 @@ fn user_clock_is_above_the_tinted_prompt(days_ago: u64) {
     let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let clock = format_message_timestamp(stamp, panel.clock_format);
     assert_eq!(clock.contains('-'), days_ago > 0);
-    assert_eq!(row_of(&terminal, &format!("{clock}{DIVIDER_TAIL}")), 0);
-    assert_eq!(row_of(&terminal, PROMPT), 1);
+    assert_eq!(row_of(&terminal, &format!("{clock}{DIVIDER_TAIL}")), 1);
+    assert_eq!(row_of(&terminal, PROMPT), 3);
     assert!(
         style_of(&terminal, PROMPT)
             .add_modifier
             .contains(Modifier::BOLD)
     );
     assert_eq!(
-        terminal.backend().buffer()[(1, 0)].fg,
+        terminal.backend().buffer()[(1, 1)].fg,
         theme::current().user.fg.unwrap()
     );
     assert_eq!(buffer_text(&terminal).matches(&clock).count(), 1);
@@ -1418,16 +1418,17 @@ fn user_message_wraps_at_full_body_width(text: &str, head: &str, tail: &str) {
     let expected = Buffer::with_lines([format!(" ❯ {head} "), format!("   {tail}")]);
     let terminal = render(&mut panel, width, VIEW_HEIGHT);
     let buffer = terminal.backend().buffer();
+    let start = row_of(&terminal, USER_MARKER_TEXT);
     for y in 0..expected.area.height {
         for x in 0..width {
-            assert_eq!(buffer[(x, y + 1)].symbol(), expected[(x, y)].symbol());
+            assert_eq!(buffer[(x, y + start)].symbol(), expected[(x, y)].symbol());
         }
     }
 }
 
 #[test_case(false ; "live")]
 #[test_case(true ; "already_flushed")]
-fn reply_divider_reuses_the_gap_and_aligns_on_resize(flush_first: bool) {
+fn turn_dividers_keep_one_blank_row_on_each_side_on_resize(flush_first: bool) {
     const PROMPT: &str = "ask";
     const REPLY: &str = "done";
     const ELAPSED: Duration = Duration::from_secs(84);
@@ -1442,20 +1443,26 @@ fn reply_divider_reuses_the_gap_and_aligns_on_resize(flush_first: bool) {
         panel.flush();
     }
     let live = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let row = row_of(&live, REPLY);
+    let prompt_row = row_of(&live, PROMPT);
+    let reply_row = row_of(&live, REPLY) + 2;
+    assert_eq!(reply_row, prompt_row + 4);
     assert_eq!(buffer_text(&live).matches(DIVIDER_ACCENT).count(), 1);
     panel.flush();
     assert!(panel.finish_reply(Some(now), Some(ELAPSED)));
     const CLOCK_ONLY_WIDTH: u16 = 18;
     for width in [VIEW_WIDTH, CLOCK_ONLY_WIDTH, 8, GROUP_RESIZE_WIDE] {
         let terminal = render(&mut panel, width, VIEW_HEIGHT);
-        assert_eq!(row_of(&terminal, REPLY), row);
         let text = buffer_text(&terminal);
-        let dividers: Vec<_> = text
-            .lines()
-            .filter(|line| line.contains(DIVIDER_ACCENT))
-            .collect();
-        assert_eq!(dividers.len(), 2, "{text}");
+        assert_eq!(row_of(&terminal, PROMPT), prompt_row);
+        assert_eq!(row_of(&terminal, REPLY), reply_row);
+        let rows: Vec<_> = text.lines().collect();
+        let dividers = [prompt_row, reply_row].map(|body| {
+            let row = usize::from(body - 2);
+            assert!(rows[row - 1].trim().is_empty(), "{text}");
+            assert!(rows[row].contains(DIVIDER_ACCENT), "{text}");
+            assert!(rows[row + 1].trim().is_empty(), "{text}");
+            rows[row]
+        });
         let tail_col = |line: &str| line.split_once(DIVIDER_TAIL).map(|(s, _)| s.cell_width());
         assert_eq!(tail_col(dividers[0]), tail_col(dividers[1]));
         assert_eq!(dividers[1].contains("1m24s · "), width >= VIEW_WIDTH);
@@ -1464,16 +1471,55 @@ fn reply_divider_reuses_the_gap_and_aligns_on_resize(flush_first: bool) {
             width >= CLOCK_ONLY_WIDTH
         );
         assert_eq!(
-            terminal.backend().buffer()[(1, row - 1)].fg,
+            terminal.backend().buffer()[(1, reply_row - 2)].fg,
             theme::current().assistant_prefix.fg.unwrap()
         );
     }
     let area = Rect::new(0, 0, GROUP_RESIZE_WIDE, VIEW_HEIGHT);
-    let sel = make_sel(&panel, area, (1, 0), (row.into(), VIEW_WIDTH));
+    let sel = make_sel(
+        &panel,
+        area,
+        (prompt_row.into(), 0),
+        (reply_row.into(), VIEW_WIDTH),
+    );
     assert_eq!(
         panel.extract_selection_text(&sel, area),
         format!("{PROMPT}\n\n{REPLY}")
     );
+}
+
+#[test]
+fn turn_divider_reuses_a_blank_first_row_when_the_gutter_is_hidden() {
+    const BODY: &str = "ok";
+    let mut panel = panel_with_tools(&[]);
+    let mut msg = DisplayMessage::new(DisplayRole::User, format!(" \n{BODY}"));
+    msg.created_at = Some(0);
+    panel.push(msg);
+    let terminal = render(&mut panel, GUTTER_COLS + 2, VIEW_HEIGHT);
+    assert_eq!(row_of(&terminal, BODY), row_of(&terminal, "━") + 2);
+}
+
+#[test_case(DisplayRole::User ; "prompt")]
+#[test_case(DisplayRole::Assistant ; "reply")]
+fn turn_divider_reuses_a_blank_row_at_the_end_of_tool_output(role: DisplayRole) {
+    const ID: &str = "call";
+    const OUTPUT: &str = "tool result";
+    const BODY: &str = "next message";
+    let mut panel = panel_with_tools(&[(ID, BASH_TOOL_NAME)]);
+    panel.tool_done(done(ID));
+    let mut msg = DisplayMessage::new(role, format!("\n{BODY}"));
+    msg.created_at = Some(0);
+    panel.push(msg);
+
+    for trailing in [Some("  "), None, Some("")] {
+        let mut lines = vec![snap_line(OUTPUT)];
+        lines.extend(trailing.map(snap_line));
+        panel.tool_snapshot(ID, BufferSnapshot::from_arc(Arc::new(lines)), None);
+        let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        let divider = row_of(&terminal, DIVIDER_ACCENT);
+        assert_eq!(divider, row_of(&terminal, OUTPUT) + 2);
+        assert_eq!(row_of(&terminal, BODY), divider + 2);
+    }
 }
 
 #[test_case(false ; "expanded")]
@@ -1499,7 +1545,7 @@ fn long_reply_only_marks_the_start_after_tool_progress(compact: bool) {
     assert!(!buffer_text(&bottom).contains(DIVIDER_ACCENT));
     panel.scroll_to_top();
     let top = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(row_of(&top, DIVIDER_ACCENT) + 1, row_of(&top, REPLY));
+    assert_eq!(row_of(&top, DIVIDER_ACCENT) + 2, row_of(&top, REPLY));
     assert!(
         style_of(&top, PROGRESS)
             .add_modifier
