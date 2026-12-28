@@ -1474,22 +1474,34 @@ fn long_reply_only_marks_the_start_after_tool_progress(compact: bool) {
 
 #[test_case(false, "output" ; "standalone_tool")]
 #[test_case(true, "Worked for" ; "compact_group")]
-fn finished_reply_dims_cached_tools(compact: bool, label: &str) {
+fn progress_and_tools_dim_together_when_reply_finishes(compact: bool, label: &str) {
     const ID: &str = "call";
+    const PROGRESS: &str = "checking";
     const REPLY: &str = "finished";
     let mut panel = panel_with_tools(&[]);
     panel.compact_tools = compact;
     panel.push(DisplayMessage::new(DisplayRole::User, FIRST_TEXT.into()));
+    panel.text_delta(PROGRESS);
     panel.tool_start(start(ID, BASH_TOOL_NAME));
+    let running = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        !style_of(&running, PROGRESS)
+            .add_modifier
+            .contains(Modifier::DIM)
+    );
     panel.tool_done(done(ID));
     panel.text_delta(REPLY);
+    let streaming = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     panel.flush();
     let before = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    let tool = style_of(&before, label);
-    assert!(!tool.add_modifier.contains(Modifier::DIM));
     assert!(panel.finish_reply(Some(0), None));
     let after = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    assert_eq!(style_of(&after, label), tool.add_modifier(Modifier::DIM));
+    for text in [PROGRESS, label] {
+        let style = style_of(&streaming, text);
+        assert!(!style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(style_of(&before, text), style);
+        assert_eq!(style_of(&after, text), style.add_modifier(Modifier::DIM));
+    }
     for text in [FIRST_TEXT, REPLY] {
         assert_eq!(style_of(&after, text), style_of(&before, text));
     }

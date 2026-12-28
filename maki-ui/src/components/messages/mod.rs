@@ -2245,18 +2245,6 @@ impl MessagesPanel {
                 Some(theme::current().user_bg)
             } else if seg.tool_id.is_some() {
                 Some(theme::current().tool_bg)
-            } else if !seg.dim_progress
-                && let Some(index) = seg.msg_index
-                && let Some([msg, next, ..]) = self.messages.get(index..)
-                && matches!(msg.role, DisplayRole::Assistant)
-                && msg.created_at.is_none()
-                && msg.plan_path.is_none()
-                && matches!(
-                    next.role,
-                    DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) | DisplayRole::ScopeDivider(_)
-                )
-            {
-                Some(Style::default().add_modifier(Modifier::DIM))
             } else {
                 None
             };
