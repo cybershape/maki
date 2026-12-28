@@ -8,12 +8,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::MessagesPanel;
 use crate::components::modal::{BORDER, clear_area};
-use crate::components::scrollbar;
 use crate::theme;
 use crate::wrap::split_first_row;
 
 const MIN_WIDTH: u16 = 24;
-pub(super) const NAV_COLS: u16 = 2;
 const TICK_WIDTH: u16 = 5;
 const PREVIEW_WIDTH: u16 = 54;
 const PREVIEW_ROWS: u16 = 3;
@@ -56,13 +54,13 @@ impl MessagesPanel {
     pub(super) fn transcript_width(&mut self, area: Rect) -> u16 {
         if area.width < MIN_WIDTH
             || area.height <= BORDER
-            || !scrollbar::is_enabled()
+            || !self.show_input_timeline
             || !self.has_user_message()
         {
             self.timeline = Timeline::default();
             return area.width;
         }
-        area.width - NAV_COLS
+        area.width - 1 - u16::from(self.show_scrollbar)
     }
 
     pub(crate) fn click_timeline(&mut self, pos: Position) -> bool {
@@ -106,7 +104,7 @@ impl MessagesPanel {
         };
         let timeline = &mut self.timeline;
         let height = count.min(usize::from(area.height)) as u16;
-        let x = area.right() - NAV_COLS;
+        let x = area.right();
         if timeline.hovered.is_none()
             || timeline.track.x != x
             || timeline.track.y < area.y
@@ -152,7 +150,7 @@ impl MessagesPanel {
 }
 
 fn render_preview(frame: &mut Frame, area: Rect, row: u16, index: usize, count: usize, text: &str) {
-    let right = area.right() - NAV_COLS - TICK_WIDTH;
+    let right = area.right() - TICK_WIDTH;
     let width = PREVIEW_WIDTH.min(right - area.x);
     let body = width - BORDER - 2 * PREVIEW_PADDING;
     let rows = PREVIEW_ROWS.min(area.height - BORDER);
@@ -171,7 +169,7 @@ fn render_preview(frame: &mut Frame, area: Rect, row: u16, index: usize, count: 
         .title_style(t.panel_title)
         .style(Style::new().bg(t.background).fg(t.foreground));
     let left = popup.x.saturating_sub(1).max(area.x);
-    let backdrop = Rect::new(left, top, area.right() - NAV_COLS - left, height);
+    let backdrop = Rect::new(left, top, area.right() - left, height);
     clear_area(frame, backdrop);
     frame
         .buffer_mut()

@@ -772,6 +772,7 @@ impl ThemePair {
 pub struct UiFileConfig {
     pub splash_animation: Option<bool>,
     pub scrollbar: Option<bool>,
+    pub input_timeline: Option<bool>,
     pub inline_images: Option<bool>,
     pub mermaid_theme: Option<MermaidTheme>,
     pub notifications: Option<NotificationMethod>,
@@ -1525,6 +1526,12 @@ pub struct UiConfig {
 
     #[config(
         default = true,
+        desc = "Show marks along the right edge of the chat. Hover to preview a user message or click to jump to it, even when the scrollbar is hidden"
+    )]
+    pub input_timeline: bool,
+
+    #[config(
+        default = true,
         desc = "Render inline images in terminals with graphics support, falling back to an [image] line where nothing else names the image"
     )]
     pub inline_images: bool,
@@ -1640,6 +1647,7 @@ impl UiConfig {
         Self {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
+            input_timeline: f.input_timeline.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
             mermaid_theme: f.mermaid_theme.unwrap_or_default(),
             notifications: f.notifications.unwrap_or_default(),
@@ -5669,6 +5677,19 @@ mod tests {
     #[test_case("${A} ${NOT_CLOSED", &["A"] ; "unterminated_skipped")]
     fn env_var_refs_names(value: &str, expected: &[&str]) {
         assert_eq!(env_var_refs(value).collect::<Vec<_>>(), expected);
+    }
+
+    #[test_case("scrollbar = false", true, false ; "hide_scrollbar")]
+    #[test_case("input_timeline = false", false, true ; "hide_timeline")]
+    fn input_timeline_and_scrollbar_default_on_independently(
+        settings: &str,
+        timeline: bool,
+        scrollbar: bool,
+    ) {
+        let parsed: RawConfig = toml::from_str(&format!("[ui]\n{settings}")).unwrap();
+        let cfg = UiConfig::from_file(parsed.ui);
+        assert_eq!(cfg.input_timeline, timeline);
+        assert_eq!(cfg.scrollbar, scrollbar);
     }
 
     #[test]

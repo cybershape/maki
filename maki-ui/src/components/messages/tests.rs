@@ -1,5 +1,4 @@
 use super::segment::{self, GUTTER_COLS};
-use super::timeline::NAV_COLS;
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
@@ -35,6 +34,7 @@ const UNDECODABLE_IMAGE: &str = "invalid image";
 const INDEX_HEADER: &str = "~/src/agents/maki/README.md (16 lines)";
 const VIEW_WIDTH: u16 = 80;
 const VIEW_HEIGHT: u16 = 24;
+const DEFAULT_NAV_COLS: u16 = 2;
 const GROUP_RESIZE_WIDE: u16 = 120;
 const GROUP_RESIZE_NARROW: u16 = 40;
 const GROUP_RESIZE_TEXT: &str =
@@ -835,13 +835,49 @@ fn has_scrollbar_thumb(terminal: &ratatui::Terminal<TestBackend>) -> bool {
     })
 }
 
+#[test_case(true, true, DEFAULT_NAV_COLS ; "both")]
+#[test_case(true, false, 1 ; "timeline_only")]
+#[test_case(false, true, 0 ; "scrollbar_only")]
+#[test_case(false, false, 0 ; "neither")]
+fn input_timeline_and_scrollbar_are_independent(
+    input_timeline: bool,
+    scrollbar: bool,
+    reserved: u16,
+) {
+    let config = UiConfig {
+        input_timeline,
+        scrollbar,
+        ..UiConfig::default()
+    };
+    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::User, "first input".into()));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "line\n".repeat(usize::from(VIEW_HEIGHT)),
+    ));
+    panel.push(DisplayMessage::new(DisplayRole::User, "last input".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.viewport_width, VIEW_WIDTH - reserved);
+    assert_eq!(has_scrollbar_thumb(&terminal), scrollbar);
+    assert!(!buffer_text(&terminal).contains("first input"));
+
+    let pos = Position::new(VIEW_WIDTH - 1 - u16::from(scrollbar), VIEW_HEIGHT / 2 - 1);
+    panel.hover_messages(Some(pos), view_area());
+    assert_eq!(view_text(&mut panel).contains("1 / 2"), input_timeline);
+    assert_eq!(panel.click_timeline(pos), input_timeline);
+    assert_eq!(
+        view_text(&mut panel).contains("first input"),
+        input_timeline
+    );
+}
+
 #[test_case(20, VIEW_HEIGHT ; "narrow")]
 #[test_case(VIEW_WIDTH, 2 ; "short")]
 fn input_timeline_releases_space_and_hover_on_resize(width: u16, height: u16) {
     let mut panel = panel_with_tools(&[]);
     panel.push(DisplayMessage::new(DisplayRole::User, "first".into()));
     rebuild(&mut panel);
-    let pos = Position::new(VIEW_WIDTH - NAV_COLS, (VIEW_HEIGHT - 1) / 2);
+    let pos = Position::new(VIEW_WIDTH - DEFAULT_NAV_COLS, (VIEW_HEIGHT - 1) / 2);
     panel.hover_messages(Some(pos), view_area());
     assert!(panel.timeline.is_hovered());
     render(&mut panel, width, height);
@@ -858,7 +894,7 @@ fn input_timeline_clears_the_gap_beside_the_preview_and_restores_text_on_leave()
         "x".repeat(usize::from(VIEW_WIDTH * VIEW_HEIGHT)),
     ));
     let original = view_text(&mut panel);
-    let pos = Position::new(VIEW_WIDTH - NAV_COLS, (VIEW_HEIGHT - 1) / 2);
+    let pos = Position::new(VIEW_WIDTH - DEFAULT_NAV_COLS, (VIEW_HEIGHT - 1) / 2);
     panel.hover_messages(Some(pos), view_area());
     assert!(view_text(&mut panel).contains("│ ━━━━━"));
     panel.hover_messages(None, view_area());
@@ -877,7 +913,7 @@ fn input_timeline_rebuilds_after_transcript_edits() {
         DisplayMessage::new(DisplayRole::Assistant, "reply".into()),
     );
     rebuild(&mut panel);
-    let pos = Position::new(VIEW_WIDTH - NAV_COLS, VIEW_HEIGHT / 2 - 1);
+    let pos = Position::new(VIEW_WIDTH - DEFAULT_NAV_COLS, VIEW_HEIGHT / 2 - 1);
     panel.hover_messages(Some(pos), view_area());
     let preview = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
     assert!(preview.contains("1 / 2"));
@@ -3825,7 +3861,7 @@ fn user_message_uses_user_bg_and_user_text() {
     for row in [row_of(&terminal, "hello"), row_of(&terminal, "world")] {
         assert_eq!(buf[(1, row)].bg, user_bg);
         assert_eq!(buf[(last_text_col, row)].bg, user_bg);
-        assert_ne!(buf[(VIEW_WIDTH - NAV_COLS, row)].bg, user_bg);
+        assert_ne!(buf[(VIEW_WIDTH - DEFAULT_NAV_COLS, row)].bg, user_bg);
     }
     assert_eq!(style_of(&terminal, "hello").fg, Some(user_fg));
     assert_eq!(style_of(&terminal, "reply").fg, Some(assistant_fg));

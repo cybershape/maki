@@ -75,6 +75,7 @@ All fields are optional. Typos in field names cause an error right away.
 |-------|------|---------|-----|-------------|
 | `splash_animation` | bool | `true` | - | Show splash animation on startup |
 | `scrollbar` | bool | `true` | - | Show vertical scrollbar in scrollable areas |
+| `input_timeline` | bool | `true` | - | Show marks along the right edge of the chat. Hover to preview a user message or click to jump to it, even when the scrollbar is hidden |
 | `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support, falling back to an [image] line where nothing else names the image |
 | `mermaid_theme` | string | `default` | - | Theme for inline Mermaid diagrams on graphics terminals: default, base, dark, forest, or neutral |
 | `notifications` | string | `auto` | - | Notification method: auto, osc9, bell, notify, or off |

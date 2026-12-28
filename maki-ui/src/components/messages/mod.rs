@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
+use super::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::{STREAMING_MAX_LINE_BYTES, StreamingContent};
 use super::thinking;
 use maki_agent::agent::spine::{SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, is_scope_tool};
@@ -124,6 +124,8 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
+    show_scrollbar: bool,
+    show_input_timeline: bool,
     timeline: Timeline,
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
@@ -205,6 +207,8 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w),
             cache: SegmentCache::new(),
+            show_scrollbar: ui_config.scrollbar,
+            show_input_timeline: ui_config.input_timeline,
             timeline: Timeline::default(),
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
@@ -2311,9 +2315,9 @@ impl MessagesPanel {
         }
 
         if width < area.width {
-            self.render_timeline(frame, area);
+            self.render_timeline(frame, Rect { width, ..area });
         }
-        if scrollbar::is_enabled() {
+        if self.show_scrollbar {
             let (total_rows, top) = self.cache.scrollbar_rows(width, self.scroll.seg);
             if total_rows > u32::from(area.height) {
                 render_vertical_scrollbar(
