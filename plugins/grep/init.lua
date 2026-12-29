@@ -24,9 +24,9 @@ local DELIMITER_ERR_SUBSTRS = {
   "repetition quantifier expects a valid decimal",
 }
 local INVALID_REGEX_HINT =
-  "\n\nHint: Check balanced parentheses and backslash escapes. Inside `code_execution`, pass patterns via `vars` (e.g. `vars.pat`) instead of inline JS strings; backslashes in JSON `vars` arguments must be written `\\\\`."
+  "\n\nHint: Check balanced parentheses and backslash escapes. Inside `code_execution`, pass patterns as a JS `/regex/` literal (e.g. `pattern: /\\bfoo\\(/`, flags: `i`, `m`, `s`; escape literal `/` as `\\/`) or via `vars` (e.g. `vars.pat`, writing backslashes in JSON `vars` arguments as `\\\\`) instead of inline JS strings."
 local DELIMITER_REGEX_HINT =
-  '\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). Inside `code_execution`, normal JS quotes strip `\\(` to `(` and turn `\\b` into backspace `U+0008`; pass the pattern via `vars` (e.g. `vars.pat`) instead (writing backslashes in JSON `vars` arguments as `\\\\`, e.g. `"\\\\b"`, `"\\\\("`).'
+  '\n\nHint: Check balanced parentheses and backslash escapes, or escape literal `(`, `)`, `[`, `]`, `{`, `}` (e.g. `\\(` or `\\{`). Inside `code_execution`, normal JS quotes strip `\\(` to `(` and turn `\\b` into backspace `U+0008`; pass the pattern as a JS `/regex/` literal (e.g. `pattern: /\\bfoo\\(/`, flags: `i`, `m`, `s`; escape literal `/` as `\\/`) or via `vars` (e.g. `vars.pat`, writing backslashes in JSON `vars` arguments as `\\\\`, e.g. `"\\\\b"`, `"\\\\("`).'
 
 local function has_delimiter_error(msg)
   for _, substr in ipairs(DELIMITER_ERR_SUBSTRS) do

@@ -73,8 +73,7 @@ local JS_OBJECT_KEY_HINT =
   '\n\nHint: Tool calls take a single options object with explicit `key: value` pairs for every argument (e.g. `edit({ path: "...", old_string: "...", new_string: "..." })`). Never pass bare positional values inside `{ ... }`.'
 local JS_GATHER_BRACKET_HINT =
   "\n\nHint: `gather(...)` takes comma-separated arguments closed with `)`, not `])`, unless you opened `gather([...])`."
-local JS_GATHER_UNCLOSED_HINT =
-  "\n\nHint: `gather(...)` is missing a closing `)` before the end of the script."
+local JS_GATHER_UNCLOSED_HINT = "\n\nHint: `gather(...)` is missing a closing `)` before the end of the script."
 local JS_REGEX_FLAGS_HINT =
   "\n\nHint: Invalid regex flags or an unexpected token after `/regex/` usually mean an unescaped `/` inside a `/regex/` literal terminated it early. Escape literal slashes as `\\/` (e.g. `/foo\\/bar/`), or pass the pattern via `vars`."
 local JS_REGEX_UNCLOSED_HINT =
@@ -125,7 +124,7 @@ local GREP_WRAPPER = [[globalThis.grep = (raw => input => {
 })(globalThis.grep);
 ]]
 local GREP_ESCAPE_FOOTER =
-  "\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns as a JS `/regex/` literal (e.g. `pattern: /\\bfoo\\(/`, flags: `i`, `m`, `s`; escape literal `/` as `\\/`) or via `vars` (e.g. `vars: { pat: \"\\\\bfoo\\\\(\" }`, `pattern: vars.pat`) instead of inline JS strings."
+  '\n\nNote: A nested `grep` failed due to JS/JSON string escaping. Pass regex patterns as a JS `/regex/` literal (e.g. `pattern: /\\bfoo\\(/`, flags: `i`, `m`, `s`; escape literal `/` as `\\/`) or via `vars` (e.g. `vars: { pat: "\\\\bfoo\\\\(" }`, `pattern: vars.pat`) instead of inline JS strings.'
 local GREP_INVALID_REGEX_SUBSTR = "invalid regex pattern"
 local GREP_CTRL_CHAR_SUBSTR = "pattern contains"
 local GREP_EXCLUDE_ERR_SUBSTR = "in exclude_lines"

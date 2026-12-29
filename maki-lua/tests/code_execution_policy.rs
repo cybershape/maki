@@ -2874,6 +2874,7 @@ const NESTED_GREP_BALANCED_HINT: &str = "Check balanced parentheses and backslas
 const NESTED_GREP_DELIMITER_HINT: &str = "strip `\\(` to `(`";
 const NESTED_GREP_WORD_BOUNDARY_HINT: &str = "into backspace `U+0008`";
 const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
+const NESTED_GREP_REGEX_LITERAL_HINT: &str = "pattern: /\\bfoo\\(/";
 const NESTED_GREP_ESCAPING_NOTE: &str = "backslashes in JSON `vars`";
 const NESTED_GREP_JS_QUOTE_NOTE: &str = "JS string note: Normal quotes stripped";
 
@@ -2982,6 +2983,10 @@ fn nested_grep_delimiter_hint_targets_literal_brackets(pattern: &str, expect_del
     assert!(
         err.contains(NESTED_GREP_ESCAPING_NOTE),
         "expected JSON String.raw escaping note for {pattern:?}: {err}"
+    );
+    assert!(
+        err.contains(NESTED_GREP_REGEX_LITERAL_HINT),
+        "expected /regex/ literal guidance for {pattern:?}: {err}"
     );
     assert!(
         err.contains("vars.pat"),

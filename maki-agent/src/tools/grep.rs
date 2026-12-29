@@ -24,6 +24,16 @@ const DEFAULT_MAX_LINE_BYTES: usize = 500;
 
 const INVALID_REGEX_CTRL_PREFIX: &str = "pattern contains";
 const INVALID_REGEX_ESCAPING_NOTE: &str = "pass as a JS `/regex/` literal or via `vars` in `code_execution` (writing backslashes in JSON `vars` arguments as `\\\\`), never inside inline JS strings";
+const LOOKAROUND_ERR_SUBSTR: &str = "look-around";
+const LOOKAROUND_HINT: &str = "Rust regex does not support lookaround (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`); use a plain pattern or filter matches after searching.";
+
+fn append_lookaround_hint(mut msg: String) -> String {
+    if msg.contains(LOOKAROUND_ERR_SUBSTR) {
+        msg.push_str("\n\nHint: ");
+        msg.push_str(LOOKAROUND_HINT);
+    }
+    msg
+}
 
 fn control_char_hint(byte: u8) -> Option<&'static str> {
     match byte {
@@ -127,11 +137,12 @@ fn search_files<T>(
     );
 
     let matcher = if is_multiline {
-        RegexMatcher::new(&params.pattern).map_err(|e| format!("{INVALID_REGEX}: {e}"))?
+        RegexMatcher::new(&params.pattern)
+            .map_err(|e| append_lookaround_hint(format!("{INVALID_REGEX}: {e}")))?
     } else {
         RegexMatcher::new_line_matcher(&params.pattern)
             .or_else(|_| RegexMatcher::new(&params.pattern))
-            .map_err(|e| format!("{INVALID_REGEX}: {e}"))?
+            .map_err(|e| append_lookaround_hint(format!("{INVALID_REGEX}: {e}")))?
     };
 
     let exclude = params
@@ -139,7 +150,7 @@ fn search_files<T>(
         .as_deref()
         .map(Regex::new)
         .transpose()
-        .map_err(|e| format!("{INVALID_EXCLUDE_PREFIX} {e}"))?;
+        .map_err(|e| append_lookaround_hint(format!("{INVALID_EXCLUDE_PREFIX} {e}")))?;
 
     let patterns: Vec<&str> = params.include.as_deref().into_iter().collect();
     let walker = walk_builder(&search_path, &patterns)?;
@@ -694,15 +705,35 @@ mod tests {
         );
     }
 
-    #[test_case("(" ; "unclosed_group")]
-    #[test_case("*.test.ts" ; "glob_passed_to_exclude")]
-    fn invalid_exclude_is_reported(exclude: &str) {
+    #[test_case("(", false ; "unclosed_group")]
+    #[test_case("*.test.ts", false ; "glob_passed_to_exclude")]
+    #[test_case("^(?!x)", true ; "negative_lookahead_in_exclude")]
+    #[test_case("(?<=foo)bar", true ; "positive_lookbehind_in_exclude")]
+    fn invalid_exclude_is_reported(exclude: &str, expect_lookaround_hint: bool) {
         let params = GrepParams {
             exclude: Some(exclude.into()),
             ..GrepParams::new(NEEDLE.into())
         };
         let err = grep_search(params).unwrap_err();
         assert!(err.starts_with(INVALID_EXCLUDE_PREFIX), "got: {err}");
+        assert_eq!(
+            err.contains(LOOKAROUND_HINT),
+            expect_lookaround_hint,
+            "lookaround hint mismatch for {exclude:?}: {err}"
+        );
+    }
+
+    #[test_case("^(?!foo)bar", true ; "negative_lookahead_in_pattern")]
+    #[test_case("foo(?=bar)", true ; "positive_lookahead_in_pattern")]
+    #[test_case("(", false ; "unclosed_group_in_pattern")]
+    fn invalid_pattern_lookaround_hint(pattern: &str, expect_lookaround_hint: bool) {
+        let err = grep_search(GrepParams::new(pattern.into())).unwrap_err();
+        assert!(err.starts_with(INVALID_REGEX), "got: {err}");
+        assert_eq!(
+            err.contains(LOOKAROUND_HINT),
+            expect_lookaround_hint,
+            "lookaround hint mismatch for {pattern:?}: {err}"
+        );
     }
 
     #[test_case("\x08",         Some("U+0008") ; "bare_backspace")]
