@@ -766,7 +766,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     );
     assert_ended(&host, chat.id, second, CANCELLED_TASK, true);
     let notices = poll_until("the stopped subagent never reported", || {
-        Some(chat.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
+        chat.mailbox.claim_wake().then(|| chat.mailbox.drain())
     });
     let [notice] = &notices[..] else {
         panic!("one part notice: {notices:?}");

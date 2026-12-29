@@ -1698,7 +1698,8 @@ mod tests {
 
         assert!(value);
         assert_eq!(error, None);
-        let messages = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        let messages = mailbox.drain();
         assert_eq!(messages[0].display_text.as_deref(), expected);
         assert_eq!(messages[0].first_text_content(), Some(TEXT));
     }
@@ -1717,7 +1718,7 @@ mod tests {
 
         assert!(value);
         assert_eq!(error, None);
-        assert_eq!(mailbox.claim_wake().len(), 1);
+        assert!(mailbox.claim_wake());
     }
 
     #[test]

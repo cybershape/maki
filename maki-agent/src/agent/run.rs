@@ -607,7 +607,13 @@ impl<'h> Agent<'h> {
         }
     }
 
+    /// A run that was cut leaves the notices to the next one. If a `/reload` or
+    /// a quit cut it, the session may be saved already, and whatever lands after
+    /// that is lost.
     fn land_mailbox(&mut self, mut wake: bool) -> Result<(), AgentError> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
         let Some(mailbox) = self.mailbox.clone() else {
             return Ok(());
         };
@@ -2908,13 +2914,14 @@ mod tests {
         match path {
             NoticePath::WakePreamble => {
                 input.message.clear();
-                input.preamble = mailbox.claim_wake();
+                input.preamble = mailbox.drain();
             }
             NoticePath::WakeBatchedWithPrompt => {
+                assert!(mailbox.claim_wake());
                 input.earlier = vec![EarlierInput {
                     message: String::new(),
                     images: Vec::new(),
-                    preamble: mailbox.claim_wake(),
+                    preamble: Vec::new(),
                     source: InputSource::Tui,
                 }];
             }
@@ -3111,9 +3118,32 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert!(observations(&history).is_empty());
         assert!(notice_lines(&drain_events(&mut event_rx)).is_empty());
-        let woken = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        let woken = mailbox.drain();
         assert_eq!(woken.len(), 1);
         assert_eq!(woken[0].first_text_content(), Some(NOTICE_BODY));
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_before_it_reads_its_notices_leaves_them_queued() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::notify(id, NOTICE_BODY.into(), None, true).unwrap();
+        assert!(mailbox.claim_wake());
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.mailbox = Some(mailbox.clone());
+        let mut agent = agent.with_cancel(cancel);
+        let mut input = default_input();
+        input.message.clear();
+
+        assert_eq!(agent.run(input).await.unwrap(), DoneReason::Cancelled);
+        drop(agent);
+
+        assert!(observations(&history).is_empty());
+        assert_eq!(mailbox.drain().len(), 1);
     }
 
     fn drain_events(rx: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {

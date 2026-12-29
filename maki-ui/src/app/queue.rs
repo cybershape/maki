@@ -397,21 +397,18 @@ impl App {
     }
 
     pub(crate) fn start_woken_run(&mut self) -> Vec<Action> {
-        if !self.takes_wake() || !self.live_mailbox().is_some_and(SessionMailbox::has_wake) {
+        if !self.takes_wake() || !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
             return Vec::new();
         }
-        self.start_mailbox_run(Vec::new())
+        self.start_mailbox_run()
     }
 
-    pub(super) fn start_mailbox_run(
-        &mut self,
-        preamble: Vec<maki_providers::Message>,
-    ) -> Vec<Action> {
-        let mut input = self.build_agent_input(&QueuedMessage {
+    /// The input is empty, as the run reads the notices out of the mailbox.
+    pub(super) fn start_mailbox_run(&mut self) -> Vec<Action> {
+        let input = self.build_agent_input(&QueuedMessage {
             text: String::new(),
             images: Vec::new(),
         });
-        input.preamble = preamble;
         self.start_run(input, String::new())
     }
 

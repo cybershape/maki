@@ -388,7 +388,14 @@ impl World {
         push_prompt(&self.handles, run_id, text);
     }
 
+    /// What the event loop does for an idle chat whose mailbox holds a wake:
+    /// claim it and start a run without a prompt, which reads the notices.
+    fn claim_wake(&self) -> bool {
+        self.handles.mailbox().claim_wake()
+    }
+
     fn start_wake_run(&self, run_id: u64, displayed: bool) {
+        assert!(self.claim_wake(), "{NO_WAKE}");
         self.handles.queue.push(QueueItem::Message(QueuedInput {
             text: String::new(),
             input: AgentInput {
@@ -548,7 +555,7 @@ impl World {
 
     #[track_caller]
     fn assert_no_wake_left(&self) {
-        assert!(!self.handles.mailbox().has_wake());
+        assert!(!self.claim_wake());
     }
 }
 
@@ -588,6 +595,10 @@ fn a_moved_call_whose_turn_ends_wakes_the_chat_with_its_result() {
     let observations = wake_request.observations();
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].first_text_content(), Some(text.as_str()));
+    assert_eq!(
+        observations[0].display_text.as_deref(),
+        Some(display.as_str())
+    );
     assert_append_only(&first, &receipt_request);
     assert_append_only(&receipt_request, &wake_request);
     assert_eq!(
@@ -820,11 +831,10 @@ fn esc_leaves_moved_work_running() {
 
     world.finish_moved_call();
     assert_eq!(world.task_done().output.as_text(), FINAL_REPLY);
-    let mailbox = world.handles.mailbox();
-    assert!(mailbox.has_wake(), "{NO_WAKE}");
-    let preamble = mailbox.peek();
-    assert_eq!(preamble.len(), 1);
+    assert!(world.claim_wake(), "{NO_WAKE}");
+    let notices = world.handles.mailbox().drain();
+    assert_eq!(notices.len(), 1);
     let text = expected_text(FINAL_REPLY);
-    assert_eq!(preamble[0].body, text);
+    assert_eq!(notices[0].first_text_content(), Some(text.as_str()));
     world.assert_no_more_requests();
 }
