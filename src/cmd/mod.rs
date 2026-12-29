@@ -208,6 +208,7 @@ async fn cli_stack_for_project(
                 .into_config(&names(host)?)
                 .context("invalid config")?;
             config.permissions = load_permissions(project);
+            warnings.extend(config.permissions.faults.iter().cloned());
             config.validate()?;
             install_context_ceiling(config.context_window);
             Ok(config)

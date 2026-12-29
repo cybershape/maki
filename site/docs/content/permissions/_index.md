@@ -118,7 +118,11 @@ deny = ["admin_delete"]
 
 Each tool gets its own section with `allow` and `deny` arrays. Values are glob-like scope patterns.
 
-> **Note:** In MCP server sections (`[mcp.*]`), `allow` and `deny` take tool names only. Set a server-wide default with `default = "allow"` or `default = "deny"`. Native tool sections (e.g. `[bash]`) also accept `allow = true`.
+> **Check your deny rules with `/permissions`.** When Maki starts or reloads, it names each file and key it cannot use. The UI shows a dialog, and `maki -p`, the SDK mode and ACP print to stderr.
+>
+> - A file with a syntax error is skipped as a whole, deny rules included.
+> - In a section with a wrong value, such as `deny = "rm *"` without the brackets, only the deny rules Maki can read apply. Maki does not change such a section, so correct it by hand.
+> - A misspelled key, such as `denny`, is ignored. Maki does not check the names of tools, so `[Bash]` applies to no built-in tool, without a warning.
 
 ### The `default` key
 
@@ -165,7 +169,9 @@ deny = ["admin_delete"]
 default = "allow"               # allow all tools on this server (global only)
 ```
 
-Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (no dots, max 64 chars). Server names cannot contain dots.
+`default` works here too, for the tools no list names.
+
+Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and shows a warning, while the other rules of the section still apply. `allow = true` and `deny = true` do not work here, so write `["*"]`.
 
 ## Permission Prompts
 
