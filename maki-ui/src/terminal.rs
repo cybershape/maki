@@ -707,6 +707,10 @@ pub(crate) fn caps() -> &'static TerminalCaps {
 }
 
 impl TerminalCaps {
+    pub(crate) fn is_herdr(&self) -> bool {
+        self.mux == TerminalMux::Herdr
+    }
+
     /// tmux, GNU screen and Zellij pass no graphics through, so images there
     /// would paint escape bytes. Herdr draws kitty images placed with unicode
     /// placeholders, which is what ratatui-image sends, and leaves the cells

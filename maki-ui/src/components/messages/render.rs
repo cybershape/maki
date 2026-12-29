@@ -9,7 +9,9 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
-use crate::terminal_image::{IMAGE_TOP_PADDING, InlineImage, PreviewSource, inline_bounds};
+use crate::terminal_image::{
+    EncodedImage, IMAGE_TOP_PADDING, InlineImage, PreviewSource, inline_bounds,
+};
 use crate::theme;
 use crate::wrap;
 
@@ -280,7 +282,8 @@ impl RenderCursor {
     }
 }
 
-pub(super) fn draw_protocol(frame: &mut Frame, protocol: &SlicedProtocol, area: Rect, skip: u16) {
+pub(super) fn draw_protocol(frame: &mut Frame, image: &EncodedImage, area: Rect, skip: u16) {
+    let protocol = &image.protocol;
     if let SlicedProtocol::Sliced(rows) = protocol {
         // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
         // rows into `area`, which is `skip` rows too many when an image is
@@ -300,15 +303,21 @@ pub(super) fn draw_protocol(frame: &mut Frame, protocol: &SlicedProtocol, area: 
     } else {
         let position = SignedPosition::from((0, -(skip as i16)));
         frame.render_widget(SlicedImage::new(protocol, position), area);
+        let count = frame.count();
         if let SlicedProtocol::Kitty(_) = protocol
             && let Some(cell) = frame.buffer_mut().cell_mut((area.x, area.y))
-            && let Some((header, payload)) = cell.symbol().split_once(KITTY_PLACEMENT)
         {
-            let size = protocol.size();
-            cell.set_symbol(&format!(
-                "{header}{KITTY_PLACEMENT}c={},r={},{payload}",
-                size.width, size.height
-            ));
+            let (upload, suffix) = match image.upload(count) {
+                Some(upload) => (upload, cell.symbol()),
+                None => (cell.symbol(), ""),
+            };
+            if let Some((header, payload)) = upload.split_once(KITTY_PLACEMENT) {
+                let size = protocol.size();
+                cell.set_symbol(&format!(
+                    "{header}{KITTY_PLACEMENT}c={},r={},{payload}{suffix}",
+                    size.width, size.height
+                ));
+            }
         }
     }
 }
@@ -323,9 +332,9 @@ mod tests {
     use maki_providers::{ImageMediaType, ImageSource};
     use ratatui::{
         Terminal,
-        backend::TestBackend,
+        backend::{Backend, CrosstermBackend, TestBackend},
         buffer::CellWidth,
-        layout::Rect,
+        layout::{Rect, Size},
         text::{Line, Span},
     };
     use ratatui_image::{
@@ -334,9 +343,10 @@ mod tests {
     };
     use test_case::test_case;
 
-    use super::RenderCursor;
+    use super::{RenderCursor, draw_protocol};
+    use crate::backend::Vs16SafeBackend;
     use crate::components::messages::segment::Segment;
-    use crate::terminal_image::InlineImage;
+    use crate::terminal_image::{EncodedImage, InlineImage};
 
     #[test_case(0, &["maki> 我", "会新增文", "件你好末"]; "first_rows")]
     #[test_case(1, &["会新增文", "件你好末", "尾"]; "scrolled_rows")]
@@ -432,6 +442,58 @@ mod tests {
         }
         assert_eq!(frame.buffer[(0, bottom)].symbol(), " ");
         assert_eq!(frame.buffer[(0, bottom + 1)].symbol(), &REPLY[..1]);
+        Ok(())
+    }
+
+    #[test]
+    fn herdr_replays_only_the_image_returning_to_view() -> Result<()> {
+        const SIZE: Size = Size::new(4, 3);
+        const TOP: Rect = Rect::new(0, 0, 4, 2);
+        const BOTTOM: Rect = Rect::new(0, 2, 4, 2);
+        const MARKER: char = '\u{10eeee}';
+        let mut rng = fastrand::Rng::with_seed(42);
+        let mut pixels = RgbaImage::new(80, 120);
+        rng.fill(pixels.as_mut());
+        let first = EncodedImage::herdr(DynamicImage::ImageRgba8(pixels), SIZE)?;
+        let second = EncodedImage::herdr(DynamicImage::new_rgb8(80, 120), SIZE)?;
+        let mut terminal = Terminal::new(TestBackend::new(4, 4))?;
+        let mut draw = |top: Option<(&EncodedImage, u16)>, bottom: &EncodedImage| -> Result<_> {
+            let frame = terminal.draw(|frame| {
+                if let Some((image, skip)) = top {
+                    draw_protocol(frame, image, TOP, skip);
+                }
+                draw_protocol(frame, bottom, BOTTOM, 0);
+            })?;
+            Ok(frame.buffer.clone())
+        };
+        let both = draw(Some((&first, 0)), &second)?;
+        let (upload, _) = both[(0, 0)].symbol().split_once(MARKER).unwrap();
+        assert!(upload.contains(",U=1,c=4,r=3,f=32,o=z,"));
+        assert!(upload.contains(",m=1;"));
+        assert!(upload.contains(",m=0;"));
+        let (other, _) = both[(0, 2)].symbol().split_once(MARKER).unwrap();
+        assert!(other.contains(",U=1,"));
+        assert!(other.len() < 80 * 120);
+        let clipped = draw(Some((&first, 1)), &second)?;
+        assert_eq!(clipped[(0, 0)], both[(0, 1)]);
+        assert!(clipped[(0, 2)].symbol().starts_with(MARKER));
+        let only_second = draw(None, &second)?;
+        assert_eq!(only_second[(0, 2)], clipped[(0, 2)]);
+        let back = draw(Some((&first, 1)), &second)?;
+        assert_eq!(
+            back[(0, 0)].symbol().strip_prefix(upload),
+            Some(both[(0, 1)].symbol())
+        );
+        assert_eq!(back[(0, 2)], clipped[(0, 2)]);
+        let mut bytes = Vec::new();
+        let mut backend = Vs16SafeBackend(CrosstermBackend::new(&mut bytes));
+        backend.draw(only_second.diff(&back).into_iter())?;
+        let output = String::from_utf8(bytes)?;
+        assert!(output.contains(upload));
+        assert_eq!(output.matches(",U=1,").count(), 1);
+        let repeated = draw(Some((&first, 1)), &first)?;
+        assert_eq!(repeated[(0, 0)], clipped[(0, 0)]);
+        assert!(repeated[(0, 2)].symbol().starts_with(MARKER));
         Ok(())
     }
 

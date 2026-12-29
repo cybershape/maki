@@ -1,21 +1,23 @@
 use std::collections::VecDeque;
 use std::io::{Cursor, IsTerminal, stdout};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use color_eyre::eyre::{Result, ensure};
+use color_eyre::eyre::{OptionExt, Result, ensure, eyre};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use maki_config::MermaidTheme;
 use maki_highlight::pool::{Job, job_thread};
 use maki_providers::ImageSource;
-use ratatui::layout::Size;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Rect, Size};
+use ratatui::widgets::Widget;
 use ratatui_image::{
     FontSize, Resize,
     picker::{Picker, ProtocolType},
-    protocol::Protocol,
-    sliced::SlicedProtocol,
+    protocol::{Protocol, kitty::Kitty},
+    sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot::error::TryRecvError;
@@ -36,6 +38,7 @@ const MAX_CACHED_DIAGRAMS: usize = 32;
 const DIAGRAM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const KITTY_BYTES_PER_PIXEL: usize = 6;
 const KITTY_CHUNK_BYTES: usize = 4096;
+const KITTY_PLACEHOLDER: char = '\u{10eeee}';
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CELL_SIZE: Mutex<Option<Size>> = Mutex::new(None);
 
@@ -163,7 +166,11 @@ impl DiagramKey {
         })
     }
 
-    fn encoded_bytes(&self, protocol: &SlicedProtocol) -> Option<usize> {
+    fn encoded_bytes(&self, image: &EncodedImage) -> Option<usize> {
+        if let Some(upload) = &image.herdr {
+            return upload.data.len().checked_mul(2);
+        }
+        let protocol = &image.protocol;
         match protocol {
             SlicedProtocol::Kitty(_) => {
                 let size = protocol.size();
@@ -189,9 +196,54 @@ impl DiagramKey {
     }
 }
 
+pub(crate) struct EncodedImage {
+    pub protocol: SlicedProtocol,
+    herdr: Option<HerdrUpload>,
+}
+
+struct HerdrUpload {
+    data: Box<str>,
+    next_frame: AtomicUsize,
+}
+
+impl EncodedImage {
+    pub fn size(&self) -> Size {
+        self.protocol.size()
+    }
+
+    pub fn upload(&self, frame: usize) -> Option<&str> {
+        let upload = self.herdr.as_ref()?;
+        let expected = upload
+            .next_frame
+            .swap(frame.wrapping_add(1), Ordering::Relaxed);
+        (expected == 0 || frame > expected).then_some(&upload.data)
+    }
+
+    pub(crate) fn herdr(image: DynamicImage, size: Size) -> Result<Self> {
+        let id = getrandom::u32()
+            .map_err(|err| eyre!("Kitty image ID: {err}"))?
+            .max(1);
+        let protocol = SlicedProtocol::Kitty(Kitty::new(image, size, id, false, true)?);
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buffer = Buffer::empty(area);
+        SlicedImage::new(&protocol, SignedPosition::from((0, 0))).render(area, &mut buffer);
+        let (data, _) = buffer[(0, 0)]
+            .symbol()
+            .split_once(KITTY_PLACEHOLDER)
+            .ok_or_eyre("Kitty upload missing its placeholder")?;
+        Ok(Self {
+            protocol,
+            herdr: Some(HerdrUpload {
+                data: data.into(),
+                next_frame: AtomicUsize::new(0),
+            }),
+        })
+    }
+}
+
 struct CachedDiagram {
     key: DiagramKey,
-    protocol: Arc<SlicedProtocol>,
+    protocol: Arc<EncodedImage>,
     bytes: usize,
 }
 
@@ -199,7 +251,7 @@ struct CachedDiagram {
 struct DiagramCache(Mutex<VecDeque<CachedDiagram>>);
 
 impl DiagramCache {
-    fn get(&self, key: &DiagramKey) -> Option<Arc<SlicedProtocol>> {
+    fn get(&self, key: &DiagramKey) -> Option<Arc<EncodedImage>> {
         let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let index = entries.iter().position(|entry| entry.key == *key)?;
         let entry = entries.remove(index)?;
@@ -211,8 +263,8 @@ impl DiagramCache {
     fn get_or_render(
         &self,
         key: DiagramKey,
-        render: impl FnOnce() -> Result<Arc<SlicedProtocol>>,
-    ) -> Result<Arc<SlicedProtocol>> {
+        render: impl FnOnce() -> Result<Arc<EncodedImage>>,
+    ) -> Result<Arc<EncodedImage>> {
         if let Some(protocol) = self.get(&key) {
             return Ok(protocol);
         }
@@ -253,11 +305,11 @@ enum ImageState {
     Pending {
         bounds: Size,
         height: u16,
-        result: Receiver<Result<Arc<SlicedProtocol>>>,
+        result: Receiver<Result<Arc<EncodedImage>>>,
     },
     Ready {
         bounds: Size,
-        protocol: Arc<SlicedProtocol>,
+        protocol: Arc<EncodedImage>,
     },
     Failed {
         bounds: Size,
@@ -458,7 +510,7 @@ impl InlineImage {
         Dirty::YES
     }
 
-    pub fn protocol(&self, bounds: Size) -> Option<&SlicedProtocol> {
+    pub fn protocol(&self, bounds: Size) -> Option<&EncodedImage> {
         match &self.state {
             ImageState::Ready {
                 bounds: encoded,
@@ -497,7 +549,7 @@ fn encode(
     picker: &Picker,
     bounds: Size,
     preview: bool,
-) -> Result<Arc<SlicedProtocol>> {
+) -> Result<Arc<EncodedImage>> {
     let font = picker.font_size();
     let size = Size::new(
         bounds.width.min(u16::MAX / font.width),
@@ -537,11 +589,15 @@ fn encode(
         size = Size::new(cols as u16, rows as u16);
     }
     let upscale = preview && raster;
-    let image = if upscale || picker.protocol_type() == ProtocolType::Iterm2 {
+    let herdr = picker.protocol_type() == ProtocolType::Kitty && terminal::caps().is_herdr();
+    let image = if herdr || upscale || picker.protocol_type() == ProtocolType::Iterm2 {
         resize.resize(&image, font, size, None)
     } else {
         image
     };
+    if herdr {
+        return Ok(Arc::new(EncodedImage::herdr(image, size)?));
+    }
     let mut protocol = SlicedProtocol::new(picker, image, Some(size))?;
     if let SlicedProtocol::Sliced(rows) = &mut protocol {
         for row in rows {
@@ -556,7 +612,10 @@ fn encode(
             }
         }
     }
-    Ok(Arc::new(protocol))
+    Ok(Arc::new(EncodedImage {
+        protocol,
+        herdr: None,
+    }))
 }
 
 #[cfg(test)]
@@ -579,8 +638,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CachedDiagram, DIAGRAM_CACHE_BYTES, DiagramCache, DiagramKey, ImageState, InlineImage,
-        MAX_CACHED_DIAGRAMS, MermaidTheme, encode, finish_decodes, inline_bounds, parse_cell_reply,
+        CachedDiagram, DIAGRAM_CACHE_BYTES, DiagramCache, DiagramKey, EncodedImage, ImageState,
+        InlineImage, MAX_CACHED_DIAGRAMS, MermaidTheme, encode, finish_decodes, inline_bounds,
+        parse_cell_reply,
     };
     use crate::repaint::Dirty;
 
@@ -621,7 +681,10 @@ mod tests {
         let insert = |width, bytes| {
             cache.insert(CachedDiagram {
                 key: key(width),
-                protocol: Arc::new(SlicedProtocol::Sliced(Vec::new())),
+                protocol: Arc::new(EncodedImage {
+                    protocol: SlicedProtocol::Sliced(Vec::new()),
+                    herdr: None,
+                }),
                 bytes,
             })
         };
