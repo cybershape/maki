@@ -522,7 +522,8 @@ mod tests {
         assert!(inbox.accept(out(MakiId::generate(), 1), &worker).is_err());
         assert!(inbox.accept(out(session, 1), &worker).unwrap());
         assert!(!inbox.accept(out(session, 1), &worker).unwrap());
-        let reports = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        let reports = mailbox.drain();
         assert_eq!(reports.len(), 1);
         assert_eq!(
             reports[0].first_text_content(),
@@ -530,7 +531,7 @@ mod tests {
         );
         worker.control.end(EndReason::Cancelled);
         assert!(inbox.accept(out(session, 2), &worker).unwrap());
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
     }
 
     #[test]

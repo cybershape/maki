@@ -445,7 +445,12 @@ impl<'h> Agent<'h> {
             maki_otel::emit::user_prompt(&message);
         }
         if message.is_empty() && self.history.len() == self.rollback_len {
-            return self.finish(Ok(DoneReason::Dropped));
+            let reason = if self.cancel.is_cancelled() {
+                Err(AgentError::Cancelled)
+            } else {
+                Ok(DoneReason::Dropped)
+            };
+            return self.finish(reason);
         }
         self.drive().await
     }

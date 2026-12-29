@@ -1713,7 +1713,7 @@ impl MovableBatch {
     }
 
     fn press(&self) -> MoveOutcome {
-        request_move(&self.host.event_handle(), BATCH_ID)
+        request_move(&self.host.event_handle(), self.mailbox.session_id(), BATCH_ID)
     }
 
     /// The user's Esc, before any move.

@@ -10,16 +10,33 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `fe5f0b802e039e9b4f64497bb672149920b5bd2b`
-  - **Commit date**: `Mon Dec 28 03:00:28 2026 +0000`
-  - **Commit author**: `renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>`
-  - **Commit message**: `chore(deps): update dependency ruff to v0.17.8`
+  - **Commit SHA**: `1b895161116c61d15e64b1b6704698d2ec5df753`
+  - **Commit date**: `Tue Dec 29 23:34:46 2026 +0200`
+  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
+  - **Commit message**: `fix(todo_write): keep a todo list that still has work left`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `fe5f0b80`:
+> `upstream/main` has been synchronized through commit `1b895161`:
+>
+> Eleven of the 12 commits after `fe5f0b80` were cherry-picked (`5582d4aa` ← `f2322e97`, `0c454af8` ← `258b0488`, `7c163461` ← `25e80885`, `cc70ee1f` ← `17204945`, `3f3f8b76` ← `beaee3c7`, `7493bff6` ← `68092d0b`, `474dcd72` ← `3739fff7`, `036fbbb7` ← `2df88fc9`, `70ea07ca` ← `750415c2`, `076f52e6` ← `b7c15606`, `26cbf1c5` ← `1b895161`), followed by fork-compatibility fixes and `just gen-docs` regeneration of `site/docs/content/tools/_index.md`:
+>
+> - **Skipped (1)**:
+>   - `337bd52b` (`fix(plugins): code_execution lists more of the modules it can import`): lists Python stdlib modules for Monty, whereas this fork replaced Monty with QuickJS-NG (JavaScript).
+> - **Conflict & fork-compatibility resolutions**:
+>   - `f2322e97` (`5582d4aa`): kept `inject_toolcall_reason`, `strip_toolcall_reason`, and `toolcall_reason_injected` alongside `normalize_properties` (using `shift_remove("name")` for `preserve_order`) in `maki-agent/src/tools/schema.rs`; kept `BackgroundOnly::from_spec`'s `required` handling (`needs_background = "required"`) in `maki-lua/src/api/tool.rs`; converted `plugins/task/message.lua` (preserving `needs_background` and `toolcall_reason`) and `plugins/task/runner.lua` (preserving `name`, `after`, and `allow_model` without `allow_model_tier`/`allow_background`/`resume`) to ordered array form.
+>   - `258b0488` (`0c454af8`): kept `plugins/view_image/init.lua` deleted; converted `plugins/bash/init.lua` (keeping `toolcall_reason`, dropping `description`), `plugins/code_execution/init.lua` (`code`, `vars`, `timeout` with fork descriptions), `plugins/grep/init.lua` (keeping `glob` and `exclude_lines` with `include`/`exclude` aliases), `plugins/index/init.lua` (keeping `"File or directory path"`), and `plugins/task/runner.lua` to ordered array form.
+>   - `25e80885` (`7c163461`): kept `GREP_REGEX_HINT` and fork grep tests alongside the new `grep_count_*` tests (adapting `grep_count_default_limit_spares_scripts` to QuickJS `script(...)` and resolving leftover conflict markers) in `maki-lua/tests/programmatic_output.rs`.
+>   - `beaee3c7` (`3f3f8b76`): kept `stub.name`/`stub.description` in `adopt_session` and `turn.usage.format()` (no cost) in `maki-lua/src/api/agent.rs`; kept `remember_end`/`session_end`, codename lookup via `real_id` in `begin_model_stop` (keying `waiters` by `(target.session, real_id.clone())` and calling `self.stop(chat, &real_id, Cutter::Parent)`), and `None` end arg on `abandon` in `maki-lua/src/background.rs` (adding `BegunModelStop` for `clippy::type_complexity` and updating fork test call sites in `background.rs`, `batch_policy.rs`, and `background_task.rs`); kept `ctx.set_nested(nested)` in `maki-lua/src/runtime.rs`; kept fork `batch_policy.rs` and `task_policy.rs` tests; updated `a_retired_moved_call_reports_its_end_quietly` to expect `EndReason::Stopped(Cutter::User)` matching fork `retire()`.
+>   - `68092d0b` (`7493bff6`): kept `herdr` import and `job.herdr_cancel` early return before calling `sigkill_process_group(job.pid)` in `maki-lua/src/jobs.rs`.
+>   - `3739fff7` (`474dcd72`): kept `McpModuleInfo` and `maki_config` imports in `maki-lua/src/api/tool.rs` and `HostPrompt` in `maki-lua/tests/plugin_host.rs` (dropping unused `tool_dispatch`).
+>   - `2df88fc9` (`036fbbb7`): kept `apply_reasoning_effort` and `wake` parameter on `land_mailbox` while adding `if self.cancel.is_cancelled() { return Ok(()); }` and returning `Err(AgentError::Cancelled)` instead of `Ok(DoneReason::Dropped)` when an empty wake run is cancelled in `maki-agent/src/agent/run.rs`; kept `batch`, `peek()`, `has_wake()`, and `changed()` alongside `claim_wake() -> bool` and `give_back_wake()` in `maki-agent/src/live_session.rs`; kept `displayed` in `maki-ui/src/agent/tests/background_e2e.rs`; updated fork callers (`headless.rs`, `herdr/recovery.rs`, `maki-lua/src/api/herdr.rs`, `maki-lua/src/background.rs`, `maki-lua/tests/background_task.rs`) to `assert!(claim_wake())` + `drain()`, and updated `refresh_inbox_shows_waiting_notices_until_a_run_reads_them` (`maki-ui/src/app/tests.rs`) to call `mailbox.drain()`.
+>   - `750415c2` (`70ea07ca`): kept `Serialize` derive on `Effect` alongside `ScopeSet::read` in `maki-config/src/lib.rs`, `load_permissions(project)` with `warnings.extend(config.permissions.faults.iter().cloned())` in `src/cmd/mod.rs`, and `MODELS` + `responses/test-model` + `OPENAI_API_KEY`/`RESPONSES_BASE_URL` in `tests/print_exit_code.rs`.
+>   - `b7c15606` (`076f52e6`): kept `SessionPermissions` / `Publisher` / `parent_permissions` and `if answer.is_allow() { recheck(&s2)?; }` alongside `saved_allows` in `maki-agent/src/permissions.rs` (removing `saved_allows` on `remove_session_rule` alongside `session.changed()`), kept `install_context_ceiling` and `MaxWidth` in `src/cmd/tui.rs` (dropping stale `&ProjectConfig::discover(...)` arg in `cli_max_width_overrides_ui_config`), and removed unused imports (`AtomicBool`/`Ordering`, `ImageMediaType`/`ImageSource`, duplicate `TaskEnd`).
+>
+> Previously, `upstream/main` was synchronized through commit `fe5f0b80`:
 >
 > Both commits after `6dacf130` were integrated:
 >

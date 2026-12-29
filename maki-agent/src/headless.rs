@@ -2472,7 +2472,8 @@ mod tests {
             let original = SessionMailbox::register(stored.id);
             original.track(TASK_ID);
             settle_waking(&original);
-            stored.push_message(original.claim_wake().pop().unwrap());
+            assert!(original.claim_wake());
+            stored.push_message(original.drain().pop().unwrap());
         }
         let tmp = TempDir::new().unwrap();
         let claim = SessionClaim::acquire_in(stored.id, tmp.path()).unwrap();

@@ -859,7 +859,8 @@ fn the_first_subagent_request_uses_its_actual_execution_mode(
     if report {
         parked.release.send(()).unwrap();
         parked.wait_started();
-        let notices = chat.mailbox.claim_wake();
+        assert!(chat.mailbox.claim_wake());
+    let notices = chat.mailbox.drain();
         assert!(notices.iter().any(|notice| {
             notice
                 .first_text_content()
@@ -901,7 +902,7 @@ fn a_subagents_message_reports_to_the_parent_chat(audience: ToolAudience) {
         (reply, failed),
         (REPORT_REQUIRES_BACKGROUND.to_owned(), true)
     );
-    assert!(chat.mailbox.claim_wake().is_empty());
+    assert!(!chat.mailbox.claim_wake());
     let _moved = owner
         .move_to(TaskHome {
             chat: chat.id,
@@ -920,7 +921,8 @@ fn a_subagents_message_reports_to_the_parent_chat(audience: ToolAudience) {
 
     assert!(!failed, "{reply}");
     assert_eq!(reply, REPORT_QUEUED);
-    let notices = chat.mailbox.claim_wake();
+    assert!(chat.mailbox.claim_wake());
+    let notices = chat.mailbox.drain();
     let [notice] = &notices[..] else {
         panic!("one report: {notices:?}");
     };

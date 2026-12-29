@@ -85,6 +85,13 @@ impl Drop for Fire {
     }
 }
 
+struct BegunModelStop {
+    chat: MakiId,
+    reply: Option<oneshot::Receiver<String>>,
+    stopped: ModelStop,
+    real_id: String,
+}
+
 pub(crate) struct BackgroundTask {
     pub(crate) info: BackgroundInfo,
     pub(crate) session: MakiId,
@@ -677,30 +684,26 @@ impl BackgroundTasks {
         // Armed before the stop fires, so a call that ignores the stop is
         // abandoned (cancel + the same wait) only after this gives up.
         let deadline = Instant::now() + wait;
-        let (chat, reply, mut stopped, real_id) = self.begin_model_stop(mailbox, id)?;
-        let Some(mut reply) = reply else {
-            return Ok(stopped);
+        let mut begun = self.begin_model_stop(mailbox, id)?;
+        let Some(mut reply) = begun.reply else {
+            return Ok(begun.stopped);
         };
         let arrived = timeout_at(deadline, &mut reply)
             .await
             .ok()
             .and_then(Result::ok);
-        stopped.output = arrived.or_else(|| {
-            lock(&self.waiters).remove(&(chat, real_id));
+        begun.stopped.output = arrived.or_else(|| {
+            lock(&self.waiters).remove(&(begun.chat, begun.real_id));
             reply.try_recv().ok()
         });
-        Ok(stopped)
+        Ok(begun.stopped)
     }
 
     /// The chat of the stopped task, the final reply to wait on, which only a
     /// call has, and the stop so far.
-    fn begin_model_stop(
-        &self,
-        mailbox: Option<MakiId>,
-        id: &str,
-    ) -> Result<(MakiId, Option<oneshot::Receiver<String>>, ModelStop, String), String> {
+    fn begin_model_stop(&self, mailbox: Option<MakiId>, id: &str) -> Result<BegunModelStop, String> {
         let (chat, reply, stopped, real_id) = {
-            let entries = self.locked();
+            let mut entries = self.locked();
             let stoppable = || entries.iter().filter(|e| e.stoppable_by(mailbox));
             let target = entries
                 .iter()
@@ -730,7 +733,12 @@ impl BackgroundTasks {
             (target.session, reply, stopped, real_id)
         };
         self.stop(chat, &real_id, Cutter::Parent);
-        Ok((chat, reply, stopped, real_id))
+        Ok(BegunModelStop {
+            chat,
+            reply,
+            stopped,
+            real_id,
+        })
     }
 
     /// The final reply of a moved call: settles its receipt in the run it
@@ -1383,9 +1391,9 @@ pub(crate) mod tests {
         let (registry, _) = registry_with_call(session);
         let control = Arc::new(SessionControl::default());
         control.end(EndReason::Stopped(Cutter::User));
-        registry.update(CALL_ID, |task| task.control = Some(control));
-        registry.deliver(CALL_ID, done(OUTPUT, true), None);
-        assert!(mailbox.claim_wake().is_empty());
+        registry.update(session, CALL_ID, |task| task.control = Some(control));
+        registry.deliver(session, CALL_ID, done(OUTPUT, true), None);
+        assert!(!mailbox.claim_wake());
         assert_eq!(mailbox.task_end(CALL_ID, false), Some(TaskEnd::Cancelled));
         assert!(
             mailbox.drain()[0]
@@ -1404,15 +1412,15 @@ pub(crate) mod tests {
         let (registry, _) = registry_with_call(session);
         let control = Arc::new(SessionControl::default());
         let partial = control.worker_stop_channel();
-        registry.update(CALL_ID, |task| task.control = Some(control));
-        let (reply, _, _) = registry.begin_model_stop(Some(session), CALL_ID).unwrap();
-        let end = MovedEnd::new(registry.clone(), CALL_ID.to_owned(), None);
+        registry.update(session, CALL_ID, |task| task.control = Some(control));
+        let reply = registry.begin_model_stop(Some(session), CALL_ID).unwrap().reply;
+        let end = MovedEnd::new(registry.clone(), session, CALL_ID.to_owned(), None);
         end.land(placeholder.then(|| done(FAILED, true)));
-        assert!(registry.contains(CALL_ID));
+        assert!(registry.contains(session, CALL_ID));
         partial.send(OUTPUT.to_owned()).unwrap();
         assert_eq!(reply.unwrap().await.unwrap(), OUTPUT);
         assert!(mailbox.drain().is_empty());
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
     }
 
     #[tokio::test]
@@ -1644,18 +1652,18 @@ pub(crate) mod tests {
         let (other, _other_seed) = live(MakiId::generate());
         let (registry, _) = registry_with_call(chat);
         let control = Arc::new(SessionControl::default());
-        registry.update(CALL_ID, |entry| {
+        registry.update(chat, CALL_ID, |entry| {
             entry.attach(Arc::clone(&control), SUMMARY.to_owned(), None)
         });
         let finish = || {
             control.end(EndReason::Closed);
             if end == TaskEnd::Lost {
-                registry.lose(CALL_ID);
+                registry.lose(chat, CALL_ID);
             } else {
                 if end == TaskEnd::Cancelled {
-                    registry.stop(CALL_ID, Cutter::Parent);
+                    registry.stop(chat, CALL_ID, Cutter::Parent);
                 }
-                registry.deliver(CALL_ID, done(OUTPUT, end == TaskEnd::Failed), None);
+                registry.deliver(chat, CALL_ID, done(OUTPUT, end == TaskEnd::Failed), None);
             }
             message()
         };
@@ -1694,7 +1702,7 @@ pub(crate) mod tests {
         let (registry, [finished, running]) = registry_with_nested(chat);
         finished.report(Err(OUTPUT.to_owned()));
         finished.end(EndReason::Closed);
-        registry.remove(NESTED_ID);
+        registry.remove(chat, NESTED_ID);
 
         assert_eq!(
             registry.send(Some(chat), NESTED_ID, message, Delivery::NextTurn),
@@ -1871,7 +1879,7 @@ pub(crate) mod tests {
         }
 
         assert!(token.is_cancelled());
-        assert_eq!(control.ended(), Some(EndReason::Cancelled));
+        assert_eq!(control.ended(), Some(EndReason::Stopped(Cutter::User)));
         assert_eq!(registry.stopped_by(session, CALL_ID), Some(Cutter::User));
         assert!(registry.contains(session, CALL_ID), "{KEPT_UNTIL_DELIVER}");
 

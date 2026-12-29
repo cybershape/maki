@@ -331,7 +331,8 @@ mod tests {
                 markdown: true,
             }),
         );
-        let answer = mailbox.claim_wake().pop().unwrap();
+        assert!(mailbox.claim_wake());
+        let answer = mailbox.drain().pop().unwrap();
         assert!(mailbox.unsettled().is_empty());
         stored.meta.pending_background = mailbox.checkpoint_receipts();
         assert_eq!(stored.meta.pending_background, [receipt]);

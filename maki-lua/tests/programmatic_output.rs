@@ -347,7 +347,6 @@ fn grep_count_returns_counts_without_the_matching_lines() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn grep_preserves_trailing_quote_and_escaped_quote() {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
@@ -410,8 +409,6 @@ fn grep_invalid_regex_hints_only_inside_code_execution(count: bool) {
 }
 
 #[test]
-fn script_glob_preserves_all_results_beyond_compact_limit() {
-=======
 fn grep_count_shortens_paths_under_the_cwd() {
     let (_registry, _host, ctx) = setup();
     let path = env::current_dir().unwrap().join("Cargo.toml");
@@ -451,15 +448,14 @@ fn grep_count_default_limit_spares_scripts() {
         "{model_output}"
     );
     let code = format!(
-        "text = await grep(pattern='needle', path={:?}, count=True)\nprint(len(text.splitlines()) - 1)",
+        "const text = await grep({{ pattern: 'needle', path: {:?}, count: true }});\nconsole.log(text.split('\\n').filter(Boolean).length - 1)",
         dir.path().to_str().unwrap()
     );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), files.to_string());
+    assert_eq!(script(&ctx, &code).unwrap().trim(), files.to_string());
 }
 
 #[test]
-fn python_glob_preserves_all_results_beyond_compact_limit() {
->>>>>>> 25e80885 (fix(plugins): grep's `count` respects `limit` and shortens paths)
+fn script_glob_preserves_all_results_beyond_compact_limit() {
     let (_registry, _host, mut ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
     let count = COMPACT_GLOB_LIMIT + MODEL_LINES * 3;

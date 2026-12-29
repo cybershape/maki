@@ -24,11 +24,11 @@ Run a bash command in the session directory by default.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Omit timeout for the configured default. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
 | `timeout` | integer | no | 120 | Seconds before timeout. 0 expires immediately (not unlimited). Omit for the configured timeout. |
-| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
 | `workdir` | string | no | cwd | Working directory |
+| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
+| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Omit timeout for the configured default. Prefer for slow commands whose result your next step doesn't need. |
 
 ### `powershell` {#powershell}
 
@@ -43,13 +43,13 @@ Execute a command through Windows PowerShell. Windows PowerShell 5.1 environment
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `background` | boolean | no |  | Run in the background. The result arrives as a message. |
-| `command` | string | yes |  | The PowerShell command to execute |
-| `head` | integer | no |  | Return only the first N lines |
-| `tail` | integer | no |  | Return only the last N lines |
-| `timeout` | integer | no | 180 | Timeout in seconds |
-| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
 | `workdir` | string | no | current directory | Working directory |
+| `timeout` | integer | no | 180 | Timeout in seconds |
+| `head` | integer | no |  | Return only the first N lines |
+| `command` | string | yes |  | The PowerShell command to execute |
+| `background` | boolean | no |  | Run in the background. The result arrives as a message. |
+| `toolcall_reason` | string | no |  | Why you are calling this tool and what you expect. |
+| `tail` | integer | no |  | Return only the last N lines |
 
 ### `list_dir` {#list_dir}
 
@@ -73,9 +73,9 @@ Read text, images (PNG, JPEG, GIF, WebP) or audio (WAV, MP3, M4A, WebM, Ogg).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | no | Required for text. Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply. |
-| `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | File path (absolute, relative, or ~/) |
+| `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
+| `limit` | integer | no | Required for text. Maximum lines from offset. Use 0 for the remaining lines. Compact output limits apply. |
 
 ### `write` {#write}
 
@@ -85,9 +85,9 @@ Write content to a file, replacing existing content.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `append` | boolean | no | Add content to the end of the file instead of replacing it |
-| `content` | string | yes | The complete file content to write |
 | `path` | string | yes | Absolute path to the file |
+| `content` | string | yes | The complete file content to write |
+| `append` | boolean | no | Add content to the end of the file instead of replacing it |
 
 ### `edit` {#edit}
 
@@ -97,9 +97,9 @@ Replace an exact string match in a file.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `new_string` | string | yes |  | Replacement string |
-| `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
 | `path` | string | yes |  | Absolute path to the file |
+| `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
+| `new_string` | string | yes |  | Replacement string |
 | `replace_all` | boolean | no | false | Replace all occurrences |
 
 ### `multiedit` {#multiedit}
@@ -111,8 +111,8 @@ Prefer this over edit when making multiple changes to the same file.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `edits` | array | yes | Array of edit operations to apply sequentially |
 | `path` | string | yes | Absolute path to the file |
+| `edits` | array | yes | Array of edit operations to apply sequentially |
 
 ### `edit_lines` {#edit_lines}
 
@@ -122,11 +122,11 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
+| `path` | string | yes | Absolute path to the file |
+| `start` | integer | yes | First line (1-indexed) |
 | `end` | integer | yes | Last line, inclusive |
 | `expect` | string | yes | Current text of line `start`, indentation optional |
 | `new_string` | string | yes | Replacement text |
-| `path` | string | yes | Absolute path to the file |
-| `start` | integer | yes | First line (1-indexed) |
 
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
@@ -136,9 +136,9 @@ Insert `new_string` after line `line`, or at the top with 0. Only include new li
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
+| `path` | string | yes | Absolute path to the file |
 | `line` | integer | yes | Line number to insert after (1-indexed). Use 0 to insert at the top. |
 | `new_string` | string | yes | Text to insert |
-| `path` | string | yes | Absolute path to the file |
 
 ### `glob` {#glob}
 
@@ -148,8 +148,8 @@ Find files by glob pattern.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Glob pattern (e.g. **/*.rs, src/**/*.ts) |
+| `path` | string | no | cwd | Directory to search in |
 
 ### `grep` {#grep}
 
@@ -161,14 +161,14 @@ Search file contents with Rust regex. Respects .gitignore and groups matches by 
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `context_after` | integer | no |  | Context lines after match |
-| `context_before` | integer | no |  | Context lines before match |
-| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
-| `exclude_lines` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
-| `glob` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
-| `limit` | integer | no |  | Max match groups to return |
-| `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
+| `path` | string | no | cwd | Directory to search in |
+| `glob` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
+| `exclude_lines` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
+| `context_before` | integer | no |  | Context lines before match |
+| `context_after` | integer | no |  | Context lines after match |
+| `limit` | integer | no |  | Max match groups to return, or files with `count` |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
 
 ### `index` {#index}
 
@@ -206,8 +206,8 @@ Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `code` | string | yes | JavaScript with top-level await. |
-| `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
 | `vars` | object | no | JSON object exposed as `vars`. REQUIRED for regex escapes/metacharacters (unless using a `/regex/` literal), quoted shell commands, and `${...}` or multiline text. Do not inline `\b` or `\(` in JS strings. |
+| `timeout` | integer | no | Script execution budget in seconds, excluding time awaiting tools. Omit for the configured budget. |
 
 ### `library_help` {#library_help}
 
@@ -268,8 +268,8 @@ Include findings, verification, changed paths and side effects in `outcome`. Giv
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `goal` | string | yes | Next subtask goal |
 | `outcome` | string | yes | Summary of the closing scope |
+| `goal` | string | yes | Next subtask goal |
 
 ## Agent & Knowledge
 
@@ -285,13 +285,13 @@ Delegate a self-contained task to a fresh subagent. `research` (default) is read
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `after` | array | no | Prerequisite codenames, including tasks launched in the same turn. A failed or stopped prerequisite prevents execution. |
-| `description` | string | yes | Task title (3-5 words) |
 | `name` | string | yes | Unique active codename, 3-8 letters (e.g. Forge or Nyx). Avoid role labels. |
-| `output_schema` | object | no | JSON Schema for the final result, returned as a validated JSON string. |
+| `description` | string | yes | Task title (3-5 words) |
 | `prompt` | string | yes | Instructions and context |
 | `subagent_type` | string | no | "research" (default) or "general" |
 | `thinking` | any | no | off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max or integer budget. Inherits and never exceeds parent. |
+| `output_schema` | object | no | JSON Schema for the final result, returned as a validated JSON string. |
+| `after` | array | no | Prerequisite codenames, including tasks launched in the same turn. A failed or stopped prerequisite prevents execution. |
 
 ### `task_stop` {#task_stop}
 
@@ -312,8 +312,8 @@ Message a running subagent by id from the parent, or report to the parent from a
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | yes | Parent only. Subagent codename or background task id. A group id reaches all its subagents. |
-| `interrupt` | boolean | no | Parent only. Cancel the current step for immediate delivery. |
 | `message` | string | yes | Instruction or report |
+| `interrupt` | boolean | no | Parent only. Cancel the current step for immediate delivery. |
 
 ### `todo_write` {#todo_write}
 
@@ -334,10 +334,10 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
-| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
+| `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
 | `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
+| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
 
 ### `skill` {#skill}
 
@@ -359,9 +359,9 @@ Fetch a URL and return its contents.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
+| `url` | string | yes |  | URL to fetch (http:// or https://) |
 | `format` | string | no |  | Output format: markdown (default), text, or html |
 | `timeout` | integer | no | 30, max 120 | Timeout in seconds |
-| `url` | string | yes |  | URL to fetch (http:// or https://) |
 
 ### `websearch` {#websearch}
 
@@ -371,5 +371,5 @@ Search the web for real-time information using Exa AI.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `num_results` | integer | no | 8 | Number of results to return |
 | `query` | string | yes |  | Search query |
+| `num_results` | integer | no | 8 | Number of results to return |

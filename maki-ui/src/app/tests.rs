@@ -68,7 +68,7 @@ use maki_lua::{
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
     ContentBlock, Effort, FastSupport, Message, Model, RequestOptions, Role, THINKING_USAGE,
-    TaskAnswer, TaskEnd, TaskSettled, ThinkingSupport, TokenUsage,
+    TaskAnswer, TaskSettled, ThinkingSupport, TokenUsage,
 };
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::model::read_thinking;
@@ -5726,7 +5726,7 @@ fn refresh_inbox_shows_waiting_notices_until_a_run_reads_them() {
     assert_eq!(app.active_inbox()[0].display.as_deref(), Some(INBOX_LABEL));
     assert_eq!(mailbox.peek().len(), 1, "the panel must not consume");
 
-    mailbox.claim_wake();
+    mailbox.drain();
     app.refresh_inbox();
     assert!(app.active_inbox().is_empty());
 }

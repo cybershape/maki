@@ -998,7 +998,6 @@ mod tests {
 
     #[test]
     fn cli_max_width_overrides_ui_config() {
-        let dir = tempdir().expect("tempdir");
         let cli = Cli::parse_from(["maki", "--max-width", "100"]);
         assert_eq!(cli.max_width, Some(MaxWidth::Fixed(100)));
 
@@ -1008,7 +1007,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::Disabled,
-            &ProjectConfig::discover(dir.path()),
             &no_names,
             &mut Vec::new(),
         )

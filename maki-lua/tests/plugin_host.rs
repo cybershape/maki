@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use futures::FutureExt;
-use maki_agent::agent::{HostPrompt, tool_dispatch};
+use maki_agent::agent::HostPrompt;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;

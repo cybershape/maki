@@ -1703,9 +1703,7 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
     use maki_providers::test_support::isolated_home;
-    use maki_providers::{
-        ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
-    };
+    use maki_providers::{ContentBlock, Message, Role, StreamResponse};
     use maki_storage::id::MakiId;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
