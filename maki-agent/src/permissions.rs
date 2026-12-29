@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
     PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::{StorageError, atomic_write, blocking};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -416,9 +417,22 @@ impl SessionPermissions {
     }
 }
 
+/// What "allow always" saved to a file since maki loaded it, and in which session.
+/// Stored with that session it would count again there once the user removed it from
+/// the file.
+type SavedAllows = Vec<(Option<MakiId>, PermissionRule)>;
+
+/// An MCP answer has the scope `*`, but the rule read back from a permissions file
+/// carries none, so scope only tells rules apart for other tools.
+pub fn is_same_rule(a: &PermissionRule, b: &PermissionRule) -> bool {
+    a.tool == b.tool && a.effect == b.effect && (a.tool.is_mcp() || a.scope == b.scope)
+}
+
 pub struct PermissionManager {
     session: Mutex<SessionPermissions>,
     parent_permissions: Option<PathBuf>,
+    /// Shared by all forks, since any tab can open the session.
+    saved_allows: Arc<Mutex<SavedAllows>>,
     config_rules: Vec<PermissionRule>,
     builtin_rules: Vec<PermissionRule>,
     /// What `--yolo` / `always_yolo` seeded `yolo` with, so a session with no
@@ -475,6 +489,7 @@ impl PermissionManager {
                 ..Default::default()
             }),
             parent_permissions: None,
+            saved_allows: Arc::default(),
             config_rules,
             seed_yolo: config.yolo,
             default: config.default,
@@ -522,6 +537,7 @@ impl PermissionManager {
                 ..Default::default()
             }),
             parent_permissions: self.parent_permissions.clone(),
+            saved_allows: Arc::clone(&self.saved_allows),
             config_rules: self.config_rules.clone(),
             builtin_rules: self.builtin_rules.clone(),
             seed_yolo: self.seed_yolo,
@@ -566,6 +582,28 @@ impl PermissionManager {
         })
     }
 
+    fn saved_allows(&self) -> MutexGuard<'_, SavedAllows> {
+        self.saved_allows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// They count in `session` until maki loads the files again, also when the user
+    /// takes one out of its file by hand.
+    pub fn saved_allows_of(&self, session: MakiId) -> Vec<PermissionRule> {
+        let saved = self.saved_allows();
+        let own = saved.iter().filter(|(of, _)| *of == Some(session));
+        own.map(|(_, rule)| rule.clone()).collect()
+    }
+
+    /// For `/fork`, whose copy goes by all that its session was allowed.
+    pub fn copy_saved_allows(&self, from: MakiId, to: MakiId) {
+        let mut saved = self.saved_allows();
+        let own = saved.iter().filter(|(session, _)| *session == Some(from));
+        let copies: Vec<_> = own.map(|(_, rule)| (Some(to), rule.clone())).collect();
+        saved.extend(copies);
+    }
+
     /// The order of the checks below is the policy itself, not an accident of
     /// how it was written: denies first, then yolo, then explicit allows, the
     /// plan file write, and last the defaults. Moving one moves the rules.
@@ -596,6 +634,8 @@ impl PermissionManager {
             }
         };
         let session = self.session();
+        let saved = self.saved_allows();
+        let asker = session_id.map(SessionRef::id);
         let plugin = self.plugin_rules.snapshot();
         let session_logs = self.session_logs_rule(tool, session_id);
 
@@ -614,9 +654,11 @@ impl PermissionManager {
         let asked = scopes.iter().map(|scope| (scope, false));
         for (scope, only_denies) in deny_only.chain(asked) {
             let mut has_allow = false;
+            let saved_here = saved.iter().filter(|(session, _)| *session == asker);
             for (origin, r) in session
                 .rules
                 .iter()
+                .chain(saved_here.map(|(_, r)| r))
                 .chain(parent.iter().flat_map(|p| &p.rules))
                 .map(|r| (ORIGIN_SESSION, r))
                 .chain(self.config_rules.iter().map(|r| (ORIGIN_CONFIG, r)))
@@ -721,7 +763,17 @@ impl PermissionManager {
     }
 
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
-        self.check_inner(tool, &[scope], &[], false, plan_path, None)
+        self.check_in_session(tool, scope, plan_path, None)
+    }
+
+    pub fn check_in_session(
+        &self,
+        tool: &ToolKey,
+        scope: &str,
+        plan_path: Option<&Path>,
+        session: Option<&SessionRef>,
+    ) -> PermissionCheck {
+        self.check_inner(tool, &[scope], &[], false, plan_path, session)
     }
 
     pub fn check_multi(
@@ -739,6 +791,12 @@ impl PermissionManager {
         if !session.rules.contains(&rule) {
             session.rules.push(rule);
             session.changed();
+        }
+    }
+
+    fn add_session_rules(&self, rules: &[PermissionRule]) {
+        for rule in rules {
+            self.add_session_rule(rule.clone());
         }
     }
 
@@ -801,23 +859,20 @@ impl PermissionManager {
         self.session().rules.clone()
     }
 
-    /// Removes every session rule that answers to {rule}. An MCP scope is
-    /// always `*`, but the rule read back from a permissions file carries none,
-    /// so scope only tells rules apart for other tools.
+    /// Removes every session rule that answers to {rule}, and what an "allow
+    /// always" of any session left of it in memory. `false` if there was neither.
     pub fn remove_session_rule(&self, rule: &PermissionRule) -> bool {
-        let answers = |r: &PermissionRule| {
-            r.tool == rule.tool
-                && r.effect == rule.effect
-                && (rule.tool.is_mcp() || r.scope == rule.scope)
-        };
         let mut session = self.session();
-        let before = session.rules.len();
-        session.rules.retain(|r| !answers(r));
-        let removed = session.rules.len() != before;
-        if removed {
+        let mut saved = self.saved_allows();
+        let before_session = session.rules.len();
+        let before_saved = saved.len();
+        session.rules.retain(|r| !is_same_rule(r, rule));
+        saved.retain(|(_, r)| !is_same_rule(r, rule));
+        let session_removed = session.rules.len() != before_session;
+        if session_removed {
             session.changed();
         }
-        removed
+        session_removed || saved.len() != before_saved
     }
 
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
@@ -853,13 +908,14 @@ impl PermissionManager {
         }
     }
 
-    /// Adds the answer's session rules and hands back what an always-answer
-    /// still has to write, so the caller can do that off the async workers.
+    /// Adds the answer's rules and hands back what an always-answer still has to
+    /// write, so the caller can do that off the async workers.
     fn apply_decision(
         &self,
         tool: &ToolKey,
         scopes: &[String],
         answer: &PermissionAnswer,
+        session: Option<&SessionRef>,
     ) -> Option<PendingRules> {
         let resolved = if answer.is_allow() || tool.is_mcp() {
             // MCP scopes are always wildcarded — both allow and deny generalize to "*".
@@ -894,26 +950,30 @@ impl PermissionManager {
                 } else {
                     Effect::Deny
                 };
-                for s in &resolved {
-                    self.add_session_rule(PermissionRule {
-                        tool: tool.clone(),
-                        scope: Some(s.clone()),
-                        effect,
-                    });
-                }
+                let rules = resolved.into_iter().map(|scope| PermissionRule {
+                    tool: tool.clone(),
+                    scope: Some(scope),
+                    effect,
+                });
+                let rules: Vec<_> = rules.collect();
                 let Some(target) = self.persist_target(answer) else {
+                    self.add_session_rules(&rules);
                     info!(
                         tool = %tool,
                         "project answer stays in this session because the folder is not trusted, the global answer is the one that lasts"
                     );
                     return None;
                 };
-                Some(PendingRules {
-                    tool: tool.clone(),
-                    scopes: resolved,
-                    effect,
-                    target,
-                })
+                // A deny is stored with the session all the same. One that comes
+                // back is safe, and one that is lost with its file is not.
+                if effect == Effect::Allow {
+                    let session = session.map(SessionRef::id);
+                    let saved = rules.iter().map(|rule| (session, rule.clone()));
+                    self.saved_allows().extend(saved);
+                } else {
+                    self.add_session_rules(&rules);
+                }
+                Some(PendingRules { rules, target })
             }
         }
     }
@@ -1117,15 +1177,18 @@ impl PermissionManager {
         if answer.is_allow() {
             recheck(&s2)?;
         }
-        // The session rules go in before the next ask can take the channel,
-        // so its re-check already sees them.
-        let saved = self.apply_decision(&t2, &s2, &answer);
+        // The rules go in before the next ask can take the channel, so its
+        // re-check already sees them.
+        let pending = self.apply_decision(&t2, &s2, &answer, session);
         drop(guard);
-        if let Some(saved) = saved
-            && let Err(e) = saved.write().await
-        {
-            let text = format!("{RULE_NOT_SAVED}: {e}");
-            let _ = event_tx.send(AgentEvent::Notice { text });
+        if let Some(pending) = pending {
+            let rules = pending.rules.clone();
+            if let Err(e) = pending.write().await {
+                // The file may lack them, so the session stores them.
+                self.add_session_rules(&rules);
+                let text = format!("{RULE_NOT_SAVED}: {e}");
+                let _ = event_tx.send(AgentEvent::Notice { text });
+            }
         }
         let source = answer.decision_source();
         if answer.is_allow() {
@@ -1143,28 +1206,28 @@ impl PermissionManager {
 
 /// The rules an always-answer still has to save to a permissions file.
 struct PendingRules {
-    tool: ToolKey,
-    scopes: Vec<String>,
-    effect: Effect,
+    rules: Vec<PermissionRule>,
     target: PermissionTarget,
 }
 
 impl PendingRules {
-    /// Ends at the first scope the file does not take, as it takes no other either.
+    /// Ends at the first rule the file does not take, as it takes no other either.
     async fn write(self) -> Result<(), String> {
         blocking(move || {
-            self.scopes.iter().try_for_each(|scope| {
-                append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
-                    .inspect_err(|e| {
+            self.rules.iter().try_for_each(|rule| {
+                let scope = rule.scope.as_deref();
+                append_permission_rule(&rule.tool, scope, rule.effect, &self.target).inspect_err(
+                    |e| {
                         warn!(
                             error = %e,
-                            tool = %self.tool,
-                            scope = %scope,
-                            effect = ?self.effect,
+                            tool = %rule.tool,
+                            scope,
+                            effect = ?rule.effect,
                             target = ?self.target,
                             "failed to persist permission rule"
                         );
-                    })
+                    },
+                )
             })
         })
         .await
@@ -1470,6 +1533,11 @@ mod tests {
     fn mgr_with(config: PermissionsConfig, cwd: PathBuf) -> PermissionManager {
         let project_config = session_trusted(&cwd);
         PermissionManager::new(config, cwd, project_config, Arc::default())
+    }
+
+    fn scopes_of(pending: &PendingRules) -> Vec<&str> {
+        let rules = pending.rules.iter();
+        rules.filter_map(|rule| rule.scope.as_deref()).collect()
     }
 
     fn default_mgr() -> PermissionManager {
@@ -1856,7 +1924,7 @@ mod tests {
         assert!(scope_matches(&rule, &scope), "{rule} misses {scope}");
 
         let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
-        mgr.apply_decision(&write, &[scope], &PermissionAnswer::AllowSession);
+        mgr.apply_decision(&write, &[scope], &PermissionAnswer::AllowSession, None);
         for outside in OUTSIDE_WRITES {
             assert_eq!(
                 outcome(mgr.check(&write, outside, None)),
@@ -2112,6 +2180,7 @@ mod tests {
             &ToolKey::native("bash"),
             &["cargo test --all".into()],
             &PermissionAnswer::AllowSession,
+            None,
         );
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo build", None),
@@ -2127,6 +2196,7 @@ mod tests {
             &ToolKey::native("bash"),
             &["cargo test".into()],
             &PermissionAnswer::DenyAlwaysProject,
+            None,
         );
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo test", None),
@@ -2165,13 +2235,14 @@ mod tests {
             Arc::default(),
         );
 
-        if let Some(saved) =
-            mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
-        {
+        let bash = ToolKey::native("bash");
+        if let Some(saved) = mgr.apply_decision(&bash, &["cargo test".into()], &answer, None) {
             saved.write().await.unwrap();
         }
 
-        assert_eq!(mgr.session_rules_snapshot().len(), 1);
+        let is_stored = !(allowed && trusted);
+        let stored = mgr.session_rules_snapshot();
+        assert_eq!(stored.len(), usize::from(is_stored), "{stored:?}");
         assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
         assert_eq!(project.path().join(PROJECT_PERMISSIONS).is_file(), trusted);
         let check = mgr.check(&ToolKey::native("bash"), "cargo test", None);
@@ -2254,9 +2325,10 @@ mod tests {
                 &write,
                 std::slice::from_ref(&mcp),
                 &PermissionAnswer::AllowAlwaysGlobal,
+                None,
             )
             .expect("an always answer is saved");
-        assert_eq!(saved.scopes, std::slice::from_ref(&mcp));
+        assert_eq!(scopes_of(&saved), [mcp.as_str()]);
         let init = maki_dir.join("init.lua");
         let check = mgr.check(&write, &init.to_string_lossy(), None);
         assert_eq!(outcome(check), PROMPTS);
@@ -2470,9 +2542,10 @@ mod tests {
                 &ToolKey::native("bash"),
                 &["cargo test".into(), "git status".into()],
                 &PermissionAnswer::AllowAlwaysGlobal,
+                None,
             )
             .expect("an always answer is saved");
-        assert_eq!(saved.scopes, ["cargo *", "git *"]);
+        assert_eq!(scopes_of(&saved), ["cargo *", "git *"]);
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo build", None),
             PermissionCheck::Allowed
@@ -2570,6 +2643,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), NOT_UTF8);
         let check = mgr.check(&ToolKey::native(BASH_TOOL), command, None);
         assert_eq!(outcome(check), ALLOWED);
+        assert_eq!(mgr.session_rules_snapshot().len(), 1);
         drop(event_tx);
         let mut told = Vec::new();
         while let Some(Envelope { event, .. }) = events.recv().await {
@@ -2658,6 +2732,7 @@ mod tests {
             &ToolKey::parse("myfetch.search").unwrap(),
             &["{\"url\":\"https://a\"}".into()],
             &PermissionAnswer::AllowSession,
+            None,
         );
         // Same tool, different arguments -> allowed without reprompting.
         assert!(matches!(
@@ -2729,6 +2804,7 @@ mod tests {
             &tool,
             &["{\"q\":\"dangerous\"}".into()],
             &PermissionAnswer::DenyAlwaysProject,
+            None,
         );
         // Different arguments: still denied.
         assert!(matches!(
@@ -2868,6 +2944,46 @@ mod tests {
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
     }
 
+    /// The file has the rule, so a copy stored with the session would bring it back
+    /// after the user removed it. Until then the session goes by it in any tab, and so
+    /// does a fork of it, but no other session before maki loads the file again.
+    #[test_case(BASH_TOOL, "cargo test" ; "of_a_command")]
+    #[test_case("deepwiki.search", "{}" ; "of_an_mcp_tool")]
+    fn a_saved_allow_holds_for_its_session_but_is_not_stored(tool: &str, scope: &str) {
+        let mgr = default_mgr();
+        let other_tab = mgr.fork();
+        let tool = ToolKey::parse(tool).unwrap();
+        let [own, forked, other] = [(); 3].map(|()| SessionRef::generate());
+        let check = |mgr: &PermissionManager, session| {
+            outcome(mgr.check_inner(&tool, &[scope], &[], false, None, Some(session)))
+        };
+
+        let answer = PermissionAnswer::AllowAlwaysGlobal;
+        mgr.apply_decision(&tool, &[scope.into()], &answer, Some(&own))
+            .expect("an always answer is saved");
+        mgr.copy_saved_allows(own.id(), forked.id());
+
+        assert!(mgr.session_rules_snapshot().is_empty());
+        mgr.load_session_rules(Vec::new());
+        for tab in [&mgr, &other_tab] {
+            assert_eq!(check(tab, &own), ALLOWED);
+            assert_eq!(check(tab, &forked), ALLOWED);
+            assert_eq!(check(tab, &other), PROMPTS);
+        }
+
+        // As it is read back from the file, where an MCP tool has no scope.
+        let is_mcp = tool.is_mcp();
+        assert!(other_tab.remove_session_rule(&PermissionRule {
+            tool: tool.clone(),
+            scope: (!is_mcp).then(|| "cargo *".to_owned()),
+            effect: Effect::Allow,
+        }));
+        for tab in [&mgr, &other_tab] {
+            assert_eq!(check(tab, &own), PROMPTS);
+            assert_eq!(check(tab, &forked), PROMPTS);
+        }
+    }
+
     #[test]
     fn remove_session_rule_removes_only_the_match() {
         let mgr = default_mgr();
@@ -2892,6 +3008,7 @@ mod tests {
             &tool,
             &["{\"url\":\"https://a\"}".into()],
             &PermissionAnswer::DenyAlwaysGlobal,
+            None,
         );
         assert_eq!(
             mgr.session_rules_snapshot(),
@@ -2916,7 +3033,8 @@ mod tests {
     #[test_case(PermissionAnswer::Deny ; "deny_once")]
     fn once_decisions_add_no_session_rules(answer: PermissionAnswer) {
         let mgr = default_mgr();
-        mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer);
+        let bash = ToolKey::native("bash");
+        mgr.apply_decision(&bash, &["cargo test".into()], &answer, None);
         assert!(mgr.session_rules_snapshot().is_empty());
     }
 

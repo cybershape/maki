@@ -219,7 +219,9 @@ For MCP tools, both allow and deny decisions generalize to `*` (the entire tool)
 `/permissions` lists the session, project, and global rules. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
 
 - Removing a project or global rule rewrites its `permissions.toml` and reloads, like `/trust`. The first press warns when the reload would stop background tasks or a running turn.
-- An "always" answer saves the rule in the file and in the session. Removing the saved rule removes the session copy too, in every open tab.
+- `/reload` applies the rules in the files even when it falls back to the previous config because of a broken `init.lua`. If a permissions file has a syntax error by then, the deny rules from before stay. With such an `init.lua` they stay for any other mistake in a permissions file too.
+- An "always" rule that you take out of its file by hand still applies to its session until the next `/reload`. It is listed as a session rule, and you can remove it there.
+- A session stores a copy of each deny you saved from its prompts. Sessions from Maki v0.8.3 or older also store the allows. If a removed rule comes back when you resume such a session, it is listed as a session rule and you can remove it there.
 - In an untrusted folder only the project's deny rules apply, so only those are listed, and they are read-only.
 
 ## YOLO Mode
