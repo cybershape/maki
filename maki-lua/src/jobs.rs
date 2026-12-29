@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use maki_agent::child_guard::sigkill_process_group;
 #[cfg(unix)]
 use maki_agent::{CancelToken, CancelTrigger, herdr};
 use maki_config::ShellPreference;
@@ -1386,16 +1387,11 @@ fn kill_job(job: &JobMeta) {
     }
     #[cfg(unix)]
     {
-        use rustix::process::{Pid, Signal, kill_process_group};
         if let Some(cancel) = &job.herdr_cancel {
             cancel.handle().fire();
             return;
         }
-        if let Ok(raw) = i32::try_from(job.pid)
-            && let Some(pid) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
+        sigkill_process_group(job.pid);
     }
     #[cfg(windows)]
     {
