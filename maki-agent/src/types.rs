@@ -1618,7 +1618,7 @@ mod tests {
     use super::*;
     use arc_swap::ArcSwap;
     use maki_storage::id::MakiId;
-    use maki_storage::usage::{UsageLog, usage_scan};
+    use maki_storage::usage::{UsageLog, flush, usage_scan};
     use std::pin::pin;
     use tempfile::TempDir;
 
@@ -2222,7 +2222,8 @@ mod tests {
 
     #[test_case(false, Some(ROUNDS_PER_SESSION) ; "attached")]
     #[test_case(true, None ; "unattached")]
-    fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
+#[tokio::test]
+    async fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
         const TASK: &str = "call_child";
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
@@ -2239,6 +2240,7 @@ mod tests {
         let child = RunLedger::child(&Arc::new(ledger));
         assert_eq!(child.records_usage(), !unattached);
         child.record(LEDGER_MODEL, usage(SECOND_INPUT), Some(TASK));
+        flush().await;
 
         let rows = usage_scan(tmp.path()).unwrap();
         let recorded = rows.get(&id);

@@ -12,10 +12,11 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::id::MakiId;
@@ -27,6 +28,15 @@ use crate::{StorageError, now_epoch};
 pub const USAGE_DIR: &str = "usage";
 
 const LEDGER_EXT: &str = "jsonl";
+
+/// Rounds still on their way to disk. Closed from the start, because
+/// [`flush`] can only wait on a closed tracker and a closed one still takes
+/// new rounds.
+static WRITES: LazyLock<TaskTracker> = LazyLock::new(|| {
+    let writes = TaskTracker::new();
+    writes.close();
+    writes
+});
 
 /// Token usage for one round.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +73,9 @@ impl UsageLog {
         }
     }
 
-    /// Record a round, logging any failure without interrupting the turn.
+    /// Write one round on the blocking pool, so a slow disk holds up no turn.
+    /// Every failure is logged and dropped: a round the ledger missed is
+    /// cheaper than a turn that failed over it.
     pub fn record(&self, model: &str, usage: StoredTokenUsage) {
         self.record_round(model, usage, None);
     }
@@ -76,9 +88,12 @@ impl UsageLog {
             task_id: task_id.map(str::to_owned),
             usage,
         };
-        if let Err(e) = self.append(&row) {
-            warn!(error = %e, session_id = %self.id, "usage round not recorded");
-        }
+        let log = self.clone();
+        WRITES.spawn_blocking(move || {
+            if let Err(e) = log.append(&row) {
+                warn!(error = %e, session_id = %log.id, "usage round not recorded");
+            }
+        });
     }
 
     fn path(&self) -> PathBuf {
@@ -95,6 +110,16 @@ impl UsageLog {
             .open(self.path())?;
         file.write_all(line.as_bytes())?;
         Ok(file.flush()?)
+    }
+}
+
+/// Waits until every round recorded so far is written. Exiting the process
+/// drops the ones that are not.
+pub async fn flush() {
+    // A write that ended before this call may only notify now, which ends the
+    // wait with later writes still pending.
+    while !WRITES.is_empty() {
+        WRITES.wait().await;
     }
 }
 
@@ -146,7 +171,7 @@ fn read_rows(path: &Path) -> Result<Vec<TurnUsage>, StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TurnUsage, USAGE_DIR, UsageLog, usage_scan};
+    use super::{TurnUsage, USAGE_DIR, UsageLog, flush, usage_scan};
     use crate::id::MakiId;
     use crate::now_epoch;
     use crate::sessions::StoredTokenUsage;
@@ -156,7 +181,10 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::mpsc::channel;
     use tempfile::TempDir;
+    use tokio::runtime::Builder;
+    use tokio::task::spawn_blocking;
 
     const SONNET: &str = "anthropic/claude-sonnet-4";
     const GLM: &str = "zai/glm-4.6";
@@ -189,8 +217,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_cwd_change_stamps_later_rounds_with_the_new_directory() {
+    #[tokio::test]
+    async fn a_cwd_change_stamps_later_rounds_with_the_new_directory() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let cwd = Arc::new(ArcSwap::from_pointee(PROJECT.to_owned()));
@@ -198,6 +226,7 @@ mod tests {
         log.record(SONNET, tokens());
         cwd.store(Arc::new(OTHER_PROJECT.to_owned()));
         log.record(GLM, tokens());
+        flush().await;
 
         let rows = usage_scan(tmp.path()).unwrap().remove(&id).unwrap();
         let sonnet = rows.iter().find(|row| row.model == SONNET).unwrap();
@@ -206,12 +235,13 @@ mod tests {
         assert_eq!(glm.cwd, OTHER_PROJECT);
     }
 
-    #[test]
-    fn recorded_round_survives_a_scan() {
+    #[tokio::test]
+    async fn recorded_round_survives_a_scan() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let before = now_epoch();
         log_for(&tmp, id).record(SONNET, tokens());
+        flush().await;
 
         let rows = usage_scan(tmp.path()).unwrap().remove(&id).unwrap();
         let [row] = rows.as_slice() else {
@@ -220,6 +250,28 @@ mod tests {
         assert_eq!(row.model, SONNET);
         assert_eq!(row.usage, tokens());
         assert!(row.at >= before && row.at <= now_epoch());
+    }
+
+    /// The pool's one thread is held, so a row on disk can only have been
+    /// written by the caller itself.
+    #[test]
+    fn recording_leaves_the_disk_to_the_pool_and_flush_waits_for_it() {
+        let tmp = TempDir::new().unwrap();
+        let runtime = Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (release, held) = channel::<()>();
+            spawn_blocking(move || held.recv());
+            log_for(&tmp, MakiId::generate()).record(SONNET, tokens());
+            assert!(usage_scan(tmp.path()).unwrap().is_empty());
+
+            drop(release);
+            flush().await;
+            assert_eq!(usage_scan(tmp.path()).unwrap().len(), 1);
+        });
     }
 
     #[test]
@@ -246,14 +298,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn torn_tail_line_keeps_the_rows_above_it() {
+    #[tokio::test]
+    async fn torn_tail_line_keeps_the_rows_above_it() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let log = log_for(&tmp, id);
         for _ in 0..ROWS_BEFORE_TEAR {
             log.record(SONNET, tokens());
         }
+        flush().await;
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(row_file(tmp.path(), id))
@@ -264,8 +317,8 @@ mod tests {
         assert_eq!(rows.len(), ROWS_BEFORE_TEAR);
     }
 
-    #[test]
-    fn scan_groups_rows_under_their_own_session() {
+    #[tokio::test]
+    async fn scan_groups_rows_under_their_own_session() {
         let tmp = TempDir::new().unwrap();
         let first = MakiId::generate();
         let second = MakiId::generate();
@@ -273,6 +326,7 @@ mod tests {
         for _ in 0..ROWS_BEFORE_TEAR {
             log_for(&tmp, second).record(GLM, tokens());
         }
+        flush().await;
 
         let all = usage_scan(tmp.path()).unwrap();
         assert_eq!(all[&first][0].model, SONNET);
@@ -286,11 +340,12 @@ mod tests {
         assert!(usage_scan(tmp.path()).unwrap().is_empty(), "{EMPTY_SCAN}");
     }
 
-    #[test]
-    fn scan_skips_a_file_whose_stem_is_not_a_session_id() {
+    #[tokio::test]
+    async fn scan_skips_a_file_whose_stem_is_not_a_session_id() {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         log_for(&tmp, id).record(SONNET, tokens());
+        flush().await;
         let stray = tmp
             .path()
             .join(USAGE_DIR)

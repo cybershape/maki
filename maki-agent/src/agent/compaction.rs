@@ -2167,7 +2167,7 @@ mod tests {
     };
     use maki_storage::id::{MakiId, SessionRef};
     use maki_storage::sessions::{SealedBy, SessionClaim};
-    use maki_storage::usage::{UsageLog, usage_scan};
+    use maki_storage::usage::{UsageLog, flush, usage_scan};
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4522,6 +4522,7 @@ mod tests {
         .await;
         assert_eq!(result.unwrap(), DoneReason::Compact);
 
+        flush().await;
         let rows = usage_scan(tmp.path()).unwrap();
         let recorded = rows.get(&id).expect("the round is recorded");
         let [row] = recorded.as_slice() else {
