@@ -254,18 +254,28 @@ impl ProviderRegistry {
         Self::get(slug).or_else(|| custom::base_spec(slug))
     }
 
-    /// The name shown for `slug`: its entry's `display_name`, then the
-    /// compiled or plugin spec's, then the slug. A custom slug has no spec
-    /// here, and its base spec names the wire protocol instead, so an entry
-    /// that names nothing reads as its slug.
-    pub fn display_name(slug: &str) -> String {
+    /// The name another surface shows for `slug`: its entry's `display_name`,
+    /// the compiled or plugin spec's, or the entry's slug - a `display_name`
+    /// is optional, so a configured entry that names nothing reads its slug.
+    /// `None` for a slug that nothing at all speaks for - no entry, no
+    /// compiled or plugin spec - which the model picker drops rather than
+    /// listing. The base spec a custom entry borrows never carries the name.
+    pub fn display_name(slug: &str) -> Option<String> {
         let config = maki_config::providers::ProvidersConfig::load_or_default();
         if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
-            return name.clone();
+            return Some(name.clone());
         }
         Self::get(slug)
-            .map(|spec| spec.display_name.to_string())
-            .unwrap_or_else(|| slug.to_owned())
+            .filter(|spec| !matches!(spec.build, Build::Catalog))
+            .map(|spec| spec.display_name.to_owned())
+            .or_else(|| config.get(slug).map(|_| slug.to_owned()))
+    }
+
+    /// [`Self::display_name`], falling back to the slug itself for a slug
+    /// nothing names, so every slug keeps a section in surfaces that show
+    /// whatever they billed.
+    pub fn display_name_or_slug(slug: &str) -> String {
+        Self::display_name(slug).unwrap_or_else(|| slug.to_owned())
     }
 
     /// Every row [`Self::get`] answers for: the compiled-in ones in their
@@ -449,13 +459,15 @@ mod tests {
     }
 
     /// The name shown for a slug follows its own entry label, then the
-    /// compiled or plugin spec's, then the slug. The base spec a custom entry
-    /// borrows never steps in, since it names the wire protocol.
-    #[test_case(GATEWAY_SLUG, Some(GATEWAY_LABEL) => GATEWAY_LABEL.to_owned() ; "entry_label_wins")]
-    #[test_case(GATEWAY_SLUG, None => GATEWAY_SLUG.to_owned() ; "unnamed_custom_slug_reads_itself")]
-    #[test_case("responses", None => "Responses API".to_owned() ; "builtin_reads_its_spec")]
-    #[test_case("unknown", None => "unknown".to_owned() ; "unknown_slug_reads_itself")]
-    fn display_name_tests(slug: &str, label: Option<&str>) -> String {
+    /// compiled or plugin spec's, then the entry's slug - a `display_name` is
+    /// optional, so an unnamed configured entry reads itself. A slug that
+    /// nothing at all speaks for reads `None`, and the base spec a custom
+    /// entry borrows never steps in, since it names the wire protocol.
+    #[test_case(GATEWAY_SLUG, Some(GATEWAY_LABEL) => Some(GATEWAY_LABEL.to_owned()) ; "entry_label_wins")]
+    #[test_case(GATEWAY_SLUG, None => Some(GATEWAY_SLUG.to_owned()) ; "unnamed_custom_slug_reads_itself")]
+    #[test_case("responses", None => Some("Responses API".to_owned()) ; "builtin_reads_its_spec")]
+    #[test_case("unknown", None => None ; "unknown_slug_names_nothing")]
+    fn display_name_tests(slug: &str, label: Option<&str>) -> Option<String> {
         let _home = isolated_home();
         write_display_name(GATEWAY_SLUG, label);
         ProviderRegistry::display_name(slug)
@@ -475,6 +487,9 @@ mod tests {
             }),
             GATEWAY_HOST,
         );
-        assert_eq!(ProviderRegistry::display_name(GATEWAY_SLUG), GATEWAY_LABEL);
+        assert_eq!(
+            ProviderRegistry::display_name_or_slug(GATEWAY_SLUG),
+            GATEWAY_LABEL
+        );
     }
 }

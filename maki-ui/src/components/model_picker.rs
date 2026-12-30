@@ -347,7 +347,7 @@ impl ModelPicker {
         // A provider with nothing to pick still lists when it needs fixing.
         for (slug, status) in list.iter().flat_map(|l| &l.providers) {
             if *status != ProviderStatus::Live
-                && let Some(display) = provider_display(slug)
+                && let Some(display) = ProviderRegistry::display_name(slug)
             {
                 groups.entry((display, slug.clone())).or_default();
             }
@@ -592,18 +592,6 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn provider_display(slug: &str) -> Option<String> {
-    if let Some(spec) = ProviderRegistry::get(slug) {
-        Some(spec.display_name.to_string())
-    } else if let Some(builtin) = maki_config::providers::builtin_provider(slug) {
-        Some(builtin.display_name.to_string())
-    } else {
-        let config = maki_config::providers::ProvidersConfig::load();
-        let def = config.get(slug);
-        Some(maki_config::providers::resolve_display_name(slug, def))
-    }
-}
-
 fn parse_model_entry(spec: &str, prefer_model_name: bool) -> Option<ModelEntry> {
     if let Some(parts) = combo::split(spec) {
         return Some(combo_entry(
@@ -616,7 +604,7 @@ fn parse_model_entry(spec: &str, prefer_model_name: bool) -> Option<ModelEntry> 
         ));
     }
     let (provider_str, model_id) = spec.split_once('/')?;
-    let provider_display = provider_display(provider_str)?;
+    let provider_display = ProviderRegistry::display_name(provider_str)?;
 
     let fast = Model::from_spec(spec).is_ok_and(|model| model.supports_fast());
     let id = model_id.to_string();
@@ -681,7 +669,9 @@ mod tests {
     use crate::components::keybindings::key as kb;
     use crate::components::{buffer_text, key};
     use crossterm::event::{KeyCode, KeyEvent};
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_providers::ModelInfo;
+    use maki_providers::test_support::isolated_home;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use test_case::test_case;
@@ -998,6 +988,51 @@ mod tests {
         let entry = parse_model_entry("responses/my-model", true).unwrap();
         assert_eq!(entry.id, "my-model");
         assert_eq!(entry.provider_display, "Responses API");
+    }
+
+    const ENTRY_LABEL: &str = "House Responses";
+
+    /// The entry's own label outranks a compiled spec's name, like everywhere
+    /// else: a builtin renamed in providers.toml is picked under that rename.
+    #[test]
+    fn an_entry_label_rides_ahead_of_the_spec_name() {
+        let _home = isolated_home();
+        let config = ProvidersConfig {
+            providers: HashMap::from([(
+                "responses".to_string(),
+                ProviderDef {
+                    display_name: Some(ENTRY_LABEL.to_string()),
+                    ..Default::default()
+                },
+            )]),
+        };
+        config.save().expect("write providers.toml");
+
+        let entry = parse_model_entry("responses/my-model", true).unwrap();
+        assert_eq!(entry.provider_display, ENTRY_LABEL);
+    }
+
+    const UNNAMED_SLUG: &str = "unit-gateway";
+
+    /// A display_name is optional for a custom entry: an unnamed one still
+    /// lists its models, under the slug itself.
+    #[test]
+    fn an_unnamed_entry_lists_its_models_under_its_slug() {
+        let _home = isolated_home();
+        let config = ProvidersConfig {
+            providers: HashMap::from([(UNNAMED_SLUG.to_string(), ProviderDef::default())]),
+        };
+        config.save().expect("write providers.toml");
+
+        let entry = parse_model_entry("unit-gateway/a-model", true).unwrap();
+        assert_eq!(entry.provider_display, UNNAMED_SLUG);
+    }
+
+    /// A slug that names nothing anywhere is not a provider row at all.
+    #[test]
+    fn an_unresolvable_slug_lists_no_row() {
+        let _home = isolated_home();
+        assert!(parse_model_entry("dead-end-slug/a-model", true).is_none());
     }
 
     #[test]

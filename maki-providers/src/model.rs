@@ -1117,7 +1117,7 @@ impl Model {
     /// the entry, never from the spec a custom entry borrows, which names the
     /// wire protocol.
     pub fn provider_display_name(&self) -> String {
-        ProviderRegistry::display_name(&self.provider)
+        ProviderRegistry::display_name_or_slug(&self.provider)
     }
 
     /// The provider's default model: the row marked `default`, else its first
