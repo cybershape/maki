@@ -10,16 +10,34 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `1b895161116c61d15e64b1b6704698d2ec5df753`
-  - **Commit date**: `Tue Dec 29 23:34:46 2026 +0200`
-  - **Commit author**: `Sebastian Dröge <sebastian@centricular.com>`
-  - **Commit message**: `fix(todo_write): keep a todo list that still has work left`
+  - **Commit SHA**: `9970c2b95d9b02294607a0d6feba94c8d1f84213`
+  - **Commit date**: `Wed Dec 30 19:27:45 2026 +0100`
+  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
+  - **Commit message**: `fix(lua): html_to_markdown fences a pre without code`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `1b895161`:
+> `upstream/main` has been synchronized through commit `9970c2b9`:
+>
+> Ten of the 14 commits after `1b895161` were cherry-picked (`7be8dca4` ← `bf0751a6`, `2af73f09` ← `f5e41fd4`, `eb19729e` ← `565ac0db`, `bab37c33` ← `03a90229`, `c32d6b4b` ← `0ba411ba`, `22e9de55` ← `02c44b5d`, `bafba3c8` ← `d90ab782`, `8d09ea0e` ← `1b7cb89b`, `1f78d000` ← `d630be18`, `9e228cb7` ← `9970c2b9`), and `eec50d0c` was applied selectively for `zbus 6.x`, followed by fork-compatibility fixes and `just gen-docs` regeneration of `site/docs/content/{lua-api,plugins}/_index.md`:
+>
+> - **Skipped (3)**:
+>   - `c1ce0bb8` (`fix(mcp): name stopped servers when tool_search finds nothing`): this fork replaced `tool_search` with `code_execution` external libraries (`5b5dae02`) and removed `run_tool_search` and its tests.
+>   - `97cf1b32` (`fix(copilot): update the model table and defaults to the current catalog`): this fork removed Copilot and all other vendor-specific providers.
+>   - `49a9210c` (`fix(plugins): code_execution says re has no subn`): Monty/Python-specific, whereas this fork replaced Monty with QuickJS-NG (JavaScript).
+> - **Dependency update (`eec50d0c`)**:
+>   - Updated `zbus` (`6.9.0` → `6.11.0`), `zbus_macros` (`6.9.0` → `6.11.1`), `zbus_utils` (`6.2.0` → `6.2.2`), `zocket` (`0.2.2` → `0.3.0`), and `zruntime` (`0.2.5` → `0.3.1`) in `Cargo.lock` without re-adding `zbus 5.x` (not used on this fork).
+> - **Conflict & fork-compatibility resolutions**:
+>   - `bf0751a6` (`7be8dca4`): kept `task_id` / `record_round` and `legacy_rows_keep_only_token_counts_when_rewritten` (no cost fields) in `maki-storage/src/usage.rs` alongside `WRITES` and `flush()`; kept `record_round(..., Some(TASK))` in `maki-agent/src/types.rs` (`#[tokio::test]` + `flush().await`); kept `#[cfg(feature = "otel")]` around `maki_otel::shutdown` in `src/main.rs` while making `exit` async and importing `std::time::Duration` unconditionally; updated fork tests `worker_receipt_updates_parent_without_recording_rounds_twice` (`src/cmd/herdr_task.rs`, `#[tokio::test]` + `flush().await`) and `a_task_child_compacts_a_request_without_a_defer` (`maki-agent/src/agent/run.rs`, `flush().await`).
+>   - `f5e41fd4` (`2af73f09`): kept `maki-providers/src/model.rs` without cost/tier methods and `maki-ui/src/components/usage_modal.rs` with the fork's single-provider quota layout (which already calls `ctx.model.provider_display_name()`); adapted `display_name_tests` in `maki-providers/src/spec.rs` to `responses` / `"Responses API"`.
+>   - `565ac0db` (`eb19729e`): omitted `catalog_provider_if_available` / `catalog_providers` / `ProviderData` / deleted auth imports from `maki-providers/src/spec.rs`, `maki-ui/src/components/login_picker.rs`, and `src/cmd/subcmd.rs`; added `maki_config::providers::builtin_provider(slug)` fallback to `ProviderRegistry::display_name` (fixing `enter_on_a_keyless_provider_row_opens_its_login`); kept `maki-ui/src/components/usage_modal.rs` single-provider layout; kept `combo::split` and `prefer_model_name` in `maki-ui/src/components/model_picker.rs` using `ProviderRegistry::display_name_or_slug` (matching fork behavior so slugs without a `providers.toml` entry still list under their slug, and dropping `an_unresolvable_slug_lists_no_row`).
+>   - `03a90229` (`bab37c33`): kept `plugins/glob/init.lua` returning absolute paths and its fork description (preserving `c04408af`), while adopting `plugins/lib/maki/model_path.lua` and `model_path` in `plugins/grep/init.lua` counts.
+>   - `d90ab782` (`bafba3c8`) & `1b7cb89b` (`8d09ea0e`): kept deleted plugins (`mistral`, `openrouter`, `regolo`, `requesty`, `synthetic`, `tensorx`, `view_image`) removed; kept fork requires/constants in `plugins/{code_execution,glob,index,read}/init.lua` and `plugins/task/{picker,runner,tests/spec}.lua`; updated remaining fork-only plugins (`plugins/index/tests/lang/{fsharp,gomod,vue}.lua`, `plugins/library_help/init.lua`, `plugins/powershell/init.lua`, `plugins/scope/init.lua`) and `skill_discovery_respects_compatibility` mock `require` names (`maki-lua/tests/spec.rs`) to `@maki/*`.
+>   - Generated docs (`site/docs/content/{lua-api,plugins}/_index.md`) were kept during cherry-pick conflicts and regenerated via `just gen-docs`.
+>
+> Previously, `upstream/main` was synchronized through commit `1b895161`:
 >
 > Eleven of the 12 commits after `fe5f0b80` were cherry-picked (`5582d4aa` ← `f2322e97`, `0c454af8` ← `258b0488`, `7c163461` ← `25e80885`, `cc70ee1f` ← `17204945`, `3f3f8b76` ← `beaee3c7`, `7493bff6` ← `68092d0b`, `474dcd72` ← `3739fff7`, `036fbbb7` ← `2df88fc9`, `70ea07ca` ← `750415c2`, `076f52e6` ← `b7c15606`, `26cbf1c5` ← `1b895161`), followed by fork-compatibility fixes and `just gen-docs` regeneration of `site/docs/content/tools/_index.md`:
 >

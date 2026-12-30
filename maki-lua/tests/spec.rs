@@ -48,8 +48,8 @@ local function skill_name(path)
   return (path:gsub("/", "_"))
 end
 local function require(name)
-  if name == "maki.shorten_path" then return function(path) return path end end
-  if name == "maki.tool_view" then return {{}} end
+  if name == "@maki/shorten_path" then return function(path) return path end end
+  if name == "@maki/tool_view" then return {{}} end
   if name == "skill_helpers" then return helpers end
   if name == "review" then return original_require(name) end
   if name == "plugin_dev" then return {{}} end

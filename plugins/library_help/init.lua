@@ -1,5 +1,5 @@
-local ToolView = require("maki.tool_view")
-local mcp_bindings = require("maki.mcp_bindings").libraries
+local ToolView = require("@maki/tool_view")
+local mcp_bindings = require("@maki/mcp_bindings").libraries
 
 local MAX_SCHEMA_DEPTH = 8
 local MAX_SCHEMA_NODES = 512

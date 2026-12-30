@@ -1802,7 +1802,7 @@ mod tests {
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
     use maki_storage::sessions::SessionClaim;
-    use maki_storage::usage::{UsageLog, usage_scan};
+    use maki_storage::usage::{UsageLog, flush, usage_scan};
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5026,6 +5026,7 @@ mod tests {
         agent.ledger = Arc::new(RunLedger::default().with_usage(Some(Arc::new(log))));
 
         agent.run(default_input()).await.unwrap();
+        flush().await;
 
         let rows = usage_scan(dir.path()).unwrap();
         assert_eq!(rows[&id].len(), 2);

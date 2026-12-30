@@ -268,6 +268,9 @@ impl ProviderRegistry {
         Self::get(slug)
             .filter(|spec| !matches!(spec.build, Build::Catalog))
             .map(|spec| spec.display_name.to_owned())
+            .or_else(|| {
+                maki_config::providers::builtin_provider(slug).map(|b| b.display_name.to_owned())
+            })
             .or_else(|| config.get(slug).map(|_| slug.to_owned()))
     }
 

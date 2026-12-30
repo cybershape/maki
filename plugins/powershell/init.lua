@@ -1,4 +1,4 @@
-local output_limits = require("maki.output_limits")
+local output_limits = require("@maki/output_limits")
 
 local BASE = [[
 - Commands run in the configured working directory or the current directory.

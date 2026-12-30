@@ -346,9 +346,8 @@ impl ModelPicker {
         }
         // A provider with nothing to pick still lists when it needs fixing.
         for (slug, status) in list.iter().flat_map(|l| &l.providers) {
-            if *status != ProviderStatus::Live
-                && let Some(display) = ProviderRegistry::display_name(slug)
-            {
+            if *status != ProviderStatus::Live {
+                let display = ProviderRegistry::display_name_or_slug(slug);
                 groups.entry((display, slug.clone())).or_default();
             }
         }
@@ -604,7 +603,7 @@ fn parse_model_entry(spec: &str, prefer_model_name: bool) -> Option<ModelEntry> 
         ));
     }
     let (provider_str, model_id) = spec.split_once('/')?;
-    let provider_display = ProviderRegistry::display_name(provider_str)?;
+    let provider_display = ProviderRegistry::display_name_or_slug(provider_str);
 
     let fast = Model::from_spec(spec).is_ok_and(|model| model.supports_fast());
     let id = model_id.to_string();
@@ -1026,13 +1025,6 @@ mod tests {
 
         let entry = parse_model_entry("unit-gateway/a-model", true).unwrap();
         assert_eq!(entry.provider_display, UNNAMED_SLUG);
-    }
-
-    /// A slug that names nothing anywhere is not a provider row at all.
-    #[test]
-    fn an_unresolvable_slug_lists_no_row() {
-        let _home = isolated_home();
-        assert!(parse_model_entry("dead-end-slug/a-model", true).is_none());
     }
 
     #[test]

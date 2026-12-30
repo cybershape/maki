@@ -387,13 +387,13 @@ mod tests {
     use maki_providers::{Effort, Model, ThinkingConfig, ThinkingSupport, TokenUsage};
     use maki_storage::StateDir;
     use maki_storage::id::MakiId;
-    use maki_storage::usage::usage_scan;
+    use maki_storage::usage::{flush, usage_scan};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
-    #[test]
-    fn worker_receipt_updates_parent_without_recording_rounds_twice() {
+    #[tokio::test]
+    async fn worker_receipt_updates_parent_without_recording_rounds_twice() {
         const CALL: &str = "call_worker";
         const MODEL: &str = "test/worker";
         let dir = TempDir::new().unwrap();
@@ -415,6 +415,7 @@ mod tests {
         };
         doc.book_usage(CALL, &RunLedger::child(&parent)).unwrap();
         assert_eq!(parent.totals().usage, usage);
+        flush().await;
         let logs = usage_scan(&storage.path().join(SESSIONS_DIR)).unwrap();
         let rows = &logs[&id];
         assert_eq!(rows.len(), 1);
