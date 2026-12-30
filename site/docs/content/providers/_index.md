@@ -135,7 +135,7 @@ supports_vision = false
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `display_name` | string | Shown in pickers and auth status |
+| `display_name` | string | Shown in pickers, auth status and /usage section headings |
 | `protocol` | string | `openai`, `openai-responses`, `anthropic`, or `google`. Required for custom slugs |
 | `base_url` | string | Origin of the API. Maki appends the protocol paths |
 | `plan` | string | Built-in plan key (see Plans below). Sets base URL and default model |
