@@ -22,7 +22,7 @@ use maki_config::{
     Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
 };
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
-use maki_storage::StateDir;
+use maki_storage::{StateDir, eprintln, println};
 #[cfg(unix)]
 use maki_ui::TaskStatusReporter;
 

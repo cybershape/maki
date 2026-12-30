@@ -44,8 +44,9 @@ because every turn after the first reads the prompt from cache.
 Add `--verbose` to include full turn-by-turn messages in the output.
 
 The exit code is 0 when the run succeeds and 1 when it ends with
-`"is_error":true`, in every output format. A run [stopped by a
-signal](#stopping-a-run) has its own exit codes.
+`"is_error":true`, in every output format. It is also 1 when the output cannot
+be written, or when the reader of `stream-json` goes away during the run. A run
+[stopped by a signal](#stopping-a-run) has its own exit codes.
 
 ## Sessions
 

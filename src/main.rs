@@ -16,7 +16,9 @@ use std::env;
 use std::time::Duration;
 
 use clap::Parser;
-use maki_storage::usage;
+use color_eyre::eyre::Context;
+use maki_storage::output::{self, UNWRITTEN};
+use maki_storage::{eprintln, usage};
 use tokio::time::timeout;
 use tracing::warn;
 
@@ -67,7 +69,9 @@ async fn run() {
         eprintln!("Core worker environment: {error}");
         std::process::exit(1);
     }
-    let result = cmd::dispatch(Cli::parse()).await;
+    let result = cmd::dispatch(Cli::parse())
+        .await
+        .and_then(|()| output::written().context(UNWRITTEN));
     let code = match result {
         Ok(()) => 0,
         Err(e) => {

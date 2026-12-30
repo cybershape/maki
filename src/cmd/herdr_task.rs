@@ -20,7 +20,7 @@ use maki_lua::herdr::{self, Core};
 use maki_lua::{HERDR_CHILD_PLUGIN, PluginHost};
 use maki_providers::models_cache::cached_model_specs;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, Timeouts, provider};
-use maki_storage::StateDir;
+use maki_storage::{StateDir, println};
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SESSIONS_DIR, StoredThinking};
 use maki_storage::usage::UsageLog;

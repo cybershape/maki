@@ -29,9 +29,10 @@ use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_lua::{EventHandle, SessionEndReason};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
-use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
+use maki_storage::output::{self, UNWRITTEN};
 use maki_storage::sessions::SessionClaim;
+use maki_storage::{StateDir, eprintln, print, println};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -455,6 +456,8 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
     let images = load_images(&image_paths)?;
     // After the prompt is read, so a signal still ends a stdin read at once.
     let interrupt = Interrupt::install();
+    let (unread, stop) = interrupt.stop().child();
+    let mut unread = Some(unread);
 
     let prompt_slots = lua_handle
         .collect_prompt_slots(Some(resumed.id.as_str()))
@@ -490,7 +493,7 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
         project_config,
         local_tools: Default::default(),
         background: BackgroundMode::from_wait(background_wait),
-        stop: interrupt.stop(),
+        stop,
     })
     .await;
 
@@ -598,6 +601,10 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
         if !printer.print(&envelope, origin)? {
             break;
         }
+        // Nobody reads the rest of the stream, so the run stops as on a signal.
+        if output::is_lost() {
+            drop(unread.take());
+        }
     }
     drop(input_tx);
     let track = headless::await_shutdown(task).await;
@@ -653,6 +660,7 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
         }
     }
 
+    output::written().context(UNWRITTEN)?;
     Ok(Finished {
         interrupt,
         is_error,

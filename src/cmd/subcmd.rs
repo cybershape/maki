@@ -16,14 +16,14 @@ use maki_config::providers::{
 use maki_providers::plugin;
 use maki_providers::provider::{ProviderStatus, fetch_all_models};
 use maki_providers::spec::{Owner, ProviderRegistry};
-use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
 use maki_storage::auth::{
     delete_plugin_auth, delete_provider_credentials, load_plugin_auth, load_provider_credentials,
     load_tokens, lock_credentials_async, save_provider_credentials,
 };
 use maki_storage::model::persist_model;
-use maki_storage::stdin;
+use maki_storage::{StateDir, eprintln, output, print, println, stdin};
+use tokio::sync::Notify;
 
 use crate::cli::{PromptArgs, PromptVariant};
 use crate::provider_scripts;
@@ -413,15 +413,23 @@ pub async fn models(
     // Model listing calls plugin hooks, so the host outlives the fetch.
     let (_host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
-    fetch_all_models(&config.provider.model_policy, |batch| {
+    let lost = Notify::new();
+    let listed = fetch_all_models(&config.provider.model_policy, |batch| {
         for model in batch.models {
             println!("{model}");
         }
         if let ProviderStatus::Failed(warning) = batch.status {
             eprintln!("warning: {warning}");
         }
-    })
-    .await;
+        if output::is_lost() {
+            lost.notify_one();
+        }
+    });
+    // `maki models | head -1` does not wait for the slowest provider.
+    tokio::select! {
+        () = listed => {}
+        () = lost.notified() => {}
+    }
 
     Ok(())
 }

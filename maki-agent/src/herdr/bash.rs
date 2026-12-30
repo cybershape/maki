@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, absolute};
 use std::process::{Command, Stdio};
 
+use maki_storage::eprint;
 use maki_storage::id::MakiId;
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
