@@ -975,6 +975,11 @@ impl<'h> Agent<'h> {
         if has_tools {
             let round = self.process_tool_calls(response, &spine).await?;
             self.moved_last_round = round.backgrounded;
+            if round.opened_scope && !spine.has_open_scope() {
+                chain.pin_prior();
+            } else if !round.opened_scope && !round.closed_scope && !spine.has_open_scope() {
+                chain.unpin();
+            }
             if round.closed_scope
                 && let Some((system, tools)) = self.history.request_prefix()
             {
@@ -1019,6 +1024,9 @@ impl<'h> Agent<'h> {
         }
 
         if has_tools || has_text {
+            if !has_tools && !spine.has_open_scope() {
+                chain.unpin();
+            }
             self.history.commit_response_chain(chain);
         }
 

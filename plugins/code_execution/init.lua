@@ -430,6 +430,9 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
           stop_captured = true
         end
         i = next_i
+        if stack[#stack] and stack[#stack].is_call_options then
+          stack[#stack].after_regex_value = true
+        end
         prev_sig_byte = 47
         prev_ident = nil
         prev_is_regex_end = true
@@ -570,6 +573,9 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         saw_newline = false
         i = i + 1
       else
+        if b == 44 and stack[#stack] and stack[#stack].is_call_options and i < stop_pos then
+          stack[#stack].after_regex_value = false
+        end
         prev_sig_byte = b
         prev_ident = nil
         prev_is_regex_end = false
@@ -597,12 +603,12 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
   }
 end
 
-local function is_obj_or_str_tok_err(err)
-  return err:find("Unexpected token '}'", 1, true)
-    or err:find("Unexpected token ']'", 1, true)
-    or err:find("Unexpected token ','", 1, true)
-    or err:find("Unexpected string", 1, true)
-    or err:find("unexpected end of string", 1, true)
+local function is_obj_or_str_tok_err(err_lower)
+  return err_lower:find("unexpected token '}'", 1, true)
+    or err_lower:find("unexpected token ']'", 1, true)
+    or err_lower:find("unexpected token ','", 1, true)
+    or err_lower:find("unexpected string", 1, true)
+    or err_lower:find("unexpected end of string", 1, true)
 end
 
 local function js_syntax_lexes(code, err)
@@ -629,31 +635,32 @@ local function has_statement_import(lexes)
   return false
 end
 
-local function is_string_quote_break(err, lex)
+local function is_string_quote_break(err_lower, lex)
   if lex.prev_sig_byte ~= 39 and lex.prev_sig_byte ~= 34 then
     return false
   end
-  return err:find("Unexpected token '\\'", 1, true)
-    or err:find("Unexpected identifier", 1, true)
-    or err:find("Unexpected string", 1, true)
-    or err:find("Unexpected number", 1, true)
-    or err:find("expecting '}'", 1, true)
-    or err:find("expecting ','", 1, true)
-    or err:find("expecting ')'", 1, true)
-    or err:find("unexpected end of string", 1, true)
+  return err_lower:find("unexpected token '\\'", 1, true)
+    or err_lower:find("unexpected identifier", 1, true)
+    or err_lower:find("unexpected string", 1, true)
+    or err_lower:find("unexpected number", 1, true)
+    or err_lower:find("expecting '}'", 1, true)
+    or err_lower:find("expecting ','", 1, true)
+    or err_lower:find("expecting ')'", 1, true)
+    or err_lower:find("unexpected end of string", 1, true)
 end
 
 local function js_syntax_hints(code, err)
   if err:find("^runtime error:") or not err:find("SyntaxError:", 1, true) then
     return ""
   end
+  local err_lower = err:lower()
   if err:find("Octal escape sequences are not allowed", 1, true) then
     return JS_OCTAL_TEMPLATE_HINT
   end
-  if err:find("invalid regular expression flags", 1, true) then
+  if err_lower:find("invalid regular expression flags", 1, true) then
     return JS_REGEX_FLAGS_HINT
   end
-  if err:find("unexpected line terminator in regexp", 1, true) then
+  if err_lower:find("unexpected line terminator in regexp", 1, true) then
     return JS_REGEX_UNCLOSED_HINT
   end
   local lexes = js_syntax_lexes(code, err)
@@ -661,15 +668,20 @@ local function js_syntax_hints(code, err)
     return ""
   end
 
-  if err:find("Unexpected token", 1, true) then
+  if err_lower:find("unexpected token", 1, true) then
     for _, lex in ipairs(lexes) do
-      if lex.prev_is_regex_end and lex.top and lex.top.kind == "{" and lex.top.is_call_options then
+      if
+        lex.top
+        and lex.top.kind == "{"
+        and lex.top.is_call_options
+        and (lex.prev_is_regex_end or lex.top.after_regex_value)
+      then
         return JS_REGEX_FLAGS_HINT
       end
     end
   end
 
-  if err:find("Unexpected token ']'", 1, true) then
+  if err_lower:find("unexpected token ']'", 1, true) then
     for _, lex in ipairs(lexes) do
       if lex.top and lex.top.kind == "(" and lex.top.is_gather then
         return JS_GATHER_BRACKET_HINT
@@ -677,7 +689,7 @@ local function js_syntax_hints(code, err)
     end
   end
 
-  if err:find("Unexpected token '}'", 1, true) then
+  if err_lower:find("unexpected token '}'", 1, true) then
     for _, lex in ipairs(lexes) do
       if lex.top and lex.top.kind == "(" and lex.top.is_gather then
         return JS_GATHER_UNCLOSED_HINT
@@ -685,7 +697,7 @@ local function js_syntax_hints(code, err)
     end
   end
 
-  if err:find("Unexpected token '}'", 1, true) or err:find("Unexpected token ','", 1, true) then
+  if err_lower:find("unexpected token '}'", 1, true) or err_lower:find("unexpected token ','", 1, true) then
     for _, lex in ipairs(lexes) do
       if lex.top and lex.top.kind == "{" and lex.top.is_call_options then
         return JS_OBJECT_KEY_HINT
@@ -693,7 +705,7 @@ local function js_syntax_hints(code, err)
     end
   end
 
-  if not err:find("Unexpected token '\\'", 1, true) then
+  if not err_lower:find("unexpected token '\\'", 1, true) then
     for _, lex in ipairs(lexes) do
       if lex.has_triple_quote then
         return JS_TRIPLE_QUOTE_HINT
@@ -702,12 +714,12 @@ local function js_syntax_hints(code, err)
   end
 
   for _, lex in ipairs(lexes) do
-    if is_string_quote_break(err, lex) then
+    if is_string_quote_break(err_lower, lex) then
       return JS_STRING_QUOTE_HINT
     end
   end
 
-  if not is_obj_or_str_tok_err(err) and has_statement_import(lexes) then
+  if not is_obj_or_str_tok_err(err_lower) and has_statement_import(lexes) then
     return JS_IMPORT_HINT
   end
 

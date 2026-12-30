@@ -15,7 +15,7 @@ use tracing::{debug, error, warn};
 
 use crate::agent::CallInstructions;
 use crate::agent::spine::{
-    SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, ScopeToolKind, SpineState, TASK_TOOL,
+    SCOPE_CLOSE_TOOL, SCOPE_NEXT_TOOL, SCOPE_OPEN_TOOL, ScopeToolKind, SpineState, TASK_TOOL,
 };
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
@@ -1468,6 +1468,7 @@ fn scope_guard_error(
 pub(super) struct ToolRound {
     pub backgrounded: bool,
     pub closed_scope: bool,
+    pub opened_scope: bool,
 }
 
 pub(super) async fn process_tool_calls(
@@ -1594,6 +1595,9 @@ pub(super) async fn process_tool_calls(
     let closed_scope = results.iter().any(|done| {
         !done.is_error && matches!(done.tool.as_ref(), SCOPE_CLOSE_TOOL | SCOPE_NEXT_TOOL)
     });
+    let opened_scope = results.iter().any(|done| {
+        !done.is_error && matches!(done.tool.as_ref(), SCOPE_OPEN_TOOL | SCOPE_NEXT_TOOL)
+    });
     let mut all_results = results;
     all_results.extend(immediate_errors);
     for message in crate::types::tool_results(all_results) {
@@ -1611,6 +1615,7 @@ pub(super) async fn process_tool_calls(
     Ok(ToolRound {
         backgrounded,
         closed_scope,
+        opened_scope,
     })
 }
 

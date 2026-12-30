@@ -436,6 +436,47 @@ fn strip_summary(body: &mut Value) {
 #[derive(Default)]
 pub struct ResponseChain {
     previous: Option<Box<PreviousResponse>>,
+    prior: Option<Box<PreviousResponse>>,
+    pinned: bool,
+}
+
+impl ResponseChain {
+    /// Keep the response replaced by the current turn so a scope opened in it
+    /// can resume from that prefix after `scope_close` folds the scope away.
+    pub fn pin_prior(&mut self) {
+        if self.prior.is_some() {
+            self.pinned = true;
+        }
+    }
+
+    /// Release the pinned pre-scope checkpoint once no scope needs it.
+    pub fn unpin(&mut self) {
+        if self.pinned {
+            self.pinned = false;
+            self.prior = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.previous = None;
+        self.prior = None;
+        self.pinned = false;
+    }
+
+    fn candidates(&self) -> [Option<&PreviousResponse>; 2] {
+        [self.previous.as_deref(), self.prior.as_deref()]
+    }
+
+    fn finish(&mut self, next: Option<Box<PreviousResponse>>) {
+        if next.is_some() {
+            if !self.pinned {
+                self.prior = self.previous.take();
+            }
+            self.previous = next;
+        } else {
+            self.clear();
+        }
+    }
 }
 
 struct PreviousResponse {
@@ -511,13 +552,7 @@ struct InputPrefix {
 
 impl InputPrefix {
     fn extend(&mut self, items: &[Value]) -> Result<(), JsonError> {
-        let mut buf = Vec::new();
-        for item in items {
-            buf.clear();
-            serde_json::to_writer(&mut buf, item)?;
-            self.hash.update((buf.len() as u64).to_le_bytes());
-            self.hash.update(&buf);
-        }
+        Self::hash_items(&mut self.hash, items)?;
         self.items += items.len();
         Ok(())
     }
@@ -525,7 +560,7 @@ impl InputPrefix {
     fn prepare<'a>(
         body: &mut Value,
         base: &str,
-        previous: Option<&PreviousResponse>,
+        candidates: [Option<&PreviousResponse>; 2],
         native: Option<NativeInput<'a>>,
     ) -> Result<(Self, Option<Replay<'a>>), JsonError> {
         let mut prefix = Self::default();
@@ -537,24 +572,25 @@ impl InputPrefix {
         ))?);
         if let Some(native) = native {
             let shared = SharedInput::new(&native, prefix.hash.clone())?;
-            if let Some(previous) = previous
-                && let Some(old) = &previous.prefix.shared
-                && shared.extends(old)
-            {
-                let delta = convert_input(
-                    &native.messages[old.messages.len()..],
-                    native.replay_reasoning,
-                    None,
-                    native.frame,
-                );
-                if !delta.is_empty() {
-                    prefix.hash = previous.prefix.hash.clone();
-                    prefix.items = previous.prefix.items;
-                    prefix.shared = Some(shared);
-                    prefix.extend(&delta)?;
-                    body["input"] = Value::Array(delta);
-                    body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
-                    return Ok((prefix, Some(Replay::Native(native))));
+            for previous in candidates.into_iter().flatten() {
+                if let Some(old) = &previous.prefix.shared
+                    && shared.extends(old)
+                {
+                    let delta = convert_input(
+                        &native.messages[old.messages.len()..],
+                        native.replay_reasoning,
+                        None,
+                        native.frame,
+                    );
+                    if !delta.is_empty() {
+                        prefix.hash = previous.prefix.hash.clone();
+                        prefix.items = previous.prefix.items;
+                        prefix.shared = Some(shared);
+                        prefix.extend(&delta)?;
+                        body["input"] = Value::Array(delta);
+                        body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
+                        return Ok((prefix, Some(Replay::Native(native))));
+                    }
                 }
             }
             prefix.shared = Some(shared);
@@ -562,22 +598,42 @@ impl InputPrefix {
         }
         let mut saved = None;
         if let Some(input) = body["input"].as_array_mut() {
-            if let Some(previous) = previous.filter(|p| p.prefix.items < input.len()) {
-                let items = previous.prefix.items;
-                prefix.extend(&input[..items])?;
-                let matches =
-                    prefix.hash.clone().finalize() == previous.prefix.hash.clone().finalize();
-                prefix.extend(&input[items..])?;
-                if matches {
-                    let delta = input.split_off(items);
-                    saved = Some(Replay::Saved(mem::replace(input, delta)));
-                    body[PREVIOUS_RESPONSE_ID] = json!(previous.id);
+            let mut matched = None;
+            for previous in candidates.into_iter().flatten() {
+                if previous.prefix.items >= input.len() {
+                    continue;
                 }
+                let items = previous.prefix.items;
+                let mut check = prefix.hash.clone();
+                Self::hash_items(&mut check, &input[..items])?;
+                if check.clone().finalize() == previous.prefix.hash.clone().finalize() {
+                    matched = Some((previous.id.as_str(), items, check));
+                    break;
+                }
+            }
+            if let Some((id, items, check)) = matched {
+                prefix.hash = check;
+                prefix.items = items;
+                prefix.extend(&input[items..])?;
+                let delta = input.split_off(items);
+                saved = Some(Replay::Saved(mem::replace(input, delta)));
+                body[PREVIOUS_RESPONSE_ID] = json!(id);
             } else {
                 prefix.extend(input)?;
             }
         }
         Ok((prefix, saved))
+    }
+
+    fn hash_items(hash: &mut Sha256, items: &[Value]) -> Result<(), JsonError> {
+        let mut buf = Vec::new();
+        for item in items {
+            buf.clear();
+            serde_json::to_writer(&mut buf, item)?;
+            hash.update((buf.len() as u64).to_le_bytes());
+            hash.update(&buf);
+        }
+        Ok(())
     }
 
     fn finish(
@@ -836,7 +892,7 @@ impl ResponsesProvider {
         })?;
         let (prefix, mut saved) = if let Some(chain) = chain.as_ref() {
             let (prefix, saved) =
-                InputPrefix::prepare(&mut body, base, chain.previous.as_deref(), native)?;
+                InputPrefix::prepare(&mut body, base, chain.candidates(), native)?;
             (Some(prefix), saved)
         } else {
             if let Some(native) = native {
@@ -864,7 +920,7 @@ impl ResponsesProvider {
                         return Err(err);
                     };
                     if let Some(chain) = chain.as_deref_mut() {
-                        chain.previous = None;
+                        chain.clear();
                     }
                     if output_started {
                         return Err(err);
@@ -893,10 +949,11 @@ impl ResponsesProvider {
             }
         };
         if let (Some(chain), Some(prefix)) = (chain, prefix) {
-            chain.previous = id
+            let next = id
                 .map(|id| prefix.finish(id, &response.message, self.replay_reasoning))
                 .transpose()?
                 .map(Box::new);
+            chain.finish(next);
         }
         Ok(response)
     }
@@ -1077,7 +1134,7 @@ impl Provider for ResponsesProvider {
                 {
                     Some(chain)
                 } else {
-                    chain.previous = None;
+                    chain.clear();
                     None
                 }
             });
@@ -2579,7 +2636,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             replay_reasoning: true,
         };
         let mut body = json!({"model": CHAIN_MODEL, "tools": [{"name": TOOL_NAME}], "input": []});
-        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, Some(input)).unwrap();
+        let (prefix, _) =
+            InputPrefix::prepare(&mut body, BASE, [None, None], Some(input)).unwrap();
         let reply = Message {
             role: Role::Assistant,
             content: vec![
@@ -2612,9 +2670,9 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         let mut reference = body.clone();
         reference["input"] = Value::Array(input.full());
         let (expected, _) =
-            InputPrefix::prepare(&mut reference, BASE, Some(&previous), None).unwrap();
+            InputPrefix::prepare(&mut reference, BASE, [Some(&previous), None], None).unwrap();
         let (actual, replay) =
-            InputPrefix::prepare(&mut body, BASE, Some(&previous), Some(input)).unwrap();
+            InputPrefix::prepare(&mut body, BASE, [Some(&previous), None], Some(input)).unwrap();
         assert_eq!(matches!(replay, Some(Replay::Native(_))), reused);
         assert_eq!(
             serde_json::to_vec(&body).unwrap(),
@@ -2648,7 +2706,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             frame: None,
             replay_reasoning: false,
         };
-        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, Some(input)).unwrap();
+        let (prefix, _) =
+            InputPrefix::prepare(&mut body, BASE, [None, None], Some(input)).unwrap();
         let previous = prefix.finish("resp_1".into(), &messages[1], false).unwrap();
         change(&mut messages);
         let input = NativeInput {
@@ -2658,7 +2717,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             replay_reasoning: false,
         };
         let (_, replay) =
-            InputPrefix::prepare(&mut body, BASE, Some(&previous), Some(input)).unwrap();
+            InputPrefix::prepare(&mut body, BASE, [Some(&previous), None], Some(input)).unwrap();
         assert_eq!(matches!(replay, Some(Replay::Saved(_))), matched);
         assert_eq!(body.get(PREVIOUS_RESPONSE_ID).is_some(), matched);
     }
@@ -2926,6 +2985,62 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             assert_eq!(&body[key], value);
         }
         assert!(chain.previous.is_none());
+    }
+
+    #[tokio::test]
+    async fn previous_response_id_reuses_pinned_prior_after_fold() {
+        const SECOND: Canned = Canned::sse(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"second\"}}\n\n",
+        ));
+        const THIRD: Canned = Canned::sse(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"third\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"third\"}}\n\n",
+        ));
+        const FOURTH: Canned = Canned::sse(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"fourth\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"fourth\"}}\n\n",
+        ));
+        let (base, requests) = serve(&[STORED, SECOND, THIRD, FOURTH]);
+        let provider = chain_provider(base);
+        let mut chain = ResponseChain::default();
+        let mut messages = Vec::new();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        let before_scope = messages.clone();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+        chain.pin_prior();
+        chain_turn(&provider, Some(&mut chain), &mut messages)
+            .await
+            .unwrap();
+
+        let mut folded = before_scope;
+        let expected_start = folded.len();
+        chain_turn(&provider, Some(&mut chain), &mut folded)
+            .await
+            .unwrap();
+        chain.unpin();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].json()[PREVIOUS_RESPONSE_ID], "resp_1");
+        assert_eq!(requests[2].json()[PREVIOUS_RESPONSE_ID], "second");
+        let after_fold = requests[3].json();
+        assert_eq!(after_fold[PREVIOUS_RESPONSE_ID], "resp_1");
+        assert_eq!(
+            after_fold["input"],
+            json!(convert_input(
+                &folded[expected_start..folded.len() - 1],
+                false,
+                None,
+                None
+            ))
+        );
+        assert!(chain.prior.is_none());
+        assert!(!chain.pinned);
     }
 
     #[test_case("" ; "default")]
@@ -3967,7 +4082,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
     fn changed_audio_prefix_forces_full_replay() {
         const BASE: &str = "test";
         let mut body = json!({"input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,YQ=="}]}]});
-        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, None, None).unwrap();
+        let (prefix, _) = InputPrefix::prepare(&mut body, BASE, [None, None], None).unwrap();
         let reply = Message {
             role: Role::Assistant,
             ..Message::user("heard".into())
@@ -3982,7 +4097,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         ));
         let mut same = body.clone();
         assert!(
-            InputPrefix::prepare(&mut same, BASE, Some(&previous), None)
+            InputPrefix::prepare(&mut same, BASE, [Some(&previous), None], None)
                 .unwrap()
                 .1
                 .is_some()
@@ -3990,7 +4105,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
         body["input"][0]["content"][0] = json!({"type":"input_text", "text":"audio omitted"});
         let original = body.clone();
         assert!(
-            InputPrefix::prepare(&mut body, BASE, Some(&previous), None)
+            InputPrefix::prepare(&mut body, BASE, [Some(&previous), None], None)
                 .unwrap()
                 .1
                 .is_none()

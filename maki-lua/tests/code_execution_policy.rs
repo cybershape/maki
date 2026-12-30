@@ -2777,6 +2777,16 @@ fn gather_unclosed_paren_syntax_hint(code: &str, expect_hint: bool) {
     ; "unescaped_slash_unexpected_token_in_grep_options"
 )]
 #[test_case::test_case(
+    r#"return await grep({ path: 'server/consultation', pattern: /retest/(round|scene|baselines)/?",?/, limit: 10 });"#,
+    REGEX_FLAGS_HINT_SUBSTR
+    ; "unescaped_slash_lowercase_unexpected_token_in_grep_options"
+)]
+#[test_case::test_case(
+    "return await grep({ path: 'server', pattern: /ok/, limit: ? });",
+    ""
+    ; "syntax_error_in_later_property_is_not_blamed_on_regex"
+)]
+#[test_case::test_case(
     r"return await grep({ path: 'app', pattern: /expired\(|task_type=', limit: 9 });",
     REGEX_UNCLOSED_HINT_SUBSTR
     ; "unclosed_regex_literal_with_mismatched_quote"
@@ -2788,7 +2798,13 @@ fn gather_unclosed_paren_syntax_hint(code: &str, expect_hint: bool) {
 )]
 fn regex_literal_syntax_hints(code: &str, expect_hint: &str) {
     let res = run_code(code);
-    if expect_hint.is_empty() && res.is_ok() {
+    if expect_hint.is_empty() {
+        if let Err(err) = res {
+            assert!(
+                !err.contains(REGEX_FLAGS_HINT_SUBSTR) && !err.contains(REGEX_UNCLOSED_HINT_SUBSTR),
+                "unexpected regex hint for {code:?}: {err}"
+            );
+        }
         return;
     }
     let err = res.expect_err("broken regex literal must fail");
