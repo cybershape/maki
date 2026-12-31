@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+#[cfg(unix)]
 use maki_agent::child_guard::sigkill_process_group;
 #[cfg(unix)]
 use maki_agent::{CancelToken, CancelTrigger, herdr};
