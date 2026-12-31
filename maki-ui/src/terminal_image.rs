@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 use std::io::{Cursor, IsTerminal, stdout};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{OptionExt, Result, ensure, eyre};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use maki_config::MermaidTheme;
+use maki_config::{MermaidTheme, in_herdr_terminal};
 use maki_highlight::pool::{Job, job_thread};
 use maki_providers::ImageSource;
 use ratatui::buffer::Buffer;
@@ -32,6 +32,9 @@ const MAX_IMAGE_ROWS: u16 = 20;
 const FALLBACK_CELL: Size = Size::new(10, 20);
 const CELL_QUERY: &[u8] = b"\x1b[16t";
 const CELL_REPLY: &[u8] = b"\x1b[6;";
+const KITTY_COMPRESSION_QUERY: &[u8] =
+    b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\";
+const KITTY_COMPRESSION_OK: &[u8] = b"\x1b_Gi=32;OK\x1b\\";
 const MAX_CELL_PIXELS: u16 = 512;
 const DECODE_THREAD: &str = "inline-image";
 const MAX_CACHED_DIAGRAMS: usize = 32;
@@ -41,6 +44,14 @@ const KITTY_CHUNK_BYTES: usize = 4096;
 const KITTY_PLACEHOLDER: char = '\u{10eeee}';
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CELL_SIZE: Mutex<Option<Size>> = Mutex::new(None);
+static KITTY_MODE: OnceLock<KittyMode> = OnceLock::new();
+
+#[derive(Debug, PartialEq, Eq)]
+enum KittyMode {
+    Plain,
+    Compressed,
+    Herdr,
+}
 
 /// Decoding gets a thread of its own rather than the highlight one: that one
 /// is single threaded to bound syntect's regex cache, and a multi-megabyte
@@ -80,17 +91,53 @@ fn parse_cell_reply(buf: &[u8]) -> Option<Size> {
     cell_size(width.parse().ok()?, height.parse().ok()?)
 }
 
+fn probe_images(
+    cell: Option<Size>,
+    probe_kitty: bool,
+    herdr: bool,
+    query: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> (Size, KittyMode) {
+    let mut request = Vec::new();
+    if cell.is_none() {
+        request.extend_from_slice(CELL_QUERY);
+    }
+    if probe_kitty && !herdr {
+        request.extend_from_slice(KITTY_COMPRESSION_QUERY);
+    }
+    let reply = if request.is_empty() {
+        Vec::new()
+    } else {
+        query(&request).unwrap_or_default()
+    };
+    let cell = cell
+        .or_else(|| parse_cell_reply(&reply))
+        .unwrap_or(FALLBACK_CELL);
+    let mode = if probe_kitty && herdr {
+        KittyMode::Herdr
+    } else if probe_kitty && tty_probe::find(&reply, KITTY_COMPRESSION_OK).is_some() {
+        KittyMode::Compressed
+    } else {
+        KittyMode::Plain
+    };
+    (cell, mode)
+}
+
 pub(crate) fn init(inline_images: bool) {
-    let cell =
-        if inline_images && stdout().is_terminal() && terminal::caps().image_protocol.is_some() {
-            Some(
-                window_cell()
-                    .or_else(|| tty_probe::query(CELL_QUERY).and_then(|buf| parse_cell_reply(&buf)))
-                    .unwrap_or(FALLBACK_CELL),
-            )
-        } else {
-            None
-        };
+    let cell = if inline_images
+        && stdout().is_terminal()
+        && let Some(protocol) = terminal::caps().image_protocol
+    {
+        let (cell, mode) = probe_images(
+            window_cell(),
+            protocol == ProtocolType::Kitty && KITTY_MODE.get().is_none(),
+            terminal::caps().is_herdr() || in_herdr_terminal(),
+            tty_probe::query,
+        );
+        KITTY_MODE.get_or_init(|| mode);
+        Some(cell)
+    } else {
+        None
+    };
     *CELL_SIZE.lock().unwrap_or_else(PoisonError::into_inner) = cell;
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
@@ -219,11 +266,17 @@ impl EncodedImage {
         (expected == 0 || frame > expected).then_some(&upload.data)
     }
 
-    pub(crate) fn herdr(image: DynamicImage, size: Size) -> Result<Self> {
+    pub(crate) fn compressed_kitty(image: DynamicImage, size: Size, replay: bool) -> Result<Self> {
         let id = getrandom::u32()
             .map_err(|err| eyre!("Kitty image ID: {err}"))?
             .max(1);
         let protocol = SlicedProtocol::Kitty(Kitty::new(image, size, id, false, true)?);
+        if !replay {
+            return Ok(Self {
+                protocol,
+                herdr: None,
+            });
+        }
         let area = Rect::new(0, 0, 1, 1);
         let mut buffer = Buffer::empty(area);
         SlicedImage::new(&protocol, SignedPosition::from((0, 0))).render(area, &mut buffer);
@@ -588,16 +641,21 @@ fn encode(
         );
         size = Size::new(cols as u16, rows as u16);
     }
-    let upscale = preview && raster;
-    let herdr = picker.protocol_type() == ProtocolType::Kitty && terminal::caps().is_herdr();
-    let image = if herdr || upscale || picker.protocol_type() == ProtocolType::Iterm2 {
+    if picker.protocol_type() == ProtocolType::Kitty
+        && let Some(mode @ (KittyMode::Compressed | KittyMode::Herdr)) = KITTY_MODE.get()
+    {
+        let image = resize.resize(&image, font, size, None);
+        return Ok(Arc::new(EncodedImage::compressed_kitty(
+            image,
+            size,
+            *mode == KittyMode::Herdr,
+        )?));
+    }
+    let image = if (preview && raster) || picker.protocol_type() == ProtocolType::Iterm2 {
         resize.resize(&image, font, size, None)
     } else {
         image
     };
-    if herdr {
-        return Ok(Arc::new(EncodedImage::herdr(image, size)?));
-    }
     let mut protocol = SlicedProtocol::new(picker, image, Some(size))?;
     if let SlicedProtocol::Sliced(rows) = &mut protocol {
         for row in rows {
@@ -638,9 +696,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CachedDiagram, DIAGRAM_CACHE_BYTES, DiagramCache, DiagramKey, EncodedImage, ImageState,
-        InlineImage, MAX_CACHED_DIAGRAMS, MermaidTheme, encode, finish_decodes, inline_bounds,
-        parse_cell_reply,
+        CELL_QUERY, CachedDiagram, DIAGRAM_CACHE_BYTES, DiagramCache, DiagramKey, EncodedImage,
+        ImageState, InlineImage, KITTY_COMPRESSION_QUERY, KittyMode, MAX_CACHED_DIAGRAMS,
+        MermaidTheme, encode, finish_decodes, inline_bounds, parse_cell_reply, probe_images,
     };
     use crate::repaint::Dirty;
 
@@ -669,6 +727,26 @@ mod tests {
     #[test_case(b"\x1b[6;65535;65535t" => None; "invalid_dimensions")]
     fn terminal_cell_size(reply: &[u8]) -> Option<Size> {
         parse_cell_reply(reply)
+    }
+
+    #[test_case(b"\x1b_Gi=32;OK\x1b\\", KittyMode::Compressed; "compression_accepted")]
+    #[test_case(b"\x1b_Gi=32;EINVAL:bad\x1b\\", KittyMode::Plain; "compression_rejected")]
+    #[test_case(b"\x1b_Gi=31;OK\x1b\\", KittyMode::Plain; "unrelated_reply")]
+    #[test_case(b"", KittyMode::Plain; "compression_unanswered")]
+    fn kitty_compression_probe(reply: &[u8], expected: KittyMode) {
+        let result = probe_images(None, true, false, |request| {
+            assert_eq!(request, [CELL_QUERY, KITTY_COMPRESSION_QUERY].concat());
+            Some([b"\x1b[6;32;14t", reply, b"\x1b[?62c"].concat())
+        });
+        assert_eq!(result, (Size::new(14, 32), expected));
+    }
+
+    #[test_case(true, true, KittyMode::Herdr; "herdr_compresses_and_replays")]
+    #[test_case(false, false, KittyMode::Plain; "skip_kitty_probe")]
+    fn no_kitty_probe(probe_kitty: bool, herdr: bool, expected: KittyMode) {
+        let cell = Size::new(10, 18);
+        let result = probe_images(Some(cell), probe_kitty, herdr, |_| unreachable!());
+        assert_eq!(result, (cell, expected));
     }
 
     #[test_case(MAX_CACHED_DIAGRAMS, 1; "count_limit")]

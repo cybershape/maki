@@ -445,8 +445,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn herdr_replays_only_the_image_returning_to_view() -> Result<()> {
+    #[test_case(false; "ordinary_kitty_reuses_upload")]
+    #[test_case(true; "herdr_replays_only_the_image_returning_to_view")]
+    fn compressed_kitty_uploads(herdr: bool) -> Result<()> {
         const SIZE: Size = Size::new(4, 3);
         const TOP: Rect = Rect::new(0, 0, 4, 2);
         const BOTTOM: Rect = Rect::new(0, 2, 4, 2);
@@ -454,8 +455,8 @@ mod tests {
         let mut rng = fastrand::Rng::with_seed(42);
         let mut pixels = RgbaImage::new(80, 120);
         rng.fill(pixels.as_mut());
-        let first = EncodedImage::herdr(DynamicImage::ImageRgba8(pixels), SIZE)?;
-        let second = EncodedImage::herdr(DynamicImage::new_rgb8(80, 120), SIZE)?;
+        let first = EncodedImage::compressed_kitty(DynamicImage::ImageRgba8(pixels), SIZE, herdr)?;
+        let second = EncodedImage::compressed_kitty(DynamicImage::new_rgb8(80, 120), SIZE, herdr)?;
         let mut terminal = Terminal::new(TestBackend::new(4, 4))?;
         let mut draw = |top: Option<(&EncodedImage, u16)>, bottom: &EncodedImage| -> Result<_> {
             let frame = terminal.draw(|frame| {
@@ -480,6 +481,11 @@ mod tests {
         let only_second = draw(None, &second)?;
         assert_eq!(only_second[(0, 2)], clipped[(0, 2)]);
         let back = draw(Some((&first, 1)), &second)?;
+        if !herdr {
+            assert_eq!(back[(0, 0)], clipped[(0, 0)]);
+            assert_eq!(back[(0, 2)], clipped[(0, 2)]);
+            return Ok(());
+        }
         assert_eq!(
             back[(0, 0)].symbol().strip_prefix(upload),
             Some(both[(0, 1)].symbol())
