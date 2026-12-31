@@ -10,16 +10,26 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `9970c2b95d9b02294607a0d6feba94c8d1f84213`
-  - **Commit date**: `Wed Dec 30 19:27:45 2026 +0100`
-  - **Commit author**: `Falk Woldmann Lu <52786457+FalkWoldmann@users.noreply.github.com>`
-  - **Commit message**: `fix(lua): html_to_markdown fences a pre without code`
+  - **Commit SHA**: `adef9a57f7e5923d4e43376fe3cad8c4a181a615`
+  - **Commit date**: `Wed Dec 30 21:14:41 2026 +0200`
+  - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
+  - **Commit message**: `fix(cli): a command outlives the reader of its output`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `9970c2b9`:
+> `upstream/main` has been synchronized through commit `adef9a57`:
+>
+> Four of the 5 commits after `9970c2b9` were cherry-picked (`04d7eaf1` ← `993ba38d`, `8c502815` ← `cc71d792`, `1959cdb0` ← `ddfef305`, `a1a62dd0` ← `adef9a57`), followed by a fork test update in `maki-lua/tests/read_policy.rs`:
+>
+> - **Skipped (1)**:
+>   - `c0d34ec9` (`fix(copilot): pick the login model from the live list`): targets Copilot and deleted vendor-specific providers (`anthropic`, `aperture`, `copilot`, `google`, `llama_cpp`, `ollama`, `openai`, `xai`, `zai`) as well as `ModelTier::Medium` / `Model::from_tier_with_policy`, which this fork removed.
+> - **Conflict & fork-compatibility resolutions**:
+>   - `993ba38d` (`04d7eaf1`): updated `INVALID_TEXT` in fork test `negative_offset_keeps_first_line_validation` (`maki-lua/tests/read_policy.rs`) from `"read error: non-utf8 content; use read_bytes"` to `"read error: not valid UTF-8 text"`.
+>   - `adef9a57` (`a1a62dd0`): kept deleted provider auth files (`copilot/auth.rs`, `oauth_loopback.rs`, `openai/auth.rs`, `xai/auth.rs`) removed; kept fork wording in `site/docs/content/headless/_index.md` while adding the output-write and broken-`stream-json`-reader exit code 1 note; kept `MaxWidth` (`src/cli.rs`), `ProjectConfig`/`install_context_ceiling`/`TaskStatusReporter` (`src/cmd/mod.rs`), `fetch_all_models` without `refresh_catalog`/deleted provider imports (`src/cmd/subcmd.rs`), no cost imports (`src/cmd/usage.rs`, `maki-agent/src/types.rs` dropping the unused `maki_storage::eprintln`), `herdr::apply_launch_env()` (`src/main.rs`), and `persist_project_model`/`read_project_model` (`src/setup.rs`); adapted `tests/unread_output.rs` to `protocol = "responses"` and `responses/test-model` (`OPENAI_API_KEY` / `RESPONSES_BASE_URL`); switched fork-only output sites in `src/cmd/herdr_task.rs` (`println`) and `maki-agent/src/herdr/bash.rs` (`eprint`) to `maki_storage` macros.
+>
+> Previously, `upstream/main` was synchronized through commit `9970c2b9`:
 >
 > Ten of the 14 commits after `1b895161` were cherry-picked (`7be8dca4` ← `bf0751a6`, `2af73f09` ← `f5e41fd4`, `eb19729e` ← `565ac0db`, `bab37c33` ← `03a90229`, `c32d6b4b` ← `0ba411ba`, `22e9de55` ← `02c44b5d`, `bafba3c8` ← `d90ab782`, `8d09ea0e` ← `1b7cb89b`, `1f78d000` ← `d630be18`, `9e228cb7` ← `9970c2b9`), and `eec50d0c` was applied selectively for `zbus 6.x`, followed by fork-compatibility fixes and `just gen-docs` regeneration of `site/docs/content/{lua-api,plugins}/_index.md`:
 >

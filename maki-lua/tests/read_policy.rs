@@ -84,7 +84,7 @@ fn read_accepts_a_path_relative_to_the_working_directory() {
 #[test_case::test_case(false ; "compact")]
 #[test_case::test_case(true ; "full")]
 fn negative_offset_keeps_first_line_validation(full: bool) {
-    const INVALID_TEXT: &str = "read error: non-utf8 content; use read_bytes";
+    const INVALID_TEXT: &str = "read error: not valid UTF-8 text";
     let (reg, _host) = setup("");
     let dir = tempdir().unwrap();
     let file = dir.path().join("log.txt");
