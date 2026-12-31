@@ -1223,7 +1223,10 @@ pub fn build_tool_group_lines(
 
     let window = CompactWindow::new(group, max_rows);
     let hovered = hovered.filter(|target| target.group_id() == group.id);
-    let mut header_spans = vec![Span::styled(left_icon, left_style), Span::raw(state_text)];
+    let mut header_spans = vec![
+        Span::styled(left_icon, left_style),
+        Span::styled(state_text, Style::new().fg(theme.foreground)),
+    ];
     if !summary_suffix.is_empty() {
         header_spans.push(Span::styled(summary_suffix, theme.status_dim));
     }
@@ -1967,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn group_title_has_default_style() {
+    fn group_title_uses_theme_foreground() {
         let group = ToolGroupRole {
             id: "group-1".into(),
             sealed: false,
@@ -1993,7 +1996,10 @@ mod tests {
         let tl = build_tool_group_lines(&group, 80, 0, DEFAULT_COMPACT_LINES, None);
         let title_span = &tl.lines[0].spans[1];
         assert_eq!(title_span.content.as_ref(), "Running…");
-        assert_eq!(title_span.style, Style::default());
+        assert_eq!(
+            title_span.style,
+            Style::new().fg(theme::current().foreground)
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::segment::{self, GUTTER_COLS};
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
+use crate::components::theme_picker::ThemePicker;
 use crate::components::tool_display::{
     ASSISTANT_MARKER, BACKGROUND_INDICATOR, REPORT_INDICATOR, TOOL_INDICATOR,
 };
@@ -1552,6 +1553,46 @@ fn long_reply_only_marks_the_start_after_tool_progress(compact: bool) {
             .contains(Modifier::DIM)
     );
     assert!(!style_of(&top, REPLY).add_modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn theme_switch_recolors_compact_title_and_prompt_progress() {
+    const ID: &str = "call";
+    let mut panel = panel_with_tools(&[]);
+    panel.compact_tools = true;
+    panel.tool_start(start(ID, BASH_TOOL_NAME));
+    panel.tool_done(done(ID));
+    panel.text_delta("finished");
+    panel.set_prompt_progress(Some(PromptProgress {
+        processed: 2,
+        cache: 1,
+        total: 4,
+    }));
+
+    for name in ["dracula", "ayu_light", "system"] {
+        let mut picker = ThemePicker::new();
+        picker.open();
+        picker.handle_paste(name);
+        assert_eq!(theme::current_theme_name(), name);
+        let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        let theme = theme::current();
+        let title = style_of(&terminal, "Worked for");
+        assert_eq!(title.fg, Some(theme.foreground), "{name}");
+        assert_eq!(
+            title.bg,
+            Some(theme.tool_bg.bg.unwrap_or(Color::Reset)),
+            "{name}"
+        );
+
+        let buf = terminal.backend().buffer();
+        let row = row_of(&terminal, "Processing");
+        let mut colors = (0..buf.area.width)
+            .map(|x| &buf[(x, row)])
+            .filter(|cell| cell.symbol() == "━")
+            .map(|cell| cell.fg);
+        assert_eq!(colors.next(), theme.tool_success.fg, "{name}");
+        assert_eq!(colors.next_back(), theme.status_dim.fg, "{name}");
+    }
 }
 
 #[test_case(false, "output" ; "standalone_tool")]

@@ -53,6 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::progress_bar::{self, ProgressBarConfig};
 use super::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::{STREAMING_MAX_LINE_BYTES, StreamingContent};
 use super::thinking;
@@ -70,7 +71,7 @@ use ratatui::buffer::CellWidth;
 use ratatui::layout::{Position, Rect};
 
 use crate::repaint::{Cadence, Dirty};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use tracing::warn;
 
@@ -2301,16 +2302,18 @@ impl MessagesPanel {
             let bar_x = area.x + width.saturating_sub(total_width + u16::from(width >= 1));
             let bar_y = area.y + area.height.saturating_sub(1);
             let bar_area = Rect::new(bar_x, bar_y, total_width, 1);
-            crate::components::progress_bar::render(
+            let theme = theme::current();
+            progress_bar::render(
                 frame,
                 bar_area,
-                &crate::components::progress_bar::ProgressBarConfig {
+                &ProgressBarConfig {
                     ratio,
-                    style: theme::current().progress_bar,
+                    style: theme.progress_bar,
+                    unfilled_style: theme.status_dim,
                     cache_ratio: pp.cache as f64 / pp.total as f64,
-                    cache_style: Style::new().fg(Color::Green),
+                    cache_style: theme.tool_success,
                     label: Some(label),
-                    label_style: Some(theme::current().tool_dim),
+                    label_style: Some(theme.tool_dim),
                     bar_width,
                 },
             );

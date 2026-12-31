@@ -70,6 +70,7 @@
   - Removed the `/workflow` slash command and splash tip since `task` is no longer callable inside `code_execution`.
   - Empty replies after tool calls trigger a nudge only when the current run has a recent tool result.
   - Prompt queue with steer shortcut (Shift-Enter) to steer a running turn, plus recall editing for queued and previous prompts.
+  - Compact tool group titles use the theme foreground. The `Processing` bar uses `tool_success` for cached tokens and `status_dim` for the unfilled portion.
   - A themed status bar tracks context usage. The stats below each reply show `◷` model request and thinking time, `↑` input tokens, `↓` output tokens, `»` speed, `t₁` time to first token and `⛁` cache hits.
   - Real-time execution elapsed timer in the status bar: Displays elapsed time formatted as `mm:ss` (or `hh:mm:ss` when exceeding one hour) immediately following the mode label (e.g. `[BUILD] 00:15`, `[PLAN] 01:23:45`) during active streaming turns and subagent execution, clearing automatically when the turn settles to idle, errors, or is cancelled.
   - Closed `mermaid` code blocks render as Unicode flowcharts, sequence diagrams, state diagrams, class diagrams and ER diagrams using the terminal text style. Graphics-capable terminals with `inline_images` show an SVG preview instead (see **SVG previews** above). Incomplete, invalid, unsupported or oversized diagrams and those that do not fit the available width keep their source code.

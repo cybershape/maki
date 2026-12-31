@@ -1,15 +1,15 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 const BAR_CHAR: &str = "━";
-const UNFILLED_COLOR: Color = Color::DarkGray;
 
 pub struct ProgressBarConfig<'a> {
     pub ratio: f64,
     pub style: Style,
+    pub unfilled_style: Style,
     pub cache_ratio: f64,
     pub cache_style: Style,
     pub label: Option<&'a str>,
@@ -42,7 +42,7 @@ pub fn render(frame: &mut Frame, area: Rect, config: &ProgressBarConfig<'_>) {
         } else if i < filled {
             config.style
         } else {
-            Style::new().fg(UNFILLED_COLOR)
+            config.unfilled_style
         };
         spans.push(Span::styled(BAR_CHAR, style));
     }
@@ -55,9 +55,11 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use test_case::test_case;
 
     const CACHE_STYLE: Style = Style::new().fg(Color::Green);
+    const UNFILLED_STYLE: Style = Style::new().fg(Color::Blue);
 
     fn render_gauge(ratio: f64, width: u16) -> Terminal<TestBackend> {
         render_gauge_with_cache(ratio, 0.0, width)
@@ -74,6 +76,7 @@ mod tests {
                     &ProgressBarConfig {
                         ratio,
                         style: Style::default(),
+                        unfilled_style: UNFILLED_STYLE,
                         cache_ratio,
                         cache_style: CACHE_STYLE,
                         label: None,
@@ -88,15 +91,17 @@ mod tests {
 
     fn filled_count(terminal: &Terminal<TestBackend>) -> usize {
         let buf = terminal.backend().buffer();
-        (0..buf.area.width)
-            .filter(|&x| buf.cell((x, 0)).is_some_and(|c| c.fg != UNFILLED_COLOR))
+        buf.content()
+            .iter()
+            .filter(|c| Some(c.fg) != UNFILLED_STYLE.fg)
             .count()
     }
 
     fn cache_cell_count(terminal: &Terminal<TestBackend>) -> usize {
         let buf = terminal.backend().buffer();
-        (0..buf.area.width)
-            .filter(|&x| buf.cell((x, 0)).is_some_and(|c| c.fg == Color::Green))
+        buf.content()
+            .iter()
+            .filter(|c| Some(c.fg) == CACHE_STYLE.fg)
             .count()
     }
 
@@ -124,6 +129,7 @@ mod tests {
                     &ProgressBarConfig {
                         ratio: 0.5,
                         style: Style::default(),
+                        unfilled_style: UNFILLED_STYLE,
                         cache_ratio: 0.0,
                         cache_style: CACHE_STYLE,
                         label: None,
@@ -149,6 +155,7 @@ mod tests {
                     &ProgressBarConfig {
                         ratio: 0.5,
                         style: Style::default(),
+                        unfilled_style: UNFILLED_STYLE,
                         cache_ratio: 0.0,
                         cache_style: CACHE_STYLE,
                         label: Some(" PP:"),
