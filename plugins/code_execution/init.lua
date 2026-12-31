@@ -573,7 +573,7 @@ local function js_lex_context(code, stop_pos, line_start, line_end, on_quoted)
         saw_newline = false
         i = i + 1
       else
-        if b == 44 and stack[#stack] and stack[#stack].is_call_options and i < stop_pos then
+        if not stop_captured and b == 44 and stack[#stack] and stack[#stack].is_call_options and i < stop_pos then
           stack[#stack].after_regex_value = false
         end
         prev_sig_byte = b
