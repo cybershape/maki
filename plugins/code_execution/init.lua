@@ -148,6 +148,11 @@ local SIMPLE_JS_ESCAPES = {
   [102] = "\f",
   [118] = "\v",
 }
+local CTRL_ESCAPE_BYTES = {
+  [98] = true,
+  [102] = true,
+  [118] = true,
+}
 local READ_CALL_ERR_PREFIX = "Error: read:"
 local PATH_NOT_FOUND_SUBSTR = "path not found:"
 local JS_PROMISE_ALL = "Promise.all("
@@ -742,11 +747,18 @@ local function js_template_interp_hint(code, err)
   return ""
 end
 
+local function format_ctrl_preview(s)
+  return (s:gsub("[%z\1-\31\127]", function(ch)
+    return string.format("\\u%04x", ch:byte())
+  end))
+end
+
 local function decode_js_quoted_with_stripped_delims(raw)
   local n = #raw
   local k = 1
   local parts = {}
   local stripped_delim = false
+  local ctrl_escaped = false
   while k <= n do
     local bs = raw:find("\\", k, true)
     if not bs then
@@ -763,6 +775,9 @@ local function decode_js_quoted_with_stripped_delims(raw)
     local next_b = raw:byte(bs + 1)
     local esc = SIMPLE_JS_ESCAPES[next_b]
     if esc then
+      if CTRL_ESCAPE_BYTES[next_b] then
+        ctrl_escaped = true
+      end
       parts[#parts + 1] = esc
       k = bs + 2
     elseif next_b == 10 then
@@ -775,7 +790,7 @@ local function decode_js_quoted_with_stripped_delims(raw)
         parts[#parts + 1] = "\0"
         k = bs + 2
       else
-        return nil, false
+        return nil, false, false
       end
     elseif next_b == 120 then
       local hex = raw:sub(bs + 2, bs + 3)
@@ -784,7 +799,7 @@ local function decode_js_quoted_with_stripped_delims(raw)
         parts[#parts + 1] = utf8.char(cp)
         k = bs + 4
       else
-        return nil, false
+        return nil, false, false
       end
     elseif next_b == 117 then
       if raw:byte(bs + 2) == 123 then
@@ -795,7 +810,7 @@ local function decode_js_quoted_with_stripped_delims(raw)
           parts[#parts + 1] = utf8.char(cp)
           k = close + 1
         else
-          return nil, false
+          return nil, false, false
         end
       else
         local hex = raw:sub(bs + 2, bs + 5)
@@ -804,7 +819,7 @@ local function decode_js_quoted_with_stripped_delims(raw)
           parts[#parts + 1] = utf8.char(cp)
           k = bs + 6
         else
-          return nil, false
+          return nil, false, false
         end
       end
     else
@@ -815,17 +830,14 @@ local function decode_js_quoted_with_stripped_delims(raw)
       k = bs + 2
     end
   end
-  return table.concat(parts), stripped_delim
+  return table.concat(parts), stripped_delim, ctrl_escaped
 end
 
 local function js_grep_quote_escape_hint(code, tool_input, call_err)
-  if
-    type(tool_input) ~= "table"
-    or not call_err:find(GREP_INVALID_REGEX_SUBSTR, 1, true)
-    or call_err:find(GREP_CTRL_CHAR_SUBSTR, 1, true)
-  then
+  if type(tool_input) ~= "table" or not call_err:find(GREP_INVALID_REGEX_SUBSTR, 1, true) then
     return ""
   end
+  local is_ctrl_err = call_err:find(GREP_CTRL_CHAR_SUBSTR, 1, true) ~= nil
   local target = call_err:find(GREP_EXCLUDE_ERR_SUBSTR, 1, true) and (tool_input.exclude_lines or tool_input.exclude)
     or tool_input.pattern
   if type(target) ~= "string" or target == "" then
@@ -836,21 +848,25 @@ local function js_grep_quote_escape_hint(code, tool_input, call_err)
     if matched_note or not raw:find("\\", 1, true) then
       return
     end
-    local decoded, stripped = decode_js_quoted_with_stripped_delims(raw)
-    if stripped and decoded == target then
+    local decoded, stripped, ctrl_escaped = decode_js_quoted_with_stripped_delims(raw)
+    if (is_ctrl_err and ctrl_escaped or not is_ctrl_err and stripped) and decoded == target then
       if #raw > MAX_JS_GREP_QUOTE_PREVIEW then
-        matched_note =
-          "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern as a `/regex/` literal (e.g. `/foo\\(/`) or via `vars` (e.g. `vars.pat`)."
+        matched_note = is_ctrl_err
+            and "\n\nJS string note: Normal quotes turned escapes (e.g. `\\b`) into control characters; pass this pattern as a `/regex/` literal (e.g. `/\\bfoo/`) or via `vars` (e.g. `vars.pat`)."
+          or "\n\nJS string note: Normal quotes stripped `\\` before regex delimiters; pass this pattern as a `/regex/` literal (e.g. `/foo\\(/`) or via `vars` (e.g. `vars.pat`)."
       else
         local q = string.char(quote_b)
         local regex_example = raw:find("/", 1, true) and "a `/regex/` literal (escape `/` as `\\/`)"
           or ("`/" .. raw .. "/`")
+        local action = is_ctrl_err and "turned escapes into control characters in" or "stripped `\\` in"
+        local display = is_ctrl_err and format_ctrl_preview(decoded) or decoded
         matched_note = string.format(
-          '\n\nJS string note: Normal quotes stripped `\\` in `%s%s%s` -> "%s". Use %s or `vars.pat` instead.',
+          '\n\nJS string note: Normal quotes %s `%s%s%s` -> "%s". Use %s or `vars.pat` instead.',
+          action,
           q,
           raw,
           q,
-          decoded,
+          display,
           regex_example
         )
       end
@@ -1658,7 +1674,11 @@ local function handler(input, ctx)
           settle(call_err ~= nil)
         end
         if call_err and name == GREP_TOOL_NAME then
-          local quote_hint = js_grep_quote_escape_hint(input.code, tool_input, call_err)
+          local ok, quote_hint = pcall(js_grep_quote_escape_hint, input.code, tool_input, call_err)
+          if not ok then
+            maki.log.warn("code_execution: grep escape hint failed: " .. tostring(quote_hint))
+            quote_hint = ""
+          end
           if quote_hint ~= "" or call_err:find(GREP_CTRL_CHAR_SUBSTR, 1, true) then
             grep_escape_error = true
           end

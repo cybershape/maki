@@ -2893,6 +2893,8 @@ const NESTED_GREP_EXCLUDE_HINT: &str = "in exclude_lines";
 const NESTED_GREP_REGEX_LITERAL_HINT: &str = "pattern: /\\bfoo\\(/";
 const NESTED_GREP_ESCAPING_NOTE: &str = "backslashes in JSON `vars`";
 const NESTED_GREP_JS_QUOTE_NOTE: &str = "JS string note: Normal quotes stripped";
+const NESTED_GREP_JS_CTRL_NOTE: &str =
+    "JS string note: Normal quotes turned escapes into control characters";
 
 #[test]
 fn octal_escape_in_template_string_emits_hint() {
@@ -3037,6 +3039,10 @@ fn json_decoded_backspace_inside_string_raw_reports_json_escaping_and_vars_recov
     assert!(err.contains("U+0008"), "got: {err}");
     assert!(err.contains(NESTED_GREP_ESCAPING_NOTE), "got: {err}");
     assert!(err.contains("vars"), "got: {err}");
+    assert!(
+        !err.contains(NESTED_GREP_JS_CTRL_NOTE),
+        "JSON-decoded backspace must not claim JS normal quotes converted it: {err}"
+    );
 
     let recovered = run_tool(
         &reg,
@@ -3430,6 +3436,51 @@ fn nested_grep_js_stripped_delimiter_note_precision(code: &str, expect_note: boo
             "JS quote note must steer to /regex/ or vars rather than String.raw: {err}"
         );
     }
+}
+
+#[test_case::test_case(
+    r#"await grep({ pattern: 'fn new\b' });"#,
+    r#"-> "fn new\u0008""#,
+    r"`/fn new\b/`"
+    ; "single_quoted_backspace_suggests_regex_literal"
+)]
+#[test_case::test_case(
+    r#"await grep({ pattern: "foo\fbar" });"#,
+    r#"-> "foo\u000cbar""#,
+    r"`/foo\fbar/`"
+    ; "double_quoted_form_feed_suggests_regex_literal"
+)]
+#[test_case::test_case(
+    r#"await grep({ pattern: 'a/b\v' });"#,
+    r#"-> "a/b\u000b""#,
+    "escape `/` as `\\/`"
+    ; "slash_and_vertical_tab_notes_slash_escaping"
+)]
+fn nested_grep_js_control_char_note_gives_rewrite_example(
+    code: &str,
+    expected_preview: &str,
+    expected_rewrite: &str,
+) {
+    let (reg, host) = setup();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .expect("grep plugin should load");
+    let ctx = shaped_ctx(&reg, |_| {});
+
+    let err = exec_code(&reg, &ctx, code).expect_err("invalid nested grep pattern must fail");
+    assert!(err.contains(NESTED_GREP_JS_CTRL_NOTE), "got: {err}");
+    assert!(
+        err.contains(expected_preview),
+        "expected escaped control char preview {expected_preview:?} in: {err}"
+    );
+    assert!(
+        err.contains(expected_rewrite),
+        "expected rewrite {expected_rewrite:?} in: {err}"
+    );
+    assert!(err.contains("vars.pat"), "got: {err}");
+    assert!(
+        !err.contains(['\x08', '\x0b', '\x0c']),
+        "note must not echo raw control bytes: {err:?}"
+    );
 }
 
 #[test]
