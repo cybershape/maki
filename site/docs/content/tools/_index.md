@@ -18,7 +18,7 @@ Maki ships with 27 built-in tools in this reference (26 on by default, 1 opt-in 
 Run a bash command in the session directory by default.
 - Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
 - Use dedicated file tools. Do not use shell output to communicate with the user.
-- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs with the read tool, not bash. Interactive prompts fail immediately.
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs by reading slices, not with bash. Interactive prompts fail immediately.
 
 **Permission:** `run`
 
@@ -105,7 +105,7 @@ Replace an exact string match in a file.
 ### `multiedit` {#multiedit}
 
 Make multiple find-and-replace edits to a single file atomically.
-Prefer this over edit when making multiple changes to the same file.
+Prefer this over separate edits when making multiple changes to the same file.
 
 **Permission:** `fs_write`
 
@@ -116,7 +116,7 @@ Prefer this over edit when making multiple changes to the same file.
 
 ### `edit_lines` {#edit_lines}
 
-Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Do not use with the batch tool.
+Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Make these calls one at a time.
 
 **Permission:** `fs_write`
 
@@ -130,7 +130,7 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
-Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Do not use with the batch tool.
+Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Make these calls one at a time.
 
 **Permission:** `fs_write`
 
@@ -211,7 +211,7 @@ Globals include `path`, `env` / `process.env` (safe subset), `process.cwd()` and
 
 ### `library_help` {#library_help}
 
-Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in code_execution.
+Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in the JavaScript sandbox.
 
 **Permission:** undeclared
 
@@ -238,7 +238,7 @@ Use this tool when you need to ask the user questions during execution. This all
 
 Group multi-turn local work in this session, such as implementing a plan, ADB/browser screenshot verification, a build/test/debug loop, large diff/log review or a temporary server.
 - Skip for 1–2 turn tasks or a background task that must keep running after this scope.
-- Keep related reads, edits and verification of the same files in one scope. Advance with scope_next when switching phases or drifting to a new task.
+- Keep related reads, edits and verification of the same files in one scope. Advance to a new scope when switching phases or drifting to a new task.
 - No nesting or launching subagents. Background shell commands are allowed.
 - Closing or advancing stops those commands and drops intermediate calls, results and unread output. User inputs, attachments and parent interventions survive in order alongside your outcome.
 

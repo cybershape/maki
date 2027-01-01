@@ -261,6 +261,7 @@ pub(crate) enum PromptTarget {
 
 pub(crate) struct PromptHintRegistration {
     pub(crate) prompts: Vec<PromptId>,
+    pub(crate) tools: Vec<String>,
     pub(crate) explicit: bool,
     pub(crate) target: PromptTarget,
     pub(crate) content: HintContent,
@@ -4301,6 +4302,7 @@ impl LuaRuntime {
         struct Pending {
             plugin: Arc<str>,
             prompts: Vec<PromptId>,
+            tools: Vec<String>,
             explicit: bool,
             target: PromptTarget,
             content: PendingContent,
@@ -4330,6 +4332,7 @@ impl LuaRuntime {
                         Some(Pending {
                             plugin: Arc::clone(plugin),
                             prompts: r.prompts.clone(),
+                            tools: r.tools.clone(),
                             explicit: r.explicit,
                             target: r.target,
                             content,
@@ -4381,6 +4384,7 @@ impl LuaRuntime {
                         slot,
                         SlotEntry {
                             plugin: Arc::clone(&item.plugin),
+                            tools: item.tools.clone(),
                             content: content.clone(),
                         },
                     );

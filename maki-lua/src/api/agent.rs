@@ -3152,6 +3152,7 @@ mod tests {
         let mut prompts = ResolvedPrompts::default();
         let entry = SlotEntry {
             plugin: PLUGIN.into(),
+            tools: Vec::new(),
             content: TOOL_HINT.into(),
         };
         prompts.insert(PromptId::Research, Slot::ToolUsage, entry);
@@ -3197,6 +3198,7 @@ mod tests {
             Slot::ToolUsage,
             SlotEntry {
                 plugin: "task".into(),
+                tools: Vec::new(),
                 content: TOOL_HINT.into(),
             },
         );

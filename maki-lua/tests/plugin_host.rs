@@ -4,7 +4,7 @@ mod common;
 
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -56,6 +56,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
+const EFFICIENT_TOOLS_PREFIX: &str = "Most efficient tools: ";
+const TOOL_ONLY_WORDS: &[&str] = &[
+    "bash",
+    "batch",
+    "multiedit",
+    "powershell",
+    "webfetch",
+    "websearch",
+];
 const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
 const SNAPSHOT_ENVIRONMENT: &str =
     "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
@@ -201,6 +210,79 @@ fn builtin_plugins_prompt(id: PromptId, name: &str) {
         &enabled,
     );
     insta::assert_snapshot!(format!("builtin_plugins_prompt_{name}"), prompt);
+}
+
+/// Names that are also plain words or shell commands (`read`, `task`, `grep`)
+/// only count when the text marks them as a tool.
+fn names_tool(text: &str, tool: &str) -> bool {
+    let only_a_tool = tool.contains('_') || TOOL_ONLY_WORDS.contains(&tool);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let marked = [
+        format!("**{tool}**"),
+        format!("`{tool}` tool"),
+        format!("{tool} tool"),
+    ];
+    let mut listed = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(EFFICIENT_TOOLS_PREFIX))
+        .flat_map(|list| list.trim_end_matches('.').split(", "));
+    listed.any(|name| name == tool)
+        || (only_a_tool && text.split(|c| !is_word(c)).any(|word| word == tool))
+        || marked
+            .iter()
+            .any(|mark| text.to_lowercase().contains(mark.as_str()))
+}
+
+/// Turns each built-in tool off in turn. Neither the prompt nor the other
+/// tools may name one the model does not get.
+#[test_case::test_case(ToolAudience::MAIN, &[PromptId::System, PromptId::Plan] ; "main")]
+#[test_case::test_case(ToolAudience::RESEARCH_SUB, &[PromptId::Research] ; "research")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, &[PromptId::General] ; "general")]
+fn the_model_only_reads_about_tools_it_gets(audience: ToolAudience, prompts: &[PromptId]) {
+    let (reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let registered = reg.names();
+    let mut stray = BTreeSet::new();
+    for off in &registered {
+        let filter = ToolFilter::AllExcept(vec![off.to_string()]);
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience,
+            workflow: false,
+            mcp: false,
+            mcp_libraries: None,
+        };
+        let defs = runtime().block_on(reg.described_definitions(&Vars::new(), &ctx, true, true));
+        let defs = defs.as_array().unwrap();
+        let sent: Vec<String> = defs
+            .iter()
+            .map(|def| def["name"].as_str().unwrap().to_owned())
+            .collect();
+        let enabled = |name: &str| sent.iter().any(|s| s == name);
+        let slots = slots.for_tools(&reg, &enabled);
+        let mut texts: Vec<(String, String)> = prompts
+            .iter()
+            .map(|&id| {
+                (
+                    id.to_string(),
+                    slots.render_with_tools(id, &Vars::new(), "", &enabled),
+                )
+            })
+            .collect();
+        for (name, def) in sent.iter().zip(defs) {
+            let text = format!("{}\n{}", def["description"], def["input_schema"]);
+            texts.push((name.clone(), text));
+        }
+        for missing in registered
+            .iter()
+            .filter(|t| !sent.iter().any(|s| **s == ***t))
+        {
+            for (source, _) in texts.iter().filter(|(_, text)| names_tool(text, missing)) {
+                stray.insert(format!("{source} names {missing}"));
+            }
+        }
+    }
+    assert!(stray.is_empty(), "{stray:#?}");
 }
 
 /// A tool can be registered and still stay invisible to the model, so this

@@ -35,6 +35,7 @@ fn add_terminal_hints(prompts: &mut ResolvedPrompts, inline_images: bool) {
             Slot::AfterInstructions,
             SlotEntry {
                 plugin: "terminal_svg".into(),
+                tools: Vec::new(),
                 content: SVG_HINT.into(),
             },
         );

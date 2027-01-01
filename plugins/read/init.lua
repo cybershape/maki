@@ -295,7 +295,7 @@ local function read_file(path, offset, limit, ctx, meta)
       if
         index_out
         and not index_err
-        and not index_out:find("use the read tool instead", 1, true)
+        and not index_out:find("read the file instead", 1, true)
         and #index_out:gsub("%s+", "") > 0
       then
         local header = string.format(
@@ -305,7 +305,7 @@ local function read_file(path, offset, limit, ctx, meta)
           limit
         )
         local footer =
-          "\n\nHint: Call `read` with `offset` and `limit` to inspect specific sections (e.g. `offset=100, limit=50`), or use `grep` to search."
+          "\n\nHint: Call `read` with `offset` and `limit` to inspect specific sections (e.g. `offset=100, limit=50`), or search for content."
         local trimmed_index = index_out:gsub("\n+$", "")
         if max_output_lines or max_output_bytes then
           local body_lines = max_output_lines and math.max(max_output_lines - INDEX_WRAPPER_RESERVE_LINES, 1)
@@ -652,7 +652,7 @@ maki.api.register_tool({
       return fail(meta_err or "error: path not found: " .. path)
     end
     if meta.is_dir then
-      return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+      return { llm_output = "error: path is a directory, list it instead", is_error = true }
     end
     local probe, err = maki.fs.read_bytes(path, { len = PROBE_BYTES })
     if not probe then

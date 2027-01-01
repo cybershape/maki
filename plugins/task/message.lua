@@ -131,12 +131,14 @@ maki.api.register_tool({
 
 maki.api.register_prompt_hint({
   prompt = { "research", "general" },
+  tools = { "task_message" },
   slot = "tool_usage",
   content = "- Use **task_message** for important mid-task reports. Continue independent work after reporting.",
 })
 
 maki.api.register_prompt_hint({
   prompt = "system",
+  tools = { "task_message" },
   slot = "tool_usage",
   content = "- `[Report from <codename>]` is a progress update. Act if needed, skip acknowledgements and continue independent work. When none remains, end your turn for automatic delivery. Do not poll or sleep.",
 })

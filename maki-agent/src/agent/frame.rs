@@ -697,6 +697,7 @@ mod tests {
                 slot,
                 SlotEntry {
                     plugin: plugin.into(),
+                    tools: Vec::new(),
                     content: content.into(),
                 },
             );

@@ -10,16 +10,26 @@ This document records the synchronization point between this repository (`origin
 - **Upstream tracking branch**: `upstream/main`
 - **Current local branch**: `main` (tracking `origin/main`: `git@github.com:cybershape/maki.git`)
 - **Latest synchronized upstream commit**:
-  - **Commit SHA**: `adef9a57f7e5923d4e43376fe3cad8c4a181a615`
-  - **Commit date**: `Wed Dec 30 21:14:41 2026 +0200`
+  - **Commit SHA**: `aff971c50cfd16a3a830581914d185b6f54ab398`
+  - **Commit date**: `Fri Jan 1 21:59:14 2027 +0200`
   - **Commit author**: `Tony Solomonik <tony.solomonik@gmail.com>`
-  - **Commit message**: `fix(cli): a command outlives the reader of its output`
+  - **Commit message**: `fix(prompt): only name tools the model gets`
 - **Initial fork point (Initial Merge Base)**:
   - **Commit SHA**: `70348ec0a50b84544003cb119550778652e0d7d8`
   - **Commit date**: `Sun Oct 25 11:34:26 2026 +0100`
   - **Commit message**: `chore(deps): move monty to crates.io 1.x`
 
-> `upstream/main` has been synchronized through commit `adef9a57`:
+> `upstream/main` has been synchronized through commit `aff971c5`:
+>
+> The single commit after `adef9a57` (`aff971c5`: `fix(prompt): only name tools the model gets`) was selectively integrated while preserving fork prompt behavior (`default_tool_usage`, `section_with_tools`, `visible_entries`, and fork `prompts/*.md` wording):
+>
+> - Added `tools: Vec<String>` to `SlotEntry`, `PromptHintRegistration`, and `register_prompt_hint({ tools = { ... } })` filtering in `maki-agent/src/prompt.rs` (`for_tools` and `visible_entries`), `maki-lua/src/runtime.rs`, and `maki-lua/src/api/tool.rs`, updating `SlotEntry` initializers across `maki-agent`, `maki-lua`, and `maki-ui` and adding `hint_needs_every_tool_it_names`.
+> - Applied `tools = { "task_message" }` on both prompt hints in `plugins/task/message.lua`.
+> - Updated `maki prompt --tools` in `src/cmd/subcmd.rs` to filter tools using `RequestTools::build` with the fork's `custom::declared_model_specs()` / `"custom/default"` default model resolution (while keeping the fork's existing `research`/`general` filtering).
+> - Removed stray cross-tool references from `maki-interpreter/src/host.rs`, `plugins/{bash,edit,glob,grep,index,library_help,memory,read,scope,webfetch}/init.lua`, `plugins/index/indexer.lua`, and `plugins/memory/memory_helpers.lua` (updating `plugins/read/init.lua`'s check for `index`'s fallback note, `plugins/memory/tests/spec.lua`, `maki-lua/tests/programmatic_output.rs`, and `maki-lua/tests/snapshots/plugin_host__builtin_plugins_prompt_*.snap`), added `the_model_only_reads_about_tools_it_gets` in `maki-lua/tests/plugin_host.rs` (including `"powershell"` in `TOOL_ONLY_WORDS`), and regenerated docs via `just gen-docs` (`site/docs/content/{lua-api,plugins,tools}/_index.md`).
+> - Left deleted `plugins/view_image/init.lua`, fork `plugins/task/{init,runner}.lua`, fork `plugins/batch/init.lua`, and fork `plugins/code_execution/init.lua` unchanged.
+>
+> Previously, `upstream/main` was synchronized through commit `adef9a57`:
 >
 > Four of the 5 commits after `9970c2b9` were cherry-picked (`04d7eaf1` ← `993ba38d`, `8c502815` ← `cc71d792`, `1959cdb0` ← `ddfef305`, `a1a62dd0` ← `adef9a57`), followed by a fork test update in `maki-lua/tests/read_policy.rs`:
 >

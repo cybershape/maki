@@ -6,7 +6,7 @@ use crate::error::InterpreterError;
 
 pub(crate) const OS_CALLS_DENIED: &str = "OS calls are not permitted";
 pub(crate) const REMOVAL_UNSUPPORTED: &str =
-    "removing or renaming files is not supported in the sandbox, use the bash tool";
+    "removing or renaming files is not supported in the sandbox, use a shell command";
 pub(crate) const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
 /// Environment variables often hold secrets, and nobody approves what a script

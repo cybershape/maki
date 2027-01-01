@@ -4,7 +4,7 @@ local BODY_VIEW = { max_lines = 4, keep = "head" }
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = [[- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later (e.g. implementing a plan, ADB/browser screenshot verification, debugging loops, or large diffs/logs). Skip it for 1–2 turn tasks (like a single commit or `code_execution` call) or when only waiting on a background task that must keep running. Open alongside the first calls or mid-task without repeating checks. Keep reading, editing and verifying the same files inside one scope rather than closing early after reads. Advance with **scope_next** when switching phases or drifting to a new task, and consider **scope_close** before pausing with **question** for user decisions.]],
+  content = [[- Use **scope_open** for multi-turn local work or large outputs when only the outcome matters later (e.g. implementing a plan, ADB/browser screenshot verification, debugging loops, or large diffs/logs). Skip it for 1–2 turn tasks (like a single commit or short script call) or when only waiting on a background task that must keep running. Open alongside the first calls or mid-task without repeating checks. Keep reading, editing and verifying the same files inside one scope rather than closing early after reads. Advance with **scope_next** when switching phases or drifting to a new task, and consider **scope_close** before pausing for user decisions.]],
 })
 
 maki.api.register_prompt_hint({
@@ -15,7 +15,7 @@ maki.api.register_prompt_hint({
 local OPEN_DESCRIPTION =
   [[Group multi-turn local work in this session, such as implementing a plan, ADB/browser screenshot verification, a build/test/debug loop, large diff/log review or a temporary server.
 - Skip for 1–2 turn tasks or a background task that must keep running after this scope.
-- Keep related reads, edits and verification of the same files in one scope. Advance with scope_next when switching phases or drifting to a new task.
+- Keep related reads, edits and verification of the same files in one scope. Advance to a new scope when switching phases or drifting to a new task.
 - No nesting or launching subagents. Background shell commands are allowed.
 - Closing or advancing stops those commands and drops intermediate calls, results and unread output. User inputs, attachments and parent interventions survive in order alongside your outcome.]]
 

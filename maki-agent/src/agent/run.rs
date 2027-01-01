@@ -2636,6 +2636,7 @@ mod tests {
                     slot,
                     SlotEntry {
                         plugin: Arc::from("persona"),
+                        tools: Vec::new(),
                         content: PromptId::System.default_section(slot).into(),
                     },
                 );
@@ -2734,6 +2735,7 @@ mod tests {
                     Slot::Identity,
                     SlotEntry {
                         plugin: Arc::from(plugin),
+                        tools: Vec::new(),
                         content: content.into(),
                     },
                 );

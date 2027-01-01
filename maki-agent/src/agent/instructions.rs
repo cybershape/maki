@@ -365,6 +365,7 @@ mod tests {
             Slot::AfterInstructions,
             SlotEntry {
                 plugin: Arc::from("memory"),
+                tools: Vec::new(),
                 content: EXTRA.into(),
             },
         );

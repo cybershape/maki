@@ -537,16 +537,23 @@ pub async fn prompt(
 
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();
+    let custom_specs = maki_providers::custom::declared_model_specs();
+    let default_spec = custom_specs
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("custom/default");
+    let model_spec = config
+        .provider
+        .default_model
+        .as_deref()
+        .unwrap_or(default_spec);
+    let model = Model::from_spec_or_warm_catalog(model_spec)
+        .await
+        .context("invalid default model")?;
+    let sent = RequestTools::build(reg, &vars, &model, &config.agent, &[], false, None).await;
 
     if tools {
-        let ctx = DescriptionContext {
-            filter: &ToolFilter::All,
-            audience: ToolAudience::MAIN,
-            workflow: false,
-            mcp: false,
-            mcp_libraries: None,
-        };
-        let defs = reg.described_definitions(&vars, &ctx, true, true).await;
+        let defs = sent.definitions();
         if names {
             for name in defs
                 .as_array()
@@ -568,23 +575,8 @@ pub async fn prompt(
 
     let output = match variant {
         PromptVariant::System => {
-            let custom_specs = maki_providers::custom::declared_model_specs();
-            let default_spec = custom_specs
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or("custom/default");
-            let model_spec = config
-                .provider
-                .default_model
-                .as_deref()
-                .unwrap_or(default_spec);
-            let model = Model::from_spec_or_warm_catalog(model_spec)
-                .await
-                .context("invalid default model")?;
-            let tools =
-                RequestTools::build(reg, &vars, &model, &config.agent, &[], false, None).await;
             let prompt = host_prompt
-                .context(&vars, &instructions, &slots, &model, tools)
+                .context(&vars, &instructions, &slots, &model, sent)
                 .system;
             // Plan mode reaches the model as a context update after the
             // prompt, so this shows that message too.

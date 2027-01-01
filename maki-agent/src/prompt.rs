@@ -139,6 +139,8 @@ impl ValidNames for PromptId {}
 #[derive(Clone)]
 pub struct SlotEntry {
     pub plugin: Arc<str>,
+    /// Tools the text is about. It only shows in a run that gets all of them.
+    pub tools: Vec<String>,
     pub content: String,
 }
 
@@ -161,8 +163,9 @@ impl ResolvedPrompts {
         self.entries.entry((prompt, slot)).or_default().push(entry);
     }
 
-    /// Without the hints of plugins whose every tool `enabled` keeps out of the
-    /// run, so the prompt never tells the model to call a tool it can't see.
+    /// Without the hints about a tool the run doesn't get, so the prompt never
+    /// tells the model to call a tool it can't see: those of a plugin whose
+    /// every tool `enabled` keeps out, and those that name a missing tool.
     /// A singleton slot stays: a persona is not about a tool.
     pub fn for_tools(
         &self,
@@ -170,13 +173,20 @@ impl ResolvedPrompts {
         enabled: &impl Fn(&str) -> bool,
     ) -> Cow<'_, Self> {
         let hidden = registry.plugins_filtered_out(enabled);
-        if hidden.is_empty() {
+        let sent = |tool: &String| enabled(tool) && registry.get(tool).is_some();
+        let has_hidden_tool_entry = self.entries.iter().any(|((_, slot), entries)| {
+            slot.kind() == SlotKind::Aggregate
+                && entries.iter().any(|entry| !entry.tools.iter().all(sent))
+        });
+        if hidden.is_empty() && !has_hidden_tool_entry {
             return Cow::Borrowed(self);
         }
         let mut prompts = self.clone();
         for ((_, slot), entries) in &mut prompts.entries {
             if slot.kind() == SlotKind::Aggregate {
-                entries.retain(|entry| !hidden.contains(&entry.plugin));
+                entries.retain(|entry| {
+                    !hidden.contains(&entry.plugin) && entry.tools.iter().all(sent)
+                });
             }
         }
         Cow::Owned(prompts)
@@ -384,6 +394,9 @@ impl ResolvedPrompts {
             if entry.content.trim().is_empty() {
                 return false;
             }
+            if !entry.tools.iter().all(|tool| enabled(tool)) {
+                return false;
+            }
             match slot {
                 Slot::EfficientTools => enabled(entry.content.trim()),
                 Slot::ToolUsage => match entry.plugin.as_ref() {
@@ -466,6 +479,7 @@ mod tests {
                 slot,
                 SlotEntry {
                     plugin: Arc::from("p"),
+                    tools: Vec::new(),
                     content: content.into(),
                 },
             );
@@ -537,12 +551,14 @@ mod tests {
         for (plugin, content) in [(HINTED_PLUGIN, HINT), (TOOLLESS_PLUGIN, TOOLLESS_HINT)] {
             let entry = SlotEntry {
                 plugin: plugin.into(),
+                tools: Vec::new(),
                 content: content.into(),
             };
             prompts.insert(PromptId::System, Slot::ToolUsage, entry);
         }
         let persona = SlotEntry {
             plugin: HINTED_PLUGIN.into(),
+            tools: Vec::new(),
             content: PERSONA.into(),
         };
         prompts.insert(PromptId::System, Slot::Identity, persona);
@@ -557,6 +573,34 @@ mod tests {
                 .section(PromptId::System, Slot::Identity)
                 .contains(PERSONA)
         );
+    }
+
+    #[test_case(&[TOOL_A], ToolFilter::AllExcept(vec![TOOL_B.into()]), true ; "its_tool_sent")]
+    #[test_case(&[TOOL_A], ToolFilter::AllExcept(vec![TOOL_A.into()]), false ; "its_tool_excluded_but_not_its_plugin")]
+    #[test_case(&[TOOL_A, TOOL_B], ToolFilter::AllExcept(vec![TOOL_B.into()]), false ; "one_of_two_excluded")]
+    #[test_case(&[TOOL_A, "unregistered"], ToolFilter::All, false ; "one_of_two_not_registered")]
+    fn hint_needs_every_tool_it_names(tools: &[&str], filter: ToolFilter, hinted: bool) {
+        let registry = ToolRegistry::new();
+        for name in [TOOL_A, TOOL_B] {
+            let source = ToolSource {
+                plugin: HINTED_PLUGIN.into(),
+            };
+            registry
+                .register(mock_tool(name, ToolAudience::all()), source)
+                .unwrap();
+        }
+        let mut prompts = ResolvedPrompts::default();
+        let entry = SlotEntry {
+            plugin: HINTED_PLUGIN.into(),
+            tools: tools.iter().map(ToString::to_string).collect(),
+            content: HINT.into(),
+        };
+        prompts.insert(PromptId::System, Slot::ToolUsage, entry);
+
+        let prompts = prompts.for_tools(&registry, &|name| filter.matches(name));
+        let section = prompts.section(PromptId::System, Slot::ToolUsage);
+
+        assert_eq!(section.contains(HINT), hinted);
     }
 
     /// Regression: a `tool_usage` hint must land inside the `# Tool usage`
@@ -611,6 +655,7 @@ mod tests {
                 Slot::AfterInstructions,
                 SlotEntry {
                     plugin: Arc::from("p"),
+                    tools: Vec::new(),
                     content: "AFTER".into(),
                 },
             );
@@ -689,6 +734,7 @@ mod tests {
             Slot::Identity,
             SlotEntry {
                 plugin: Arc::from("user"),
+                tools: Vec::new(),
                 content: "Custom identity".into(),
             },
         );
@@ -705,6 +751,7 @@ mod tests {
             Slot::Identity,
             SlotEntry {
                 plugin: Arc::from("first"),
+                tools: Vec::new(),
                 content: "FIRST".into(),
             },
         );
@@ -713,6 +760,7 @@ mod tests {
             Slot::Identity,
             SlotEntry {
                 plugin: Arc::from("second"),
+                tools: Vec::new(),
                 content: "SECOND".into(),
             },
         );
@@ -744,6 +792,7 @@ mod tests {
             Slot::Conventions,
             SlotEntry {
                 plugin: Arc::from("plugin"),
+                tools: Vec::new(),
                 content: "- Extra rule".into(),
             },
         );
@@ -956,6 +1005,7 @@ mod tests {
             Slot::ToolUsage,
             SlotEntry {
                 plugin: Arc::from("grep"),
+                tools: Vec::new(),
                 content: "- Use the **grep** tool when searching.".into(),
             },
         );

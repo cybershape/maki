@@ -756,7 +756,7 @@ end
 local description = [[Run a bash command in the session directory by default.
 - Set `workdir` instead of using `cd`. Chain dependent commands with `&&`.
 - Use dedicated file tools. Do not use shell output to communicate with the user.
-- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs with the read tool, not bash. Interactive prompts fail immediately.]]
+- Output beyond 2000 lines or 50KB is saved to the indicated log. Inspect logs by reading slices, not with bash. Interactive prompts fail immediately.]]
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",

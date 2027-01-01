@@ -155,7 +155,7 @@ Show a source file's imports, types, and function signatures with line numbers, 
 
 - Use when you need a file's structure or symbols before reading specific offset/limit sections.
 - Supports source files in different programming languages and markdown.
-- Falls back with an error on unsupported languages. Use read instead.]],
+- Falls back with an error on unsupported languages. Read the file instead.]],
 
   schema = {
     type = "object",
@@ -210,7 +210,7 @@ Show a source file's imports, types, and function signatures with line numbers, 
           .. meta.size
           .. " bytes, max "
           .. max_file_size
-          .. "). Use read with offset/limit instead.",
+          .. "). Read it with offset/limit instead.",
         is_error = true,
       }
     end

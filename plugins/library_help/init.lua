@@ -241,7 +241,7 @@ local function format_js_doc(name, desc, schema, output_schema)
 end
 
 local DESCRIPTION =
-  "Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in code_execution."
+  "Retrieve the JavaScript function signature, parameter types, and documentation for an external library function before calling it in the JavaScript sandbox."
 
 maki.api.register_tool({
   name = "library_help",
