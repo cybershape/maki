@@ -6,6 +6,7 @@ local output_limits = require("@maki/output_limits")
 local HIGHLIGHT_CONTEXT_LINES = 200
 local INDEX_MARKER_RESERVE_BYTES = 64
 local INDEX_WRAPPER_RESERVE_LINES = 8
+local LLM_LINE_FMT = "%d: %s"
 local CUT_NOTE = "\n\nLines cut at %d bytes, the `...` at their end is not in the file: %s"
 local CUT_NOTE_ITEM = "%d (%d bytes)"
 local CUT_NOTE_MORE = " and %d more"
@@ -169,11 +170,10 @@ local function cap_lines_to_bytes(lines, start, total_lines, max_output_bytes, h
   if not max_output_bytes or #lines == 0 then
     return lines
   end
-  local nr_fmt = ToolView.line_nr_fmt(start + #lines - 1) .. ": %s"
   local body_bytes = 0
   local kept = 0
   for i, line in ipairs(lines) do
-    local formatted_len = #string.format(nr_fmt, start + i - 1, line)
+    local formatted_len = #string.format(LLM_LINE_FMT, start + i - 1, line)
     body_bytes = body_bytes + formatted_len + (i > 1 and 1 or 0)
     local header_bytes = header_fn and #header_fn(i) or 0
     if body_bytes + header_bytes > max_output_bytes then
@@ -351,9 +351,8 @@ local function read_file(path, offset, limit, ctx, meta)
   local warning_header = header_fn and #lines > 0 and header_fn(#lines) or nil
 
   local parts = {}
-  local nr_fmt = ToolView.line_nr_fmt(start + #lines - 1) .. ": %s"
   for i, line in ipairs(lines) do
-    parts[#parts + 1] = string.format(nr_fmt, start + i - 1, line)
+    parts[#parts + 1] = string.format(LLM_LINE_FMT, start + i - 1, line)
   end
   local llm_output = (warning_header or "") .. table.concat(parts, "\n")
   if #lines == 0 then

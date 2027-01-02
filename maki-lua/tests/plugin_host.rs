@@ -8536,7 +8536,7 @@ mod read_tool_params {
     }
 
     #[test]
-    fn limit_zero_reads_to_end_with_right_aligned_line_numbers() {
+    fn limit_zero_reads_to_end_with_left_aligned_line_numbers() {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.txt");
@@ -8557,8 +8557,8 @@ mod read_tool_params {
         );
         let out = out.expect("read should succeed");
         assert!(
-            out.starts_with("  1: line 1\n"),
-            "line 1 must be padded to the width of line 100, got: {out}"
+            out.starts_with("1: line 1\n"),
+            "line 1 must be left-aligned without leading spaces, got: {out}"
         );
         assert!(
             out.ends_with("\n100: line 100"),
