@@ -37,6 +37,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const GENERATION: u32 = 1;
 const KEY_BYTES: usize = 13;
+const TAB_LABELS: [&str; 2] = ["herdr.space", "herdr.tab"];
+const TERMINAL_ID: &str = "HC_TERMINAL_ID";
 pub const WAIT_TIMEOUT: &str = "timeout";
 static NO_PLUGINS: OnceLock<bool> = OnceLock::new();
 
@@ -280,6 +282,36 @@ impl Core {
         self.launch_terminal(config, true).await
     }
 
+    pub async fn launch_in_tab(&self, args: Vec<String>) -> Result<String, LaunchError> {
+        #[derive(Deserialize)]
+        struct Terminal {
+            labels: BTreeMap<String, String>,
+        }
+        let id = env::var(TERMINAL_ID)
+            .ok()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("missing {TERMINAL_ID}"))?;
+        let Terminal { mut labels } = self
+            .rpc("terminal.get", json!({"terminal": id}))
+            .await
+            .map_err(LaunchError::Rpc)?;
+        labels.retain(|key, value| TAB_LABELS.contains(&key.as_str()) && !value.is_empty());
+        if labels.len() != TAB_LABELS.len() {
+            return Err(LaunchError::Failed(format!(
+                "Herdr terminal {id} has no space or tab"
+            )));
+        }
+        self.launch_terminal(
+            LaunchConfig {
+                args,
+                labels,
+                ..LaunchConfig::default()
+            },
+            false,
+        )
+        .await
+    }
+
     async fn launch_terminal(
         &self,
         config: LaunchConfig,
@@ -321,7 +353,7 @@ impl Core {
             "env": worker_env.env,
             "labels": config.labels,
             "name": config.name,
-            "caller": env::var("HC_TERMINAL_ID").ok(),
+            "caller": env::var(TERMINAL_ID).ok(),
             "outlive_parent": agent,
             "no_notify": true,
             "wait": false,

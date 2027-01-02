@@ -235,6 +235,9 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         .await?;
         process::exit(code);
     }
+    if let Some(path) = cli.herdr_reply.take() {
+        return maki_ui::view_herdr_reply(&path).await;
+    }
     if let Some(base) = cli.herdr_task.take() {
         return herdr_task::run(&base).await;
     }

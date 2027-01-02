@@ -1668,6 +1668,48 @@ fn replayed_reply_dims_scope_and_hidden_steps_only_in_its_turn() {
     );
 }
 
+#[test_case("**first**", VIEW_WIDTH ; "markdown_and_image")]
+#[test_case("**first**", 22 ; "wrapped_stats")]
+#[test_case("", VIEW_WIDTH ; "image_only")]
+fn reply_arrow_targets_its_own_finished_output(text: &str, width: u16) {
+    const STATS: &str = "◷ 9.0s / 0.2s · ↑ 300 ↓ 125 · » 14 t/s · t₁ 1.0s · ⛁ 0%";
+    let mut panel = panel_with_tools(&[]);
+    let image = ImageSource::new(ImageMediaType::Png, Arc::from(PNG));
+    panel.streaming_text.set_buffer(text);
+    panel.flush();
+    panel.push_reply(DisplayMessage::with_images(
+        DisplayRole::Assistant,
+        String::new(),
+        vec![image.clone()],
+    ));
+    panel.push(DisplayMessage::new(DisplayRole::Notice, "unrelated".into()));
+    assert!(panel.finish_reply(Some(0), None));
+    panel.push(DisplayMessage::new(DisplayRole::ReplyStats, STATS.into()));
+    panel.streaming_text.set_buffer("second");
+    panel.flush();
+    assert!(panel.finish_reply(Some(1), None));
+    panel.push(DisplayMessage::new(DisplayRole::ReplyStats, STATS.into()));
+    let terminal = render(&mut panel, width, VIEW_HEIGHT);
+    let buf = terminal.backend().buffer();
+    let area = panel.message_viewport(buf.area);
+    let mut arrows = area
+        .positions()
+        .filter(|&pos| buf[pos].symbol() == OPEN_REPLY);
+    let first = arrows.next().unwrap();
+    let reply = panel.reply_at(first, area).unwrap();
+    assert_eq!(reply.markdown, text);
+    assert_eq!(reply.images, [image]);
+    assert!(
+        panel
+            .reply_at(Position::new(first.x - 1, first.y), area)
+            .is_none()
+    );
+    let second = panel.reply_at(arrows.next().unwrap(), area).unwrap();
+    assert_eq!(second.markdown, "second");
+    assert!(second.images.is_empty());
+    assert!(arrows.next().is_none());
+}
+
 #[test]
 fn turn_stats_notice_renders_right_aligned_timestamp_for_today() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());

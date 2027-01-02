@@ -1,15 +1,24 @@
 #![cfg(unix)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_providers::test_support::{Canned, isolated_home, serve};
+use serde_json::{Value, json};
+use test_case::test_case;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::time::timeout;
 use tui_test::logger::Logger;
 use tui_test::terminal::emu::{KeyboardMode, TerminalMode};
 use tui_test::{
     Backend, Engine, KeyAction, LocatorQuery, Operation, OperationResult, RunOptions, State,
     Timeouts,
 };
+use unicode_width::UnicodeWidthStr;
 
+const ARROW: &str = "↗";
+const TERMINAL: &str = "t3";
 const TIMEOUT_MS: u64 = 30_000;
 const PROMPT: &str = "hello from the pty";
 const REPLY: &str = "canned reply on screen";
@@ -53,10 +62,60 @@ fn state(tui: &Engine) -> Box<State> {
     }
 }
 
-#[test]
-fn a_prompt_is_answered_and_quitting_restores_the_terminal() {
+async fn core_rpc(listener: &UnixListener, method: &str, result: Value) -> Value {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    for (name, response) in [
+        ("hello", json!({"generation": 1, "framed": false})),
+        (method, result),
+    ] {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], name);
+        let reply = json!({"id":request["id"], "jsonrpc":"2.0", "result":response});
+        stream
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        if name == method {
+            return request["params"].clone();
+        }
+    }
+    unreachable!()
+}
+
+async fn check_reply_pane(listener: &UnixListener) {
+    let labels = json!({"herdr.space": "s2", "herdr.tab": "tab4"});
+    let mut source = labels.clone();
+    source["maki.launch_owner"] = json!("private");
+    let get = core_rpc(listener, "terminal.get", json!({"labels":source})).await;
+    assert_eq!(get["terminal"], TERMINAL);
+    let run = core_rpc(listener, "terminal.run", json!({"address":"t4"})).await;
+    assert_eq!(run["labels"], labels);
+    assert_eq!(run["caller"], TERMINAL);
+    assert_eq!(run["env"], json!({}));
+    assert_eq!(run["argv"][1], "--herdr-reply");
+    assert!(!run.to_string().contains(REPLY));
+    let mut data = Vec::new();
+    UnixStream::connect(run["argv"][2].as_str().unwrap())
+        .await
+        .unwrap()
+        .read_to_end(&mut data)
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(reply["markdown"], REPLY);
+}
+
+#[test_case(false ; "standalone")]
+#[test_case(true ; "herdr")]
+#[tokio::test]
+async fn a_prompt_is_answered_and_quitting_restores_the_terminal(herdr: bool) {
     let home = isolated_home();
     let (base_url, requests) = serve(SCRIPT);
+    let socket = home.path().join("core.sock");
+    let listener = herdr.then(|| UnixListener::bind(&socket).unwrap());
     let tui = Engine::new(
         "maki".into(),
         Arc::new(Logger::disabled()),
@@ -89,6 +148,19 @@ fn a_prompt_is_answered_and_quitting_restores_the_terminal() {
         rows: 30,
         cwd: Some(home.path().to_string_lossy().into_owned()),
         env: vec![
+            (
+                "HC_TERMINAL_ID".into(),
+                if herdr { TERMINAL } else { "" }.into(),
+            ),
+            (
+                "HC_TERMINAL_SOCKET".into(),
+                if herdr {
+                    socket.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                },
+            ),
+            ("HC_SOCKET".into(), String::new()),
             ("OPENAI_API_KEY".into(), "test".into()),
             ("RESPONSES_BASE_URL".into(), base_url),
             // A dead port, so startup neither downloads anything nor lists
@@ -120,6 +192,39 @@ fn a_prompt_is_answered_and_quitting_restores_the_terminal() {
         not: true,
         timeout_ms: None,
     });
+    if let Some(listener) = listener {
+        wait_for(ARROW);
+        let click_arrow = || {
+            let screen = state(&tui);
+            let (row, prefix) = screen
+                .text
+                .lines()
+                .enumerate()
+                .find_map(|(row, line)| line.split_once(ARROW).map(|(prefix, _)| (row + 1, prefix)))
+                .unwrap();
+            let col = prefix.width() + 1;
+            execute(Operation::Write {
+                data: format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m"),
+            });
+        };
+        let wait = Duration::from_millis(TIMEOUT_MS);
+        click_arrow();
+        timeout(
+            wait,
+            core_rpc(
+                &listener,
+                "terminal.get",
+                json!({"labels":{"herdr.space":"s2"}}),
+            ),
+        )
+        .await
+        .unwrap();
+        wait_for("has no space or tab");
+        click_arrow();
+        timeout(wait, check_reply_pane(&listener)).await.unwrap();
+    } else {
+        assert!(!state(&tui).text.contains(ARROW));
+    }
     execute(Operation::Key {
         keys: vec![QUIT_KEY.into()],
         action: KeyAction::Press,

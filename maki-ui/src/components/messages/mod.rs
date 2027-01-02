@@ -33,6 +33,7 @@ use super::{
 use crate::animation::spinner_str;
 use crate::clock::format_message_timestamp;
 use crate::components::keybindings::key;
+use crate::herdr_reply::{Reply, ReplyLauncher};
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
@@ -41,7 +42,7 @@ use crate::svg::MAX_SVG_BYTES;
 use crate::terminal_image::{self, InlineImage, PreviewSource};
 use crate::theme;
 use crate::update;
-use crate::wrap::{Measure, split_first_row, total_rows};
+use crate::wrap::{Measure, row_widths, split_first_row, total_rows};
 use maki_config::{ClockFormat, MermaidTheme, ThinkingLines, ToolOutputLines, UiConfig};
 use maki_markdown::DiagramLang;
 use ratatui_image::picker::Picker;
@@ -81,6 +82,7 @@ const SVG_PENDING: &str = "[SVG…]";
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 /// A click on transcript thinking expands or collapses it.
 const CLICKABLE: bool = true;
+const OPEN_REPLY: &str = "↗";
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
@@ -119,6 +121,7 @@ pub struct MessagesPanel {
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     pending_reply: Option<usize>,
+    reply_launcher: ReplyLauncher,
     started_at: Instant,
     scroll: ScrollPos,
     auto_scroll: bool,
@@ -196,6 +199,7 @@ impl MessagesPanel {
                 ms,
             ),
             pending_reply: None,
+            reply_launcher: ReplyLauncher::default(),
             streaming_text: StreamingContent::new(
                 assistant.label,
                 assistant.text_style,
@@ -1534,7 +1538,7 @@ impl MessagesPanel {
         let mut sum_ms = 0u64;
         let mut has_thinking = false;
         for msg in self.messages.iter().rev() {
-            if matches!(msg.role, DisplayRole::Notice) {
+            if matches!(msg.role, DisplayRole::Notice | DisplayRole::ReplyStats) {
                 break;
             }
             if let DisplayRole::ToolGroup(g) = &msg.role {
@@ -1816,6 +1820,10 @@ impl MessagesPanel {
         {
             return ClickOutcome::PreviewImage(source.clone());
         }
+        if let Some(reply) = self.reply_at(Position::new(col, row), self.message_viewport(area)) {
+            self.reply_launcher.open(reply);
+            return ClickOutcome::Handled;
+        }
         if let Some((index, _)) =
             self.scope_toggle_at(Position::new(col, row), self.message_viewport(area))
             && let Some(anchor) = self.toggle_scope(index)
@@ -1959,6 +1967,35 @@ impl MessagesPanel {
         }
     }
 
+    fn reply_at(&self, point: Position, area: Rect) -> Option<Reply> {
+        if !area.contains(point) {
+            return None;
+        }
+        let pos = self
+            .layout()
+            .advance(self.scroll, u32::from(point.y - area.y));
+        let seg = self.cache.get(pos.seg)?;
+        let index = seg.msg_index?;
+        if !matches!(self.messages.get(index)?.role, DisplayRole::ReplyStats)
+            || pos.row + 1 != seg.text_height(area.width)
+        {
+            return None;
+        }
+        let mut end = 0;
+        row_widths(seg.lines().last()?, seg.body_width(area.width), |width| {
+            end = width
+        });
+        let col = point.x.checked_sub(area.x + seg.left_cols(area.width))?;
+        if col != end.checked_sub(OPEN_REPLY.cell_width())? {
+            return None;
+        }
+        let before = &self.messages[..index];
+        let start = before.iter().rposition(|msg| {
+            matches!(msg.role, DisplayRole::Assistant) && msg.created_at.is_some()
+        })?;
+        Reply::from_messages(&before[start..])
+    }
+
     /// A moved row opens its task from anywhere on it. On a running row only
     /// the hint moves that one call, so the rest of the row keeps its clicks.
     fn tool_target_at(&self, row: u16, col: u16, area: Rect) -> Option<ClickOutcome> {
@@ -2078,6 +2115,10 @@ impl MessagesPanel {
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
         let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        if let Some(error) = self.reply_launcher.poll_error() {
+            self.push(DisplayMessage::new(DisplayRole::Notice, error));
+            dirty = Dirty::YES;
+        }
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -3545,7 +3586,7 @@ fn message_style(role: &DisplayRole) -> RoleStyle {
         DisplayRole::Thinking => thinking_style(),
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
-        DisplayRole::Notice => notice_style(),
+        DisplayRole::Notice | DisplayRole::ReplyStats => notice_style(),
         DisplayRole::PluginItem(item) => plugin_item_style(item.status),
         DisplayRole::Tool(_) | DisplayRole::ToolGroup(_) | DisplayRole::ScopeDivider(_) => {
             unreachable!()
@@ -3970,6 +4011,12 @@ fn build_message_lines(
     } else {
         plain_lines(text, prefix, style.text_style, style.label_style())
     };
+    if matches!(msg.role, DisplayRole::ReplyStats)
+        && let Some(last) = lines.last_mut()
+    {
+        last.push_span("  ");
+        last.push_span(Span::styled(OPEN_REPLY, theme::current().accent));
+    }
     if let Some(pp) = &msg.plan_path {
         if !msg.text.is_empty() {
             let rule = hr_line(width, theme::current().plan_rule);

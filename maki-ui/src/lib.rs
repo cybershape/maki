@@ -18,6 +18,8 @@ mod components;
 mod decor_worker;
 pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, PluginAccess, SUBMITS_PROMPT};
 pub use components::keybindings;
+mod herdr_reply;
+pub use herdr_reply::view_herdr_reply;
 mod herdr_task;
 pub use herdr_task::{TaskTerminalEvent, interact_with_task};
 mod highlight;

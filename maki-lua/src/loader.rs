@@ -1135,9 +1135,13 @@ impl EventHandle {
         self.background.stop(chat, id, Cutter::User);
     }
 
+    pub fn disconnected() -> Self {
+        Self::from_tx(unbounded_channel().0)
+    }
+
     #[doc(hidden)]
     pub fn disconnected_for_test() -> Self {
-        Self::from_tx(unbounded_channel().0)
+        Self::disconnected()
     }
 
     /// Whether a plugin is layering either of the plan form slots. False on a

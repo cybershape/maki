@@ -31,7 +31,7 @@ use maki_agent::{
     SpineState, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     TurnTiming, display_order, observation_detail, tool_retry_prompt,
 };
-use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
+use maki_config::{ClockFormat, ToolOutputLines, UiConfig, in_herdr_terminal};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
 use maki_providers::{
     ContentBlock, ImageSource, Message, RequestOptions, Role, TokenUsage, format_tokens,
@@ -611,7 +611,12 @@ impl Chat {
             .pending_turn_stats
             .format_line(self.messages_panel.current_turn_thinking_ms())
         {
-            let mut msg = DisplayMessage::new(DisplayRole::Notice, line);
+            let role = if marked && in_herdr_terminal() {
+                DisplayRole::ReplyStats
+            } else {
+                DisplayRole::Notice
+            };
+            let mut msg = DisplayMessage::new(role, line);
             msg.created_at = (!marked).then_some(now);
             self.messages_panel.push(msg);
         }
@@ -1610,6 +1615,13 @@ mod tests {
         assert!(replies[0].created_at.is_none());
         assert_eq!(replies[1].created_at.is_some(), completed);
         assert_eq!(
+            matches!(
+                chat.messages().last().unwrap().role,
+                DisplayRole::ReplyStats
+            ),
+            completed && in_herdr_terminal()
+        );
+        assert_eq!(
             chat.messages().last().unwrap().created_at.is_some(),
             !completed
         );
@@ -1850,7 +1862,7 @@ mod tests {
     fn notice_lines(chat: &Chat) -> Vec<&str> {
         (0..chat.message_count())
             .filter_map(|i| chat.message_at(i))
-            .filter(|m| matches!(m.role, DisplayRole::Notice))
+            .filter(|m| matches!(m.role, DisplayRole::Notice | DisplayRole::ReplyStats))
             .map(|m| m.text.as_str())
             .collect()
     }

@@ -101,6 +101,9 @@ pub struct Cli {
     #[arg(long, hide = true, exclusive = true, value_name = "BASE")]
     pub herdr_task: Option<String>,
 
+    #[arg(long, hide = true, exclusive = true, value_name = "PATH")]
+    pub herdr_reply: Option<PathBuf>,
+
     #[cfg(unix)]
     #[arg(long, hide = true, exclusive = true, value_name = "SOCKET")]
     pub herdr_bash: Option<PathBuf>,

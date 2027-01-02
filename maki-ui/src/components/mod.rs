@@ -806,6 +806,7 @@ pub enum DisplayRole {
     Done,
     /// One dim line about what the host told the model on the user's behalf.
     Notice,
+    ReplyStats,
 }
 
 impl DisplayRole {
