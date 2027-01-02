@@ -28,13 +28,13 @@ use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, ClosedScope, DisplayItem, DoneReason, SessionControl, SharedBuf,
-    SpineState, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
-    TurnTiming, display_order, observation_detail, tool_retry_prompt,
+    SpineState, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnTiming, display_order,
+    observation_detail, tool_retry_prompt,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig, in_herdr_terminal};
 use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
 use maki_providers::{
-    ContentBlock, ImageSource, Message, RequestOptions, Role, TokenUsage, format_tokens,
+    ContentBlock, ImageSource, Message, ReplyStats, RequestOptions, Role, TokenUsage, format_tokens,
 };
 use maki_storage::id::MakiId;
 use ratatui::Frame;
@@ -110,8 +110,8 @@ pub struct Chat {
     pending_turn_usage: Option<String>,
     /// Wall-clock and token counters for the current user turn, filled from
     /// each live `TurnComplete` and rendered once on `Done`/`Error`.
-    pending_turn_stats: PendingTurnStats,
-    scope_turn_stats: Option<PendingTurnStats>,
+    pending_turn_stats: ReplyStats,
+    scope_turn_stats: Option<ReplyStats>,
     messages_panel: MessagesPanel,
     /// The ending and the index of the bubble announcing it, so a later, better
     /// informed outcome can fix that bubble instead of appending a second one.
@@ -150,7 +150,7 @@ impl Chat {
             answer_tx: None,
             draft: Draft::default(),
             pending_turn_usage: None,
-            pending_turn_stats: PendingTurnStats::default(),
+            pending_turn_stats: ReplyStats::default(),
             scope_turn_stats: None,
             messages_panel,
             finish: None,
@@ -159,7 +159,7 @@ impl Chat {
     }
 
     pub(crate) fn reset_turn_stats(&mut self) {
-        self.pending_turn_stats = PendingTurnStats::default();
+        self.pending_turn_stats = ReplyStats::default();
     }
 
     /// The handle `maki.task` addresses a task by, see `app::tasks`.
@@ -272,26 +272,28 @@ impl Chat {
                 } else if (tool == SCOPE_CLOSE_TOOL || tool == SCOPE_NEXT_TOOL) && !e.is_error {
                     let is_next = tool == SCOPE_NEXT_TOOL;
                     let scope_stats = self.scope_turn_stats.take().and_then(|stats| {
-                        stats.format_line(self.messages_panel.open_scope_thinking_ms())
+                        stats_line(&stats, self.messages_panel.open_scope_thinking_ms())
                     });
                     self.messages_panel
                         .tool_done_with_scope_stats(*e, scope_stats);
                     if is_next {
-                        self.scope_turn_stats = Some(PendingTurnStats::default());
+                        self.scope_turn_stats = Some(ReplyStats::default());
                     }
                 } else {
                     self.messages_panel.tool_done(*e);
                 }
             }
             AgentEvent::TurnComplete(turn) => {
-                self.pending_turn_stats.observe(&turn);
+                self.pending_turn_stats.observe(turn.timing, turn.usage);
                 let opens_scope = !self.messages_panel.has_open_scope()
                     && turn
                         .message
                         .tool_uses()
                         .any(|(_, name, _)| name == SCOPE_OPEN_TOOL);
                 if self.messages_panel.has_open_scope() || opens_scope {
-                    self.scope_turn_stats.get_or_insert_default().observe(&turn);
+                    self.scope_turn_stats
+                        .get_or_insert_default()
+                        .observe(turn.timing, turn.usage);
                 }
                 for block in turn.message.content {
                     if let ContentBlock::Image { source } = block {
@@ -607,18 +609,12 @@ impl Chat {
         let marked = self
             .messages_panel
             .finish_reply(completed.then_some(now), started_at.map(|t| t.elapsed()));
-        if let Some(line) = self
-            .pending_turn_stats
-            .format_line(self.messages_panel.current_turn_thinking_ms())
-        {
-            let role = if marked && in_herdr_terminal() {
-                DisplayRole::ReplyStats
-            } else {
-                DisplayRole::Notice
-            };
-            let mut msg = DisplayMessage::new(role, line);
-            msg.created_at = (!marked).then_some(now);
-            self.messages_panel.push(msg);
+        if let Some(line) = stats_line(
+            &self.pending_turn_stats,
+            self.messages_panel.current_turn_thinking_ms(),
+        ) {
+            self.messages_panel
+                .push(stats_message(line, (!marked).then_some(now)));
         }
         self.reset_turn_stats();
     }
@@ -1298,6 +1294,11 @@ pub fn history_to_display(
                         .take()
                         .and_then(|start| end.checked_sub(start))
                         .map(Duration::from_millis);
+                    if let Some(stats) = &msg.reply_stats
+                        && let Some(line) = stats_line(stats, None)
+                    {
+                        display.push(stats_message(line, None));
+                    }
                 }
             }
         }
@@ -1420,46 +1421,23 @@ fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
     map
 }
 
-/// Timing summed across every model round in one user turn.
-#[derive(Default)]
-struct PendingTurnStats {
-    elapsed_ms: u64,
-    thinking_ms: u64,
-    ttft_sum_ms: u64,
-    ttft_samples: u32,
-    usage: TokenUsage,
+fn stats_message(line: String, standalone_at: Option<u64>) -> DisplayMessage {
+    let role = if standalone_at.is_none() && in_herdr_terminal() {
+        DisplayRole::ReplyStats
+    } else {
+        DisplayRole::Notice
+    };
+    let mut msg = DisplayMessage::new(role, line);
+    msg.created_at = standalone_at;
+    msg
 }
 
-impl PendingTurnStats {
-    fn observe(&mut self, turn: &TurnCompleteEvent) {
-        if turn.timing.elapsed_ms == 0 {
-            return;
-        }
-        self.elapsed_ms += turn.timing.elapsed_ms;
-        self.thinking_ms += turn.timing.thinking_ms;
-        if let Some(ms) = turn.timing.ttft_ms {
-            self.ttft_sum_ms += ms;
-            self.ttft_samples += 1;
-        }
-        self.usage += turn.usage;
+fn stats_line(stats: &ReplyStats, compact_thinking_ms: Option<u64>) -> Option<String> {
+    let mut timing = stats.timing();
+    if let Some(compact_ms) = compact_thinking_ms {
+        timing.thinking_ms = compact_ms.max(timing.thinking_ms);
     }
-
-    fn timing(&self) -> TurnTiming {
-        TurnTiming {
-            elapsed_ms: self.elapsed_ms,
-            thinking_ms: self.thinking_ms,
-            ttft_ms: (self.ttft_samples > 0)
-                .then(|| self.ttft_sum_ms / u64::from(self.ttft_samples)),
-        }
-    }
-
-    fn format_line(&self, compact_thinking_ms: Option<u64>) -> Option<String> {
-        let mut timing = self.timing();
-        if let Some(compact_ms) = compact_thinking_ms {
-            timing.thinking_ms = compact_ms.max(timing.thinking_ms);
-        }
-        turn_stats_line(&self.usage, timing)
-    }
+    turn_stats_line(&stats.usage, timing)
 }
 
 /// The one-line timing and token readout a turn ends with. `None` when the
@@ -1472,9 +1450,7 @@ fn turn_stats_line(usage: &TokenUsage, timing: TurnTiming) -> Option<String> {
     let elapsed_secs = (timing.elapsed_ms as f64 / 1000.0).max(0.001);
     let tps = (usage.output as f64 / elapsed_secs).round() as u64;
     let total_input = usage.total_input();
-    let cache = (usage.cache_read * 100)
-        .checked_div(total_input.max(1))
-        .unwrap_or(0);
+    let cache = u128::from(usage.cache_read) * 100 / u128::from(total_input.max(1));
     let ttft = timing
         .ttft_ms
         .map_or_else(String::new, |ms| format!(" · t₁ {}", fmt_secs(ms)));
@@ -1508,6 +1484,7 @@ fn fmt_secs(ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::components::{IMAGE_PLACEHOLDER, PluginItemRole};
+    use crate::herdr_reply::Reply;
     use maki_agent::{
         AgentEvent, DoneReason, RunTotals, ToolDoneEvent, ToolOutput, ToolStartEvent,
         TurnCompleteEvent, TurnTiming,
@@ -1825,7 +1802,7 @@ mod tests {
             String::new(),
         ));
 
-        chat.pending_turn_stats.observe(&TurnCompleteEvent {
+        chat.handle_event(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: Message::default(),
             usage: TokenUsage {
                 input: 200,
@@ -1840,7 +1817,7 @@ mod tests {
                 ttft_ms: Some(1_000),
                 thinking_ms: 0,
             },
-        });
+        })));
 
         chat.handle_event(AgentEvent::Done {
             usage: TokenUsage {
@@ -2238,6 +2215,64 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test_case(false ; "legacy")]
+    #[test_case(true ; "saved_stats")]
+    fn restored_reply_stats_follow_all_content(saved: bool) {
+        const STATS: &str = "◷ 5.0s / 0.5s · ↑ 300 ↓ 100 · » 20 t/s · t₁ 1.5s · ⛁ 50%";
+        let mut stats = ReplyStats::default();
+        for ttft_ms in [1_000, 2_000] {
+            stats.observe(
+                TurnTiming {
+                    elapsed_ms: 2_500,
+                    thinking_ms: 250,
+                    ttft_ms: Some(ttft_ms),
+                },
+                TokenUsage {
+                    input: 75,
+                    cache_read: 75,
+                    output: 50,
+                    ..Default::default()
+                },
+            );
+        }
+        let reply = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text { text: "**".into() },
+                ContentBlock::Image { source: image() },
+                ContentBlock::Text {
+                    text: format!("{REPLY_TEXT}**"),
+                },
+            ]
+            .into(),
+            created_at: Some(SAID_AT_MS),
+            reply_stats: saved.then(|| Arc::new(stats)),
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&reply).unwrap();
+        assert_eq!(stored.get("reply_stats").is_some(), saved);
+        let history = [serde_json::from_value(stored).unwrap()];
+        let display = history_to_display(
+            &history,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            ClockFormat::Hour24,
+        );
+        let (content, footer) = display.split_at(reply.content.len());
+        assert_eq!(footer.len(), usize::from(saved));
+        if saved {
+            assert_eq!(footer[0].text, STATS);
+            assert_eq!(
+                matches!(footer[0].role, DisplayRole::ReplyStats),
+                in_herdr_terminal()
+            );
+            let preview = Reply::from_messages(content).unwrap();
+            assert_eq!(preview.markdown, format!("**{REPLY_TEXT}**"));
+            assert_eq!(preview.images, [image()]);
+        }
     }
 
     #[test_case(false ; "expanded")]

@@ -863,7 +863,7 @@ impl IntoIterator for MessageContent {
 
 /// Part of the frozen session surface (disk, exports, Lua), written flat:
 /// `{"role", "content", "display_text"?, "kind"?, "facts"?, "receipts"?,
-/// "settles"?, "partial"?, "markdown"?, "created_at"?, "compaction"?}`, with
+/// "settles"?, "partial"?, "markdown"?, "created_at"?, "reply_stats"?, "compaction"?}`, with
 /// `kind` as a bare tag and `facts` beside a `context_update`. Older logs nest it as
 /// `{"kind": {"context_update": facts}}`. Those still load, and are not
 /// rewritten just for that.
@@ -896,11 +896,61 @@ pub struct Message {
     /// a test or replay that never reached the live append path.
     #[serde(default)]
     pub created_at: Option<u64>,
+    #[serde(default)]
+    pub reply_stats: Option<Arc<ReplyStats>>,
     /// Set only on the last message a compaction wrote, so the head it wrote
     /// travels with the transcript through truncation, export and fork. A
     /// cut inside that head, or a build that drops the field, reads as no head.
     #[serde(default)]
     pub compaction: Option<CompactionMark>,
+}
+
+/// Wall-clock metrics of the request behind a turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnTiming {
+    /// Request start to response complete, including every retried attempt
+    /// before the one that answered.
+    pub elapsed_ms: u64,
+    /// Request start to the provider's first content event. `None` when no
+    /// content ever streamed.
+    pub ttft_ms: Option<u64>,
+    /// Time the model spent streaming thinking content.
+    pub thinking_ms: u64,
+}
+
+/// Timing summed across every model round in one user turn.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReplyStats {
+    elapsed_ms: u64,
+    thinking_ms: u64,
+    ttft_sum_ms: u64,
+    ttft_samples: u32,
+    pub usage: TokenUsage,
+}
+
+impl ReplyStats {
+    pub fn observe(&mut self, timing: TurnTiming, usage: TokenUsage) {
+        if timing.elapsed_ms == 0 {
+            return;
+        }
+        self.elapsed_ms += timing.elapsed_ms;
+        self.thinking_ms += timing.thinking_ms;
+        if let Some(ms) = timing.ttft_ms {
+            self.ttft_sum_ms += ms;
+            self.ttft_samples += 1;
+        }
+        self.usage += usage;
+    }
+
+    pub fn timing(&self) -> TurnTiming {
+        TurnTiming {
+            elapsed_ms: self.elapsed_ms,
+            thinking_ms: self.thinking_ms,
+            ttft_ms: (self.ttft_samples > 0)
+                .then(|| self.ttft_sum_ms / u64::from(self.ttft_samples)),
+        }
+    }
 }
 
 /// Where a compaction's head ends and who wrote it.
@@ -936,6 +986,8 @@ struct RawMessage {
     markdown: bool,
     #[serde(default)]
     created_at: Option<u64>,
+    #[serde(default)]
+    reply_stats: Option<Arc<ReplyStats>>,
     #[serde(default)]
     compaction: Option<CompactionMark>,
 }
@@ -995,6 +1047,7 @@ impl TryFrom<RawMessage> for Message {
                 .or(raw.partial.map(TaskAnswer::Part)),
             markdown: raw.markdown,
             created_at: raw.created_at,
+            reply_stats: raw.reply_stats,
             compaction: raw.compaction,
         })
     }
@@ -1014,6 +1067,7 @@ impl Serialize for Message {
             + usize::from(self.answers.is_some())
             + usize::from(self.markdown)
             + usize::from(self.created_at.is_some())
+            + usize::from(self.reply_stats.is_some())
             + usize::from(self.compaction.is_some());
         let mut state = serializer.serialize_struct("Message", len)?;
         state.serialize_field("role", &self.role)?;
@@ -1043,6 +1097,9 @@ impl Serialize for Message {
         }
         if let Some(created_at) = self.created_at {
             state.serialize_field("created_at", &created_at)?;
+        }
+        if let Some(stats) = &self.reply_stats {
+            state.serialize_field("reply_stats", stats)?;
         }
         if let Some(compaction) = &self.compaction {
             state.serialize_field("compaction", compaction)?;

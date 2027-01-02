@@ -18,6 +18,7 @@ use tui_test::{
 use unicode_width::UnicodeWidthStr;
 
 const ARROW: &str = "↗";
+const USAGE: &str = "↑ 10 ↓ 5";
 const TERMINAL: &str = "t3";
 const TIMEOUT_MS: u64 = 30_000;
 const PROMPT: &str = "hello from the pty";
@@ -134,50 +135,64 @@ async fn a_prompt_is_answered_and_quitting_restores_the_terminal(herdr: bool) {
         });
     };
 
-    execute(Operation::Run(RunOptions {
-        backend: Backend::default(),
-        program: "sh".into(),
-        args: vec![
+    let run = |resume: bool| {
+        let mut args = vec![
             "-c".into(),
             FROM_A_SHELL.into(),
             env!("CARGO_BIN_EXE_maki").into(),
             "-m".into(),
             MODEL_SPEC.into(),
-        ],
-        profile: Default::default(),
-        cols: 100,
-        rows: 30,
-        cwd: Some(home.path().to_string_lossy().into_owned()),
-        env: vec![
-            (
-                "HC_TERMINAL_ID".into(),
-                if herdr { TERMINAL } else { "" }.into(),
-            ),
-            (
-                "HC_TERMINAL_SOCKET".into(),
-                if herdr {
-                    socket.to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                },
-            ),
-            ("HC_SOCKET".into(), String::new()),
-            ("OPENAI_API_KEY".into(), "test".into()),
-            ("RESPONSES_BASE_URL".into(), base_url),
-            // A dead port, so startup neither downloads anything nor lists
-            // models with real keys from the environment.
-            ("HTTPS_PROXY".into(), "http://127.0.0.1:1".into()),
-        ],
-        wait_ready: None,
-        restart: false,
-        timeouts: Timeouts {
-            text: Some(TIMEOUT_MS),
-            exit: Some(TIMEOUT_MS),
-            ..Timeouts::default()
-        },
-        recording: Default::default(),
-        style: Default::default(),
-    }));
+        ];
+        if resume {
+            args.push("--continue".into());
+        }
+        execute(Operation::Run(RunOptions {
+            backend: Backend::default(),
+            program: "sh".into(),
+            args,
+            profile: Default::default(),
+            cols: 100,
+            rows: 30,
+            cwd: Some(home.path().to_string_lossy().into_owned()),
+            env: vec![
+                (
+                    "HC_TERMINAL_ID".into(),
+                    if herdr { TERMINAL } else { "" }.into(),
+                ),
+                (
+                    "HC_TERMINAL_SOCKET".into(),
+                    if herdr {
+                        socket.to_string_lossy().into_owned()
+                    } else {
+                        String::new()
+                    },
+                ),
+                ("HC_SOCKET".into(), String::new()),
+                ("OPENAI_API_KEY".into(), "test".into()),
+                ("RESPONSES_BASE_URL".into(), base_url.clone()),
+                // A dead port, so startup neither downloads anything nor lists
+                // models with real keys from the environment.
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:1".into()),
+            ],
+            wait_ready: None,
+            restart: resume,
+            timeouts: Timeouts {
+                text: Some(TIMEOUT_MS),
+                exit: Some(TIMEOUT_MS),
+                ..Timeouts::default()
+            },
+            recording: Default::default(),
+            style: Default::default(),
+        }));
+    };
+    let quit = || {
+        execute(Operation::Key {
+            keys: vec![QUIT_KEY.into()],
+            action: KeyAction::Press,
+        });
+        execute(Operation::WaitExit { timeout_ms: None });
+    };
+    run(false);
     wait_for(MODEL);
     let up = state(&tui);
     for mode in ["alternate_screen", "bracketed_paste", "focus_events"] {
@@ -193,6 +208,23 @@ async fn a_prompt_is_answered_and_quitting_restores_the_terminal(herdr: bool) {
         not: true,
         timeout_ms: None,
     });
+    wait_for(USAGE);
+    let stats = || {
+        let screen = state(&tui);
+        let mut lines = screen.text.lines().filter(|line| line.contains(USAGE));
+        let line = lines.next().unwrap().trim().to_owned();
+        assert!(lines.next().is_none());
+        line
+    };
+    let resume = || {
+        let live = stats();
+        assert_eq!(live.contains(ARROW), herdr);
+        quit();
+        run(true);
+        wait_for(REPLY);
+        wait_for(USAGE);
+        assert_eq!(stats(), live);
+    };
     if let Some(listener) = listener {
         wait_for(ARROW);
         let click_arrow = || {
@@ -223,14 +255,14 @@ async fn a_prompt_is_answered_and_quitting_restores_the_terminal(herdr: bool) {
         wait_for("has no space or tab");
         click_arrow();
         timeout(wait, check_reply_pane(&listener)).await.unwrap();
+        resume();
+        click_arrow();
+        timeout(wait, check_reply_pane(&listener)).await.unwrap();
     } else {
+        resume();
         assert!(!state(&tui).text.contains(ARROW));
     }
-    execute(Operation::Key {
-        keys: vec![QUIT_KEY.into()],
-        action: KeyAction::Press,
-    });
-    execute(Operation::WaitExit { timeout_ms: None });
+    quit();
 
     let left = state(&tui);
     for mode in TerminalMode::ALL {

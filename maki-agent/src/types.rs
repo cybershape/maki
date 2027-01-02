@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use maki_config::ToolKey;
+pub use maki_providers::TurnTiming;
 use maki_providers::{
-    AgentError, AudioSource, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason,
-    TaskEnd, TokenUsage,
+    AgentError, AudioSource, ContentBlock, ImageSource, Message, ReplyStats, RequestOptions, Role,
+    StopReason, TaskEnd, TokenUsage,
 };
 use maki_storage::usage::UsageLog;
 use serde::de::Deserializer;
@@ -1288,19 +1289,6 @@ pub struct InlineStyle {
     pub reversed: bool,
 }
 
-/// Wall-clock metrics of the request behind a turn.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct TurnTiming {
-    /// Request start to response complete, including every retried attempt
-    /// before the one that answered.
-    pub elapsed_ms: u64,
-    /// Request start to the provider's first content event. `None` when no
-    /// content ever streamed.
-    pub ttft_ms: Option<u64>,
-    /// Time the model spent streaming thinking content.
-    pub thinking_ms: u64,
-}
-
 #[derive(Debug, Serialize)]
 pub struct TurnCompleteEvent {
     pub message: Message,
@@ -1355,6 +1343,7 @@ impl AddAssign for RunTotals {
 #[derive(Debug, Default)]
 pub struct RunLedger {
     totals: Mutex<RunTotals>,
+    reply: Mutex<ReplyStats>,
     parent: Option<Arc<RunLedger>>,
     /// The session log shared by every run in the tree.
     usage: Option<Arc<UsageLog>>,
@@ -1374,6 +1363,7 @@ impl RunLedger {
     pub fn carrying(parent: &Arc<Self>, carried: RunTotals) -> Arc<Self> {
         Arc::new(Self {
             totals: Mutex::new(carried),
+            reply: Mutex::default(),
             parent: Some(Arc::clone(parent)),
             usage: parent.usage.clone(),
         })
@@ -1388,6 +1378,31 @@ impl RunLedger {
         if let Some(log) = &self.usage {
             log.record_round(model, usage.into(), task_id);
         }
+    }
+
+    pub(crate) fn record_response(
+        &self,
+        model: &str,
+        usage: TokenUsage,
+        timing: TurnTiming,
+        task_id: Option<&str>,
+    ) {
+        self.locked_reply().observe(timing, usage);
+        self.add(usage);
+        self.record(model, usage, task_id);
+    }
+
+    pub(crate) fn reset_reply_stats(&self) {
+        *self.locked_reply() = ReplyStats::default();
+    }
+
+    pub(crate) fn reply_stats(&self) -> Option<Arc<ReplyStats>> {
+        let stats = self.locked_reply();
+        (stats.timing().elapsed_ms > 0).then(|| Arc::new(stats.clone()))
+    }
+
+    fn locked_reply(&self) -> MutexGuard<'_, ReplyStats> {
+        self.reply.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn add(&self, usage: TokenUsage) {
@@ -2205,9 +2220,18 @@ mod tests {
     #[test]
     fn ledger_child_spend_rolls_up_into_parent() {
         let parent = Arc::new(RunLedger::default());
-        parent.add(usage(FIRST_INPUT));
+        let timing = TurnTiming {
+            elapsed_ms: 1_000,
+            ..Default::default()
+        };
+        parent.record_response(LEDGER_MODEL, usage(FIRST_INPUT), timing, None);
         let child = RunLedger::child(&parent);
-        child.add(usage(SECOND_INPUT));
+        child.record_response(LEDGER_MODEL, usage(SECOND_INPUT), timing, None);
+        let reply = parent.reply_stats().unwrap();
+        parent.reset_reply_stats();
+        assert!(parent.reply_stats().is_none());
+        assert_eq!(reply.usage.input, FIRST_INPUT);
+        assert_eq!(child.reply_stats().unwrap().usage.input, SECOND_INPUT);
 
         let own = child.totals();
         assert_eq!(own.usage.input, SECOND_INPUT, "{OWN_SUBTREE_MSG}");
@@ -2222,7 +2246,7 @@ mod tests {
 
     #[test_case(false, Some(ROUNDS_PER_SESSION) ; "attached")]
     #[test_case(true, None ; "unattached")]
-#[tokio::test]
+    #[tokio::test]
     async fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
         const TASK: &str = "call_child";
         let tmp = TempDir::new().unwrap();

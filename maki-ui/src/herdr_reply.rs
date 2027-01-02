@@ -48,17 +48,20 @@ pub(crate) struct Reply {
 
 impl Reply {
     pub fn from_messages(messages: &[DisplayMessage]) -> Option<Self> {
-        let first = messages.first()?;
-        let markdown = if !first.images.is_empty() && first.text == IMAGE_PLACEHOLDER {
-            String::new()
-        } else {
-            first.text.clone()
-        };
-        let images = messages
-            .iter()
-            .filter(|msg| matches!(msg.role, DisplayRole::Assistant))
-            .flat_map(|msg| msg.images.iter().cloned())
-            .collect();
+        let mut markdown = String::new();
+        let mut images = Vec::new();
+        for msg in messages {
+            if !matches!(msg.role, DisplayRole::Assistant) {
+                continue;
+            }
+            if msg.images.is_empty() || msg.text != IMAGE_PLACEHOLDER {
+                markdown.push_str(&msg.text);
+            }
+            images.extend_from_slice(&msg.images);
+        }
+        if markdown.is_empty() && images.is_empty() {
+            return None;
+        }
         Some(Self { markdown, images })
     }
 
@@ -140,6 +143,7 @@ pub async fn view_herdr_reply(path: &Path) -> Result<()> {
         TerminalGuard::init_for_task(StorageConfig::default().max_log_bytes)?;
     color_compat::init();
     appearance::init(config.theme.as_ref());
+    crate::highlight::refresh_syntax_theme();
     terminal_image::init(config.inline_images);
     scrollbar::set_enabled(config.scrollbar);
     let lines = i32::try_from(config.mouse_scroll_lines).unwrap_or(i32::MAX);

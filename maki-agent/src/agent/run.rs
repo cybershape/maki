@@ -497,6 +497,7 @@ impl<'h> Agent<'h> {
         self.loaded_instructions = self.root_instructions.for_history(self.history.as_slice());
         self.rollback_len = self.history.len();
         self.carry_from = self.history.len();
+        self.ledger.reset_reply_stats();
         self.token_continuations = 0;
         self.stop_continuations = 0;
         self.moved_last_round = false;
@@ -1002,6 +1003,9 @@ impl<'h> Agent<'h> {
                     text: REFUSAL_NOTICE.into(),
                 })?;
             } else if has_text {
+                if stop_reason != Some(StopReason::MaxTokens) {
+                    response.message.reply_stats = self.ledger.reply_stats();
+                }
                 self.history.push(response.message);
             } else if self.recover_stalled_turn()? {
                 return Ok(TurnOutcome::Continue);
@@ -1286,9 +1290,12 @@ impl<'h> Agent<'h> {
         response: &StreamResponse,
         timing: TurnTiming,
     ) -> Result<(), AgentError> {
-        self.ledger.add(response.usage);
-        self.ledger
-            .record(&self.model.spec(), response.usage, self.task_id.as_deref());
+        self.ledger.record_response(
+            &self.model.spec(),
+            response.usage,
+            timing,
+            self.task_id.as_deref(),
+        );
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
