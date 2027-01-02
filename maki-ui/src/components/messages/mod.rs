@@ -38,7 +38,7 @@ use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
-use crate::svg::MAX_SVG_BYTES;
+use crate::svg::{MAX_SVG_BYTES, SVG_SIZE_LIMIT};
 use crate::terminal_image::{self, InlineImage, PreviewSource};
 use crate::theme;
 use crate::update;
@@ -78,6 +78,7 @@ use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 const SVG_PENDING: &str = "[SVG…]";
+const SVG_UNAVAILABLE: &str = "SVG preview unavailable";
 /// How far outside the drawn range an image keeps its encoded protocol.
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 /// A click on transcript thinking expands or collapses it.
@@ -3701,34 +3702,37 @@ fn svg_lines(
     let mut row = 0u16;
     let mut count = 0;
     for (range, lang, code) in maki_markdown::streaming_diagram_fences(text) {
-        let preview = if let Some(code) = code {
-            if code.is_empty() || code.len() > MAX_SVG_BYTES {
-                continue;
-            }
-            let matches = |svg: &SvgPreview| match lang {
-                DiagramLang::Svg => svg.image.matches_svg(code),
-                DiagramLang::Mermaid => svg.image.matches_mermaid(code, mermaid_theme),
-            };
-            if !svgs.get(count).is_some_and(matches) {
-                svgs.truncate(count);
-                let image = match lang {
-                    DiagramLang::Svg => InlineImage::svg(code),
-                    DiagramLang::Mermaid => InlineImage::mermaid(code, mermaid_theme),
+        let preview = match code {
+            None if !streaming => break,
+            None => Ok(None),
+            Some("") => Err("Empty SVG"),
+            Some(code) if code.len() > MAX_SVG_BYTES => Err(SVG_SIZE_LIMIT),
+            Some(code) => {
+                let matches = |svg: &SvgPreview| match lang {
+                    DiagramLang::Svg => svg.image.matches_svg(code),
+                    DiagramLang::Mermaid => svg.image.matches_mermaid(code, mermaid_theme),
                 };
-                svgs.push(SvgPreview { image, row: None });
-            }
-            let svg = &mut svgs[count];
-            count += 1;
-            if svg.image.failed() {
+                if !svgs.get(count).is_some_and(matches) {
+                    svgs.truncate(count);
+                    let image = match lang {
+                        DiagramLang::Svg => InlineImage::svg(code),
+                        DiagramLang::Mermaid => InlineImage::mermaid(code, mermaid_theme),
+                    };
+                    svgs.push(SvgPreview { image, row: None });
+                }
+                let svg = &mut svgs[count];
+                count += 1;
                 svg.row = None;
-                continue;
+                if let Some(reason) = svg.image.failure_reason() {
+                    Err(reason)
+                } else {
+                    Ok(Some(svg))
+                }
             }
-            Some(svg)
-        } else if streaming {
-            None
-        } else {
-            break;
         };
+        if preview.is_err() && matches!(lang, DiagramLang::Mermaid) {
+            continue;
+        }
         let before = text[offset..range.start].trim_matches('\n');
         if !before.is_empty() {
             if offset != 0 {
@@ -3739,17 +3743,29 @@ fn svg_lines(
             row = row.saturating_add(total_rows(&part, body));
             lines.extend(part);
         }
-        if let Some(svg) = preview
-            && svg.image.height() > 0
-        {
-            svg.row = Some(row);
-            let height = svg.image.height();
-            lines.resize(lines.len() + usize::from(height), Line::default());
-            row = row.saturating_add(height);
-        } else {
-            let pending = Line::styled(SVG_PENDING, theme::current().tool_dim);
-            row = row.saturating_add(Measure::new(body).rows(&pending));
-            lines.push(pending);
+        match preview {
+            Err(reason) => {
+                let hint = Line::styled(
+                    format!("{SVG_UNAVAILABLE} · {reason}"),
+                    theme::current().tool_dim,
+                );
+                row = row.saturating_add(Measure::new(body).rows(&hint));
+                lines.push(hint);
+                let source = render(text[range.clone()].trim_matches('\n'));
+                row = row.saturating_add(total_rows(&source, body));
+                lines.extend(source);
+            }
+            Ok(Some(svg)) if svg.image.height() > 0 => {
+                svg.row = Some(row);
+                let height = svg.image.height();
+                lines.resize(lines.len() + usize::from(height), Line::default());
+                row = row.saturating_add(height);
+            }
+            Ok(_) => {
+                let pending = Line::styled(SVG_PENDING, theme::current().tool_dim);
+                row = row.saturating_add(Measure::new(body).rows(&pending));
+                lines.push(pending);
+            }
         }
         offset = range.end;
     }

@@ -211,6 +211,36 @@ fn svg_interrupted_stream_shows_source_on_flush() {
     assert!(buffer_text(&saved).contains("<svg"));
 }
 
+#[test_case(24, true; "grid")]
+#[test_case(100_000, false; "oversized_tile")]
+fn svg_pattern_preview_or_reason_before_source(side: u32, visible: bool) {
+    let mut panel = svg_panel(ProtocolType::Kitty);
+    let text = format!(
+        r##"```svg
+<svg width="720" height="100">
+<pattern id="grid" width="{side}" height="{side}" patternUnits="userSpaceOnUse">
+<path d="M24 0H0V24" fill="none" stroke="white"/>
+</pattern>
+<rect width="720" height="100" fill="url(#grid)"/>
+</svg>
+```"##
+    );
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
+    rebuild(&mut panel);
+    finish_images(&mut panel);
+    let output = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert_eq!(panel.messages[0].text, text);
+    assert_eq!(output.contains(KITTY_MARKER), visible);
+    if visible {
+        assert!(!output.contains("<pattern"));
+        assert!(!output.contains(SVG_UNAVAILABLE));
+    } else {
+        let (hint, _) = output.split_once("<pattern").unwrap();
+        assert!(hint.contains(SVG_UNAVAILABLE));
+        assert!(hint.contains(crate::svg::TILE_LIMIT));
+    }
+}
+
 #[test]
 fn svg_multiple_blocks_keep_wrapped_text_and_invalid_code() {
     let mut panel = svg_panel(ProtocolType::Kitty);
@@ -229,6 +259,8 @@ fn svg_multiple_blocks_keep_wrapped_text_and_invalid_code() {
     assert_eq!(first.lines().count(), 4);
     assert!(!rest.contains(",U=1,"));
     assert!(middle.contains(KITTY_MARKER));
+    assert!(middle.contains(SVG_UNAVAILABLE));
+    assert!(middle.contains(crate::svg::INVALID_SVG));
     assert!(last.split_once(KITTY_MARKER).unwrap().1.contains("tail"));
     assert!(!output.contains("<svg"));
 }

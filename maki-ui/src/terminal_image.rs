@@ -366,6 +366,7 @@ enum ImageState {
     },
     Failed {
         bounds: Size,
+        reason: String,
     },
 }
 
@@ -449,7 +450,14 @@ impl InlineImage {
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.state, ImageState::Failed { .. })
+        self.failure_reason().is_some()
+    }
+
+    pub fn failure_reason(&self) -> Option<&str> {
+        match &self.state {
+            ImageState::Failed { reason, .. } => Some(reason),
+            _ => None,
+        }
     }
 
     pub fn fallback(&self) -> Option<&'static str> {
@@ -494,9 +502,9 @@ impl InlineImage {
             ImageState::Ready {
                 bounds: encoded, ..
             }
-            | ImageState::Failed { bounds: encoded }
-                if *encoded == bounds =>
-            {
+            | ImageState::Failed {
+                bounds: encoded, ..
+            } if *encoded == bounds => {
                 return;
             }
             _ => {}
@@ -546,7 +554,10 @@ impl InlineImage {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Dirty::NO,
             Err(TryRecvError::Closed) => {
-                self.state = ImageState::Failed { bounds: *bounds };
+                self.state = ImageState::Failed {
+                    bounds: *bounds,
+                    reason: "Image worker stopped".into(),
+                };
                 return Dirty::YES;
             }
         };
@@ -557,7 +568,10 @@ impl InlineImage {
             },
             Err(error) => {
                 tracing::warn!(%error, "inline image unavailable");
-                ImageState::Failed { bounds: *bounds }
+                ImageState::Failed {
+                    bounds: *bounds,
+                    reason: error.to_string(),
+                }
             }
         };
         Dirty::YES
