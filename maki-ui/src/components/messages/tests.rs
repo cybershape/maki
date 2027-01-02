@@ -1696,6 +1696,18 @@ fn reply_arrow_targets_its_own_finished_output(text: &str, width: u16) {
         .positions()
         .filter(|&pos| buf[pos].symbol() == OPEN_REPLY);
     let first = arrows.next().unwrap();
+    let underlined = |panel: &mut MessagesPanel, pointer| {
+        panel.hover_messages(pointer, buf.area);
+        let terminal = render(panel, width, VIEW_HEIGHT);
+        terminal.backend().buffer()[first]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    };
+    assert!(underlined(&mut panel, Some(first)));
+    assert!(!underlined(
+        &mut panel,
+        Some(Position::new(first.x - 1, first.y))
+    ));
     let reply = panel.reply_at(first, area).unwrap();
     assert_eq!(reply.markdown, text);
     assert_eq!(reply.images, [image]);

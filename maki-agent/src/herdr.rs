@@ -85,6 +85,13 @@ pub struct Document {
     pub version: u64,
 }
 
+enum LaunchKind {
+    Agent,
+    #[cfg(unix)]
+    Bash,
+    Pane,
+}
+
 #[derive(Debug, Default)]
 pub struct LaunchConfig {
     pub args: Vec<String>,
@@ -279,7 +286,7 @@ impl Core {
     }
 
     pub async fn launch(&self, config: LaunchConfig) -> Result<String, LaunchError> {
-        self.launch_terminal(config, true).await
+        self.launch_terminal(config, LaunchKind::Agent).await
     }
 
     pub async fn launch_in_tab(&self, args: Vec<String>) -> Result<String, LaunchError> {
@@ -307,7 +314,7 @@ impl Core {
                 labels,
                 ..LaunchConfig::default()
             },
-            false,
+            LaunchKind::Pane,
         )
         .await
     }
@@ -315,7 +322,7 @@ impl Core {
     async fn launch_terminal(
         &self,
         config: LaunchConfig,
-        agent: bool,
+        kind: LaunchKind,
     ) -> Result<String, LaunchError> {
         #[derive(Deserialize)]
         struct Started {
@@ -338,6 +345,7 @@ impl Core {
             .ok_or_else(|| "launch cwd is not UTF-8".to_owned())?;
         let mut argv = vec![exe];
         argv.extend(config.args);
+        let agent = matches!(kind, LaunchKind::Agent);
         let worker_env = if agent {
             launch_env::prepare(&argv, config.env)
                 .map_err(|e| format!("Core worker environment: {e}"))?
@@ -354,6 +362,7 @@ impl Core {
             "labels": config.labels,
             "name": config.name,
             "caller": env::var(TERMINAL_ID).ok(),
+            "no_parent": matches!(kind, LaunchKind::Pane),
             "outlive_parent": agent,
             "no_notify": true,
             "wait": false,

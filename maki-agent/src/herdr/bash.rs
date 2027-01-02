@@ -18,7 +18,7 @@ use tokio::process::Command as AsyncCommand;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
-use super::{Core, LaunchConfig, RPC_TIMEOUT};
+use super::{Core, LaunchConfig, LaunchKind, RPC_TIMEOUT};
 use crate::child_guard::ChildGuard;
 use crate::parent_mode::private_dir;
 use crate::{CancelToken, TaskEnd};
@@ -91,7 +91,7 @@ pub async fn run(
     let request = Request::new(script, description, &command);
     let core = Core::discover();
     let serve = async {
-        core.launch_terminal(launch, false)
+        core.launch_terminal(launch, LaunchKind::Bash)
             .await
             .map_err(io::Error::other)?;
         let mut stream = timeout(RPC_TIMEOUT, async {

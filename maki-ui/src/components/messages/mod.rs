@@ -1967,7 +1967,7 @@ impl MessagesPanel {
         }
     }
 
-    fn reply_at(&self, point: Position, area: Rect) -> Option<Reply> {
+    fn reply_arrow_at(&self, point: Position, area: Rect) -> Option<(usize, Rect)> {
         if !area.contains(point) {
             return None;
         }
@@ -1985,10 +1985,14 @@ impl MessagesPanel {
         row_widths(seg.lines().last()?, seg.body_width(area.width), |width| {
             end = width
         });
-        let col = point.x.checked_sub(area.x + seg.left_cols(area.width))?;
-        if col != end.checked_sub(OPEN_REPLY.cell_width())? {
-            return None;
-        }
+        let width = OPEN_REPLY.cell_width();
+        let x = area.x + seg.left_cols(area.width) + end.checked_sub(width)?;
+        let rect = Rect::new(x, point.y, width, 1);
+        rect.contains(point).then_some((index, rect))
+    }
+
+    fn reply_at(&self, point: Position, area: Rect) -> Option<Reply> {
+        let (index, _) = self.reply_arrow_at(point, area)?;
         let before = &self.messages[..index];
         let start = before.iter().rposition(|msg| {
             matches!(msg.role, DisplayRole::Assistant) && msg.created_at.is_some()
@@ -2320,7 +2324,9 @@ impl MessagesPanel {
         }
         self.release_images_outside(last_drawn);
         if let Some(pointer) = self.pointer
-            && let Some((_, rect)) = self.scope_toggle_at(pointer, viewport)
+            && let Some((_, rect)) = self
+                .scope_toggle_at(pointer, viewport)
+                .or_else(|| self.reply_arrow_at(pointer, viewport))
         {
             frame.buffer_mut().set_style(
                 rect,

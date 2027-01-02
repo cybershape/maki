@@ -94,6 +94,7 @@ async fn check_reply_pane(listener: &UnixListener) {
     let run = core_rpc(listener, "terminal.run", json!({"address":"t4"})).await;
     assert_eq!(run["labels"], labels);
     assert_eq!(run["caller"], TERMINAL);
+    assert_eq!(run["no_parent"], true);
     assert_eq!(run["env"], json!({}));
     assert_eq!(run["argv"][1], "--herdr-reply");
     assert!(!run.to_string().contains(REPLY));

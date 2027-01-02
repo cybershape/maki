@@ -623,6 +623,7 @@ fn herdr_runs_background_bash_with_the_original_output_contract() {
                 if method == "terminal.run" {
                     let params = &request["params"];
                     assert_eq!(params["argv"][1], "--herdr-bash");
+                    assert_eq!(params["no_parent"], false);
                     assert_eq!(params["env"], json!({}));
                     assert!(!line.contains("stderr-line"));
                     let path = Path::new(params["argv"][2].as_str().unwrap());
