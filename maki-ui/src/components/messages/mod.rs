@@ -2384,7 +2384,7 @@ impl MessagesPanel {
         }
     }
 
-    fn message_viewport(&self, mut area: Rect) -> Rect {
+    pub(crate) fn message_viewport(&self, mut area: Rect) -> Rect {
         area.width = self.viewport_width;
         if !self.auto_scroll {
             area.height = area.height.saturating_sub(1);

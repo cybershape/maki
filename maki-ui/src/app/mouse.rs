@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::clipboard::{self, CopyResult};
+use crate::clipboard;
 use crate::components::messages::ClickOutcome;
 use crate::components::scrollbar::{ScrollOwner, ScrollTarget, Thumbs};
 use crate::selection::{
@@ -20,7 +20,6 @@ use super::{App, InputWriter, MAIN_CHAT, Msg, ScrollDrag};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
-pub(super) const FLASH_COPIED: &str = "Copied selection";
 
 impl App {
     pub(super) fn handle_mouse(&mut self, event: MouseEvent) {
@@ -398,10 +397,8 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: &str) {
-        match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.status_bar.flash(FLASH_COPIED.into()),
-            Err(e) => self.status_bar.flash(format!("Copy failed: {e}")),
+        if let Some(message) = self.clipboard.copy_selection(text) {
+            self.status_bar.flash(message);
         }
     }
 
